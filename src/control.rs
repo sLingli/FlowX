@@ -1,9 +1,12 @@
+pub mod autostart;
 pub mod node;
 pub mod routing;
 pub mod rule;
 pub mod transparent;
 
 use crate::i18n::{Locale, json_error, t};
+
+pub use autostart::AutostartUpdateRequest;
 
 pub use node::{
     AddNodeRequest, PatchNodeRequest, PingNodeRequest, PingResponse, ProxyNodeView,
@@ -66,6 +69,19 @@ impl ControlError {
             code,
             message_key,
             detail: None,
+        }
+    }
+
+    pub fn bad_request_with_detail(
+        code: &'static str,
+        message_key: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: ControlErrorKind::BadRequest,
+            code,
+            message_key,
+            detail: Some(detail.into()),
         }
     }
 

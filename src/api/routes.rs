@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tracing::error;
 
+use crate::api::autostart::{handle_autostart_status, handle_autostart_update};
 use crate::api::http::{
     best_effort_locale, extract_header, has_json_content_type, is_allowed_host, is_allowed_origin,
     is_allowed_referer, is_http_token_byte, parse_query_param, read_full_http_request,
@@ -19,6 +20,7 @@ use crate::api::transparent::{
     handle_transparent_elevate_after_gate, handle_transparent_status, handle_transparent_toggle,
 };
 use crate::api::{ElevateRunner, JSON_CONTENT_TYPE, nodes, rules, system};
+use crate::autostart::AutostartBackend;
 use crate::config::ConfigStore;
 use crate::control::SystemRuntimeContext;
 use crate::i18n::{Locale, json_error};
@@ -43,6 +45,8 @@ pub(super) async fn handle_api_request(
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
     elevating: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    autostart_backend: Option<Arc<dyn AutostartBackend>>,
     elevate_runner: Option<ElevateRunner>,
     persist_timeout: Duration,
     started_at: Instant,
@@ -205,14 +209,16 @@ pub(super) async fn handle_api_request(
                     | "/api/rules/move"
                     | "/api/transparent/toggle"
             )
-            | ("PUT" | "POST", "/api/transparent/config")
+            | ("PUT" | "POST", "/api/transparent/config" | "/api/autostart")
     ) || (matches!(
         (method, path),
         ("POST", "/api/connections/kill" | "/api/nodes/ping")
             | ("DELETE", "/api/nodes" | "/api/rules")
     ) && (!body_bytes.is_empty()
         || parse_query_param(query, "id").is_none()))
-        || (method == "POST" && path == "/api/transparent/elevate" && !body_bytes.is_empty());
+        || (method == "POST"
+            && matches!(path, "/api/transparent/elevate" | "/api/system/shutdown")
+            && !body_bytes.is_empty());
     if requires_json_ct && !has_json_content_type(&headers) {
         send_http_response(
             &mut stream,
@@ -240,6 +246,20 @@ pub(super) async fn handle_api_request(
                         locale,
                         "ERR_INVALID_TRANSPARENT_BODY",
                         "error.invalid_transparent_body",
+                    ),
+                )
+                .await?;
+                return Ok(());
+            }
+            if method == "POST" && path == "/api/system/shutdown" {
+                send_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    JSON_CONTENT_TYPE,
+                    &json_error(
+                        locale,
+                        "ERR_INVALID_REQUEST_FRAMING",
+                        "error.invalid_request_framing",
                     ),
                 )
                 .await?;
@@ -284,7 +304,9 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         }
-        if shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
+        if shutting_down.load(Ordering::Acquire)
+            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
+        {
             send_http_response(
                 &mut stream,
                 "503 Service Unavailable",
@@ -315,8 +337,10 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         }
-        // Double-check 防止刚拿到闸门的同时收到 Ctrl+C 停机信号
-        if shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
+        // Double-check 防止刚拿到闸门的同时收到停机信号
+        if shutting_down.load(Ordering::Acquire)
+            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
+        {
             elevating.store(false, Ordering::Release);
             send_http_response(
                 &mut stream,
@@ -354,6 +378,113 @@ pub(super) async fn handle_api_request(
         return Ok(());
     }
 
+    // POST /api/system/shutdown：一次性原子闸门触发优雅停机（先完整回写 200 OK 并关闭写入半边，再通知主循环停机排空）
+    if method == "POST" && path == "/api/system/shutdown" {
+        if !req_body.trim().is_empty()
+            && serde_json::from_str::<serde_json::Value>(req_body).is_err()
+        {
+            send_http_response(
+                &mut stream,
+                "400 Bad Request",
+                JSON_CONTENT_TYPE,
+                &json_error(
+                    locale,
+                    "ERR_INVALID_REQUEST_FRAMING",
+                    "error.invalid_request_framing",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let Some(ref tx) = shutdown_tx else {
+            send_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                JSON_CONTENT_TYPE,
+                &json_error(
+                    locale,
+                    "ERR_SHUTDOWN_UNAVAILABLE",
+                    "error.shutdown_unavailable",
+                ),
+            )
+            .await?;
+            return Ok(());
+        };
+        if elevating.load(Ordering::Acquire) {
+            send_http_response(
+                &mut stream,
+                "409 Conflict",
+                JSON_CONTENT_TYPE,
+                &json_error(
+                    locale,
+                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
+                    "error.transparent_elevate_in_progress",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+        if *tx.borrow()
+            || shutting_down
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            send_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                JSON_CONTENT_TYPE,
+                &json_error(
+                    locale,
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+        if elevating.load(Ordering::Acquire) {
+            shutting_down.store(false, Ordering::Release);
+            send_http_response(
+                &mut stream,
+                "409 Conflict",
+                JSON_CONTENT_TYPE,
+                &json_error(
+                    locale,
+                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
+                    "error.transparent_elevate_in_progress",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+        if *tx.borrow() {
+            send_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                JSON_CONTENT_TYPE,
+                &json_error(
+                    locale,
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        finish_api_response_and_maybe_shutdown(
+            &mut stream,
+            "200 OK",
+            JSON_CONTENT_TYPE,
+            r#"{"ok":true,"stopping":true}"#,
+            true,
+            Some(tx),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let is_mutation = is_mutation_endpoint(method, path);
     let (mut mutation_guard, mut mutation_sem_permit) = if is_mutation {
         let Ok(sem_permit) = mutation_semaphore.try_acquire() else {
@@ -378,7 +509,9 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         };
-        if shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
+        if shutting_down.load(Ordering::Acquire)
+            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
+        {
             drop(lock_guard);
             drop(sem_permit);
             let (st, code, key) = if elevating.load(Ordering::Acquire) {
@@ -553,6 +686,18 @@ pub(super) async fn handle_api_request(
             )
             .await
         }
+        ("GET", "/api/autostart/status") => {
+            handle_autostart_status(config_store.clone(), autostart_backend.clone(), locale).await
+        }
+        ("POST" | "PUT", "/api/autostart") => {
+            handle_autostart_update(
+                req_body,
+                config_store.clone(),
+                autostart_backend.clone(),
+                locale,
+            )
+            .await
+        }
         _ => (
             "404 Not Found",
             JSON_CONTENT_TYPE,
@@ -672,7 +817,7 @@ pub(super) fn is_mutation_endpoint(method: &str, path: &str) -> bool {
                     | "/api/rules/move"
                     | "/api/transparent/toggle"
             )
-            | ("PUT" | "POST", "/api/transparent/config")
+            | ("PUT" | "POST", "/api/transparent/config" | "/api/autostart")
     )
 }
 

@@ -63,6 +63,8 @@ pub struct SystemRuntimeContext {
     /// 本地 Fake-IP DNS 服务是否拦截 `AAAA`/`SVCB`/`HTTPS` 防泄漏（仅作用于本地 DNS 入站）
     pub block_ipv6: bool,
     pub started_at: Instant,
+    pub background: bool,
+    pub log_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +86,8 @@ pub struct SystemInfoResponse {
     pub rules_count: usize,
     pub enabled_rules_count: usize,
     pub transparent: TransparentRuntimeStatus,
+    pub background: bool,
+    pub log_path: Option<String>,
 }
 
 pub fn set_default_action(
@@ -231,25 +235,37 @@ pub fn build_system_info(
     let default_action_type = current_default.type_str().to_string();
     let default_node_id = current_default.target_id();
 
-    let (inbound_addr, dns_addr, upstream_dns, api_addr, fake_ip_count, uptime_secs) =
-        match runtime_ctx {
-            Some(ctx) => (
-                ctx.inbound_addr.to_string(),
-                ctx.dns_addr.to_string(),
-                ctx.upstream_dns.to_string(),
-                ctx.api_addr.to_string(),
-                ctx.fake_ip_pool.len(),
-                ctx.started_at.elapsed().as_secs(),
-            ),
-            None => (
-                "127.0.0.1:40001".to_string(),
-                "127.0.0.1:1053".to_string(),
-                "223.5.5.5:53".to_string(),
-                format!("127.0.0.1:{}", actual_port),
-                0,
-                started_at.elapsed().as_secs(),
-            ),
-        };
+    let (
+        inbound_addr,
+        dns_addr,
+        upstream_dns,
+        api_addr,
+        fake_ip_count,
+        uptime_secs,
+        background,
+        log_path,
+    ) = match runtime_ctx {
+        Some(ctx) => (
+            ctx.inbound_addr.to_string(),
+            ctx.dns_addr.to_string(),
+            ctx.upstream_dns.to_string(),
+            ctx.api_addr.to_string(),
+            ctx.fake_ip_pool.len(),
+            ctx.started_at.elapsed().as_secs(),
+            ctx.background,
+            ctx.log_path.clone(),
+        ),
+        None => (
+            "127.0.0.1:40001".to_string(),
+            "127.0.0.1:1053".to_string(),
+            "223.5.5.5:53".to_string(),
+            format!("127.0.0.1:{}", actual_port),
+            0,
+            started_at.elapsed().as_secs(),
+            false,
+            None,
+        ),
+    };
 
     SystemInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
@@ -271,6 +287,8 @@ pub fn build_system_info(
         rules_count,
         enabled_rules_count,
         transparent: transparent_status_or_fallback(transparent_manager),
+        background,
+        log_path,
     }
 }
 
@@ -568,6 +586,8 @@ mod tests {
             fake_ip_pool: pool,
             block_ipv6: true,
             started_at: started,
+            background: true,
+            log_path: Some(r"C:\Users\demo\AppData\Local\FlowX\logs\flowx.log".to_string()),
         };
         let store = ConfigStore::new("custom-test.xml");
         let full = build_system_info(

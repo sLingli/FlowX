@@ -1,3 +1,4 @@
+mod autostart;
 mod http;
 mod nodes;
 mod routes;
@@ -18,6 +19,7 @@ use tracing::{error, info};
 
 use crate::api::http::send_http_response;
 use crate::api::routes::handle_api_request;
+use crate::autostart::AutostartBackend;
 use crate::config::ConfigStore;
 use crate::control::ControlError;
 use crate::i18n::Locale;
@@ -27,11 +29,11 @@ use crate::router::RuleEngine;
 use crate::transparent::TransparentManager;
 
 pub use crate::control::{
-    AddNodeRequest, AddRuleRequest, DefaultActionResponse, MoveRuleRequest, PatchNodeRequest,
-    PatchRuleRequest, PingNodeRequest, PingResponse, ProxyNodeView, SetDefaultActionRequest,
-    SimulateRouteRequest, SimulateRouteResponse, SystemInfoResponse, SystemRuntimeContext,
-    ToggleRuleRequest, TransparentConfigRequest, TransparentToggleRequest, UpdateNodeRequest,
-    UpdateRuleRequest,
+    AddNodeRequest, AddRuleRequest, AutostartUpdateRequest, DefaultActionResponse, MoveRuleRequest,
+    PatchNodeRequest, PatchRuleRequest, PingNodeRequest, PingResponse, ProxyNodeView,
+    SetDefaultActionRequest, SimulateRouteRequest, SimulateRouteResponse, SystemInfoResponse,
+    SystemRuntimeContext, ToggleRuleRequest, TransparentConfigRequest, TransparentToggleRequest,
+    UpdateNodeRequest, UpdateRuleRequest,
 };
 
 const CONFIG_PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,6 +78,8 @@ pub struct ApiServer {
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
     elevating: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    autostart_backend: Option<Arc<dyn AutostartBackend>>,
     #[cfg(test)]
     elevate_runner: Option<ElevateRunner>,
     persist_timeout: Duration,
@@ -105,11 +109,18 @@ impl ApiServer {
             mutation_semaphore: Arc::new(Semaphore::new(MAX_MUTATION_CONCURRENCY)),
             mutation_lock: Arc::new(Mutex::new(())),
             elevating: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            autostart_backend: None,
             #[cfg(test)]
             elevate_runner: None,
             persist_timeout: CONFIG_PERSIST_TIMEOUT,
             started_at: Instant::now(),
         }
+    }
+
+    pub fn with_autostart_backend(mut self, backend: Arc<dyn AutostartBackend>) -> Self {
+        self.autostart_backend = Some(backend);
+        self
     }
 
     pub fn with_persist_timeout(mut self, timeout: Duration) -> Self {
@@ -247,6 +258,8 @@ impl ApiServer {
             let mutation_semaphore = Arc::clone(&self.mutation_semaphore);
             let mutation_lock = Arc::clone(&self.mutation_lock);
             let elevating = Arc::clone(&self.elevating);
+            let shutting_down = Arc::clone(&self.shutting_down);
+            let autostart_backend = self.autostart_backend.clone();
             #[cfg(test)]
             let elevate_runner = self.elevate_runner.clone();
             #[cfg(not(test))]
@@ -275,6 +288,8 @@ impl ApiServer {
                     mutation_semaphore,
                     mutation_lock,
                     elevating,
+                    shutting_down,
+                    autostart_backend,
                     elevate_runner,
                     persist_timeout,
                     started_at,
@@ -1236,6 +1251,8 @@ mod tests {
                 mut_sem,
                 mut_lock,
                 elev_flag,
+                Arc::new(AtomicBool::new(false)),
+                None,
                 None,
                 Duration::from_secs(1),
                 Instant::now(),

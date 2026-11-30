@@ -262,6 +262,21 @@ fn translate_zh(key: &str) -> &'static str {
         "error.transparent_start_failed" => "WinDivert 透明代理启动失败",
         "error.server_shutting_down" => "FlowX 服务正在关闭，暂不接受新的变更请求",
 
+        // 开机自启动与生命周期
+        "error.invalid_autostart_body" => "开机自启动请求体格式无效",
+        "error.autostart_invalid_mode" => "无效的自启动模式，仅支持 auto / standard / elevated",
+        "error.autostart_requires_admin" => {
+            "配置或管理提权计划任务自启动需要以管理员身份运行 FlowX"
+        }
+        "error.autostart_low_integrity" => {
+            "当前进程处于 Windows 低完整性级别，无法修改登录自启动配置，请将程序移至普通目录或以标准/管理员权限启动"
+        }
+        "error.autostart_invalid_path" => {
+            "程序路径或配置文件路径不安全或格式无效，拒绝写入开机自启动"
+        }
+        "error.autostart_apply_failed" => "应用 Windows 开机自启动配置失败",
+        "error.shutdown_unavailable" => "当前服务实例未挂载优雅停机通道",
+
         _ => "未知错误",
     }
 }
@@ -409,6 +424,25 @@ fn translate_en(key: &str) -> &'static str {
             "FlowX server is shutting down and cannot accept new mutations"
         }
 
+        // Auto-start & lifecycle
+        "error.invalid_autostart_body" => "Invalid auto-start request payload",
+        "error.autostart_invalid_mode" => {
+            "Invalid auto-start mode; only auto / standard / elevated are supported"
+        }
+        "error.autostart_requires_admin" => {
+            "Administrator privileges are required to manage elevated scheduled-task auto-start"
+        }
+        "error.autostart_low_integrity" => {
+            "Current process is running at Windows Low Integrity Level and cannot modify login auto-start; move FlowX to a standard directory or run with standard/Administrator privileges"
+        }
+        "error.autostart_invalid_path" => {
+            "Executable or configuration path is invalid or untrusted; refusing to register auto-start"
+        }
+        "error.autostart_apply_failed" => "Failed to apply Windows auto-start configuration",
+        "error.shutdown_unavailable" => {
+            "Graceful shutdown channel is unavailable on this server instance"
+        }
+
         _ => "Unknown error",
     }
 }
@@ -498,6 +532,13 @@ mod tests {
             "error.transparent_elevate_failed",
             "error.transparent_start_failed",
             "error.server_shutting_down",
+            "error.invalid_autostart_body",
+            "error.autostart_invalid_mode",
+            "error.autostart_requires_admin",
+            "error.autostart_low_integrity",
+            "error.autostart_invalid_path",
+            "error.autostart_apply_failed",
+            "error.shutdown_unavailable",
         ] {
             assert_ne!(t(Locale::Zh, key), "未知错误", "missing zh key: {key}");
             assert_ne!(t(Locale::En, key), "Unknown error", "missing en key: {key}");

@@ -215,6 +215,8 @@ async fn test_api_system_and_rule_toggle_move() {
         fake_ip_pool: fake_pool,
         block_ipv6: true,
         started_at: Instant::now(),
+        background: false,
+        log_path: None,
     });
 
     let srv = ApiServer::new(
@@ -1265,6 +1267,8 @@ async fn test_api_node_and_ping_block_fake_ip_and_local_interface_self_ports() {
             fake_ip_pool: Arc::new(FakeIpPool::new_default()),
             block_ipv6: true,
             started_at: Instant::now(),
+            background: false,
+            log_path: None,
         };
         let (ok_aaaa, _, msg_aaaa, _) = ping_address_with_context(
             &format!("v6only.example:{}", v6_port),
@@ -1329,6 +1333,8 @@ async fn test_api_node_and_ping_block_fake_ip_and_local_interface_self_ports() {
         fake_ip_pool: Arc::new(FakeIpPool::new_default()),
         block_ipv6: true,
         started_at: Instant::now(),
+        background: false,
+        log_path: None,
     };
     let (ok_multi, _, msg_multi, _) = ping_address_with_context(
         &format!("dual.example:{}", v4_port),
@@ -1967,4 +1973,264 @@ async fn test_api_transparent_config_succeeds_after_boot_start_failure() {
 
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
+}
+
+struct TestMockAutostartBackend {
+    state: std::sync::Mutex<flowx::autostart::RawAutostartState>,
+}
+
+impl TestMockAutostartBackend {
+    fn new(is_elevated: bool, is_low_integrity: bool) -> Self {
+        Self {
+            state: std::sync::Mutex::new(flowx::autostart::RawAutostartState {
+                is_elevated,
+                is_low_integrity,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+impl flowx::autostart::AutostartBackend for TestMockAutostartBackend {
+    fn query_state(
+        &self,
+    ) -> Result<flowx::autostart::RawAutostartState, flowx::autostart::AutostartError> {
+        Ok(self.state.lock().unwrap().clone())
+    }
+
+    fn set_run_entry(&self, command_line: &str) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().run_command = Some(command_line.to_string());
+        Ok(())
+    }
+
+    fn remove_run_entry(&self) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().run_command = None;
+        Ok(())
+    }
+
+    fn clear_startup_approved(&self) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().run_startup_approved = None;
+        Ok(())
+    }
+
+    fn install_elevated_task(
+        &self,
+        target: &flowx::autostart::AutostartConfigTarget,
+    ) -> Result<(), flowx::autostart::AutostartError> {
+        let xml =
+            flowx::autostart::build_scheduled_task_xml(target, "S-1-5-21-1000-2000-3000-1001");
+        self.state.lock().unwrap().task_xml = Some(xml);
+        Ok(())
+    }
+
+    fn remove_elevated_task(&self) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().task_xml = None;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_api_autostart_endpoints_security_and_graceful_shutdown() {
+    let cfg_guard = common::TempConfigGuard::new("flowx_api_autostart");
+    let store = Arc::new(ConfigStore::new(cfg_guard.path()));
+    let (rt, _) = store.load_or_init(&[40001, 40080, 1053]).unwrap();
+
+    let mgr = Arc::new(ConnectionManager::new());
+    let re = Arc::new(RuleEngine::new(rt.rules, rt.default_action));
+    let nodes = Arc::new(RwLock::new(rt.proxy_nodes));
+    let backend = Arc::new(TestMockAutostartBackend::new(false, false));
+
+    let sys_ctx = Arc::new(SystemRuntimeContext {
+        inbound_addr: "127.0.0.1:40001".parse().unwrap(),
+        dns_addr: "127.0.0.1:1053".parse().unwrap(),
+        upstream_dns: "223.5.5.5:53".parse().unwrap(),
+        api_addr: "127.0.0.1:40080".parse().unwrap(),
+        fake_ip_pool: Arc::new(FakeIpPool::new_default()),
+        block_ipv6: true,
+        started_at: Instant::now(),
+        background: true,
+        log_path: Some(r"C:\Users\demo\AppData\Local\FlowX\logs\flowx.log".to_string()),
+    });
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let srv = ApiServer::new(
+        "127.0.0.1:0".parse().unwrap(),
+        mgr,
+        Arc::clone(&re),
+        Arc::clone(&nodes),
+    )
+    .with_self_ports(vec![40001, 40080, 1053])
+    .with_config_store(Arc::clone(&store))
+    .with_runtime_context(sys_ctx)
+    .with_autostart_backend(Arc::clone(&backend) as Arc<dyn flowx::autostart::AutostartBackend>)
+    .with_shutdown_sender(shutdown_tx.clone());
+    let listener = srv.bind().await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let port = addr.port();
+    let server_rx = shutdown_rx.clone();
+    let server_task = tokio::spawn(async move { srv.run(listener, server_rx).await });
+
+    // 1. GET /api/system exposes zero-cost background & log_path metadata
+    let sys_resp = raw_http(
+        addr,
+        &format!("GET /api/system HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )
+    .await;
+    assert!(sys_resp.starts_with("HTTP/1.1 200 OK"));
+    let sys_json: serde_json::Value =
+        serde_json::from_str(sys_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(sys_json["background"], serde_json::Value::Bool(true));
+    assert_eq!(
+        sys_json["log_path"].as_str(),
+        Some(r"C:\Users\demo\AppData\Local\FlowX\logs\flowx.log")
+    );
+
+    // 2. GET /api/autostart/status returns disabled state initially
+    let st_resp = raw_http(
+        addr,
+        &format!("GET /api/autostart/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+    )
+    .await;
+    assert!(st_resp.starts_with("HTTP/1.1 200 OK"));
+    let st_json: serde_json::Value =
+        serde_json::from_str(st_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(st_json["supported"], true);
+    assert_eq!(st_json["enabled"], false);
+    assert!(st_json["mode"].is_null());
+
+    // 3. POST /api/autostart enforces Content-Type: application/json and CSRF
+    let no_ct_body = r#"{"enabled":true}"#;
+    let no_ct = raw_http(
+        addr,
+        &format!(
+            "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{no_ct_body}",
+            no_ct_body.len()
+        ),
+    )
+    .await;
+    assert!(no_ct.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+
+    let bad_origin = raw_http(
+        addr,
+        &format!(
+            "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{no_ct_body}",
+            no_ct_body.len()
+        ),
+    )
+    .await;
+    assert!(bad_origin.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 4. Invalid mode -> 400 Bad Request with localized zh/en error
+    let bad_mode_body = r#"{"enabled":true,"mode":"invalid_mode"}"#;
+    let bad_mode = raw_http(
+        addr,
+        &format!(
+            "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Language: zh-CN\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_mode_body}",
+            bad_mode_body.len()
+        ),
+    )
+    .await;
+    assert!(bad_mode.starts_with("HTTP/1.1 400 Bad Request"));
+    assert!(bad_mode.contains("ERR_AUTOSTART_INVALID_MODE"));
+    assert!(bad_mode.contains("无效的自启动模式"));
+
+    // 5. Elevated mode on non-admin mock -> 409 Conflict ERR_AUTOSTART_REQUIRES_ADMIN
+    let elev_body = r#"{"enabled":true,"mode":"elevated","hidden_console":true}"#;
+    let elev_resp = raw_http(
+        addr,
+        &format!(
+            "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Language: en-US\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{elev_body}",
+            elev_body.len()
+        ),
+    )
+    .await;
+    assert!(elev_resp.starts_with("HTTP/1.1 409 Conflict"));
+    assert!(elev_resp.contains("ERR_AUTOSTART_REQUIRES_ADMIN"));
+
+    // 6. Standard mode enable & disable via POST/PUT /api/autostart (never touches XML)
+    let xml_before = std::fs::read_to_string(cfg_guard.path()).unwrap();
+    let en_body = r#"{"enabled":true,"mode":"auto","hidden_console":true}"#;
+    let en_resp = raw_http(
+        addr,
+        &format!(
+            "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{en_body}",
+            en_body.len()
+        ),
+    )
+    .await;
+    assert!(en_resp.starts_with("HTTP/1.1 200 OK"), "{en_resp}");
+    let en_json: serde_json::Value =
+        serde_json::from_str(en_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(en_json["enabled"], true);
+    assert_eq!(en_json["mode"], "standard");
+    assert_eq!(en_json["hidden_console"], true);
+    assert_eq!(en_json["path_mismatch"], false);
+    assert_eq!(
+        std::fs::read_to_string(cfg_guard.path()).unwrap(),
+        xml_before,
+        "autostart must not mutate flowx.xml"
+    );
+
+    let dis_body = r#"{"enabled":false}"#;
+    let dis_resp = raw_http(
+        addr,
+        &format!(
+            "PUT /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{dis_body}",
+            dis_body.len()
+        ),
+    )
+    .await;
+    assert!(dis_resp.starts_with("HTTP/1.1 200 OK"), "{dis_resp}");
+    let dis_json: serde_json::Value =
+        serde_json::from_str(dis_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(dis_json["enabled"], false);
+    assert!(dis_json["mode"].is_null());
+
+    // 7. POST /api/system/shutdown rejects cross-site CSRF and invalid body, then flushes 200 OK before triggering shutdown_tx
+    let bad_shutdown_csrf = raw_http(
+        addr,
+        &format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(bad_shutdown_csrf.starts_with("HTTP/1.1 403 Forbidden"));
+    assert!(!*shutdown_rx.borrow());
+
+    let bad_shutdown_ct = raw_http(
+        addr,
+        &format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ),
+    )
+    .await;
+    assert!(bad_shutdown_ct.starts_with("HTTP/1.1 415 Unsupported Media Type"));
+    assert!(!*shutdown_rx.borrow());
+
+    let ok_shutdown = raw_http(
+        addr,
+        &format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(ok_shutdown.starts_with("HTTP/1.1 200 OK"), "{ok_shutdown}");
+    let sd_json: serde_json::Value =
+        serde_json::from_str(ok_shutdown.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(sd_json["ok"], true);
+    assert_eq!(sd_json["stopping"], true);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !*shutdown_rx.borrow() {
+            shutdown_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("POST /api/system/shutdown must signal shutdown_tx");
+
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("ApiServer::run must exit cleanly after shutdown")
+        .unwrap()
+        .unwrap();
 }

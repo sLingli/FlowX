@@ -258,6 +258,8 @@ mod entry {
             fake_ip_pool: Arc::clone(&fake_ip_pool),
             block_ipv6: true,
             started_at: Instant::now(),
+            background: background_worker,
+            log_path: background_log_path,
         });
 
         let api_server = ApiServer::new(
