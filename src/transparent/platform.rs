@@ -115,7 +115,7 @@ pub fn is_low_integrity_process() -> bool {
 }
 
 /// 仅从 Windows `System32` 目录加载系统 DLL（避免高权限下被 CWD / 应用目录 / `PATH` 劫持）
-pub(super) unsafe fn load_system32_library(
+pub(crate) unsafe fn load_system32_library(
     dll_name: &str,
 ) -> io::Result<windows_sys::Win32::Foundation::HMODULE> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
@@ -161,7 +161,7 @@ fn get_trusted_system32_dir() -> io::Result<std::path::PathBuf> {
     )))
 }
 
-pub(super) fn resolve_system32_executable(exe_name: &str) -> io::Result<std::path::PathBuf> {
+pub(crate) fn resolve_system32_executable(exe_name: &str) -> io::Result<std::path::PathBuf> {
     let sys_dir = get_trusted_system32_dir()?;
     if !windivert_ffi::is_trusted_local_absolute_path(&sys_dir) {
         return Err(io::Error::new(
@@ -180,6 +180,98 @@ pub(super) fn resolve_system32_executable(exe_name: &str) -> io::Result<std::pat
         ));
     }
     Ok(exe_path)
+}
+
+/// 查询当前进程令牌所属 Windows 用户的 SID 字符串（如 `S-1-5-21-...`），供计划任务精确绑定当前用户
+pub(crate) fn current_user_sid_string() -> io::Result<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FreeLibrary, GetLastError, HANDLE, LocalFree,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, IsValidSid, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    type ConvertSidToStringSidWFn =
+        unsafe extern "system" fn(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut ret_len = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut ret_len);
+        if GetLastError() != ERROR_INSUFFICIENT_BUFFER || ret_len == 0 {
+            let err = io::Error::last_os_error();
+            CloseHandle(token);
+            return Err(err);
+        }
+        let buf_words = (ret_len as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; buf_words];
+        let buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u64>());
+        let Ok(buf_bytes_u32) = u32::try_from(buf_bytes) else {
+            CloseHandle(token);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TokenUser buffer length overflow",
+            ));
+        };
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf_bytes_u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        if ok == 0
+            || (ret_len as usize) < std::mem::size_of::<TOKEN_USER>()
+            || (ret_len as usize) > buf_bytes
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let user = std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
+        let sid = user.User.Sid;
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Process token returned invalid user SID",
+            ));
+        }
+
+        let advapi = load_system32_library("advapi32.dll")?;
+        let proc_ptr = GetProcAddress(advapi, c"ConvertSidToStringSidW".as_ptr().cast::<u8>());
+        let Some(proc_fn) = proc_ptr else {
+            let err = io::Error::last_os_error();
+            FreeLibrary(advapi);
+            return Err(err);
+        };
+        let convert_sid: ConvertSidToStringSidWFn = std::mem::transmute(proc_fn);
+        let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+        let conv_ok = convert_sid(sid, &mut wide_ptr);
+        FreeLibrary(advapi);
+        if conv_ok == 0 || wide_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut len = 0usize;
+        while len < 256 && *wide_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(wide_ptr, len);
+        let sid_str = String::from_utf16_lossy(slice);
+        LocalFree(wide_ptr.cast::<c_void>());
+        if sid_str.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Converted SID string was empty",
+            ));
+        }
+        Ok(sid_str)
+    }
 }
 
 /// 刷新 Windows 系统 DNS 缓存，确保切入/退出透明模式时清理陈旧解析记录及 Fake-IP 残留
@@ -261,13 +353,15 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// 基于现有命令行参数重建提权重启参数：剔除旧的 `--replace-pid`/`--no-transparent`，并注入 `--transparent --replace-pid <pid>`
+/// 基于现有命令行参数重建提权重启参数：剔除旧的 `--replace-pid`/`--no-transparent`/`--background-worker`，
+/// 若原实例为后台静默模式则保留 `--background`，并注入 `--transparent --replace-pid <pid>`
 pub fn build_elevated_relaunch_args(
     raw_args: &[String],
     current_pid: u32,
     extra_args: &[String],
 ) -> String {
     let mut preserved: Vec<String> = Vec::new();
+    let mut was_background = false;
     let mut idx = 0usize;
     // 跳过 argv[0] 若它看上去像可执行路径
     if !raw_args.is_empty() {
@@ -285,10 +379,18 @@ pub fn build_elevated_relaunch_args(
             idx += 1;
             continue;
         }
+        if arg == "--background" || arg == "--background-worker" {
+            was_background = true;
+            idx += 1;
+            continue;
+        }
         preserved.push(arg.clone());
         idx += 1;
     }
 
+    if was_background {
+        preserved.push("--background".to_string());
+    }
     preserved.push("--transparent".to_string());
     preserved.push("--replace-pid".to_string());
     preserved.push(current_pid.to_string());
@@ -541,5 +643,20 @@ mod tests {
         assert!(!joined.contains("--no-transparent"));
         assert!(!joined.contains("999"));
         assert!(!joined.contains("888"));
+
+        // 后台 worker 提权重启应归一化为 `--background` 而非透传内部 `--background-worker`
+        let bg_raw = vec![
+            r"C:\FlowX\flowx.exe".to_string(),
+            "serve".to_string(),
+            "--background-worker".to_string(),
+        ];
+        let bg_joined = build_elevated_relaunch_args(&bg_raw, 5555, &[]);
+        assert!(bg_joined.contains("--background"));
+        assert!(!bg_joined.contains("--background-worker"));
+        assert!(bg_joined.contains("--transparent --replace-pid 5555"));
+
+        // 当前进程 SID 解析应返回标准 Windows S-1-... 格式
+        let sid = current_user_sid_string().expect("current_user_sid_string should succeed");
+        assert!(sid.starts_with("S-1-"), "unexpected user SID: {sid}");
     }
 }

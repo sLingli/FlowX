@@ -4,6 +4,8 @@ compile_error!("FlowX only supports Windows.");
 #[cfg(windows)]
 pub mod api;
 #[cfg(windows)]
+pub mod autostart;
+#[cfg(windows)]
 pub mod cli;
 #[cfg(windows)]
 pub mod config;

@@ -1,0 +1,1023 @@
+mod windows;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::transparent::quote_windows_arg;
+use crate::transparent::windivert_ffi::is_trusted_local_absolute_path;
+
+pub use windows::{
+    WindowsAutostartBackend, WindowsEndSessionMonitor, open_background_log_file,
+    spawn_background_worker,
+};
+
+pub const AUTOSTART_RUN_VALUE_NAME: &str = "FlowX";
+pub const AUTOSTART_TASK_NAME: &str = r"\FlowX\AutoStart";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutostartMode {
+    /// HKCU\Software\Microsoft\Windows\CurrentVersion\Run（标准用户，无需管理员权限）
+    Standard,
+    /// Windows 任务计划程序 \FlowX\AutoStart（ONLOGON + HighestAvailable，免 UAC 管理员自启）
+    Elevated,
+}
+
+impl AutostartMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Elevated => "elevated",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartModePreference {
+    Auto,
+    Standard,
+    Elevated,
+}
+
+impl AutostartModePreference {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "standard" | "run" | "registry" => Some(Self::Standard),
+            "elevated" | "task" | "admin" => Some(Self::Elevated),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutostartConfigTarget {
+    pub exe_path: PathBuf,
+    pub config_path: PathBuf,
+    pub hidden_console: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutostartStatus {
+    pub supported: bool,
+    /// 是否处于实际生效自启动状态（已注册且未被 Windows 任务管理器或任务计划程序禁用）
+    pub enabled: bool,
+    /// 当前生效模式（`"standard"` | `"elevated"` | `null`）
+    pub mode: Option<AutostartMode>,
+    /// 注册项存在但被 Windows 任务管理器 `StartupApproved` 或任务计划禁用
+    pub blocked_by_windows: bool,
+    /// 注册表项与计划任务同时存在（建议重新启用收敛为单一模式）
+    pub conflict_dual_entries: bool,
+    /// 当前进程是否具备配置/管理提权计划任务的管理员权限
+    pub can_configure_elevated: bool,
+    /// 当前进程是否运行在 Windows 低完整性级别
+    pub low_integrity: bool,
+    pub executable_path: Option<String>,
+    pub config_path: Option<String>,
+    pub hidden_console: bool,
+    pub command_line: Option<String>,
+    pub task_name: Option<String>,
+    /// 已注册的可执行文件或配置文件路径与当前实例不一致
+    pub path_mismatch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutostartError {
+    RequiresAdmin(String),
+    LowIntegrity(String),
+    InvalidPath(String),
+    BackendFailed(String),
+}
+
+impl fmt::Display for AutostartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RequiresAdmin(m)
+            | Self::LowIntegrity(m)
+            | Self::InvalidPath(m)
+            | Self::BackendFailed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for AutostartError {}
+
+#[derive(Debug, Clone, Default)]
+pub struct RawAutostartState {
+    pub run_command: Option<String>,
+    pub run_startup_approved: Option<Vec<u8>>,
+    pub task_xml: Option<String>,
+    pub task_query_warning: Option<String>,
+    pub is_elevated: bool,
+    pub is_low_integrity: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAutostartEntry {
+    pub executable_path: String,
+    pub config_path: Option<String>,
+    pub hidden_console: bool,
+    pub enabled_in_task: bool,
+}
+
+pub trait AutostartBackend: Send + Sync {
+    fn query_state(&self) -> Result<RawAutostartState, AutostartError>;
+    fn set_run_entry(&self, command_line: &str) -> Result<(), AutostartError>;
+    fn remove_run_entry(&self) -> Result<(), AutostartError>;
+    fn clear_startup_approved(&self) -> Result<(), AutostartError>;
+    fn install_elevated_task(&self, target: &AutostartConfigTarget) -> Result<(), AutostartError>;
+    fn remove_elevated_task(&self) -> Result<(), AutostartError>;
+}
+
+/// 剥离 `\\?\` 磁盘前缀并清理 `..`/`.` 后的可信本地绝对路径（用于固化进启动命令与任务计划 XML）
+fn normalize_trusted_local_path(raw: &Path, label: &str) -> Result<PathBuf, AutostartError> {
+    let abs = std::path::absolute(raw).map_err(|e| {
+        AutostartError::InvalidPath(format!(
+            "Failed to resolve absolute {label} path '{}': {e}",
+            raw.display()
+        ))
+    })?;
+    let abs_str = abs.to_string_lossy();
+    let cleaned = abs_str
+        .strip_prefix(r"\\?\")
+        .filter(|rest| {
+            let b = rest.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        })
+        .map(PathBuf::from)
+        .unwrap_or(abs);
+
+    if !is_trusted_local_absolute_path(&cleaned) {
+        return Err(AutostartError::InvalidPath(format!(
+            "Refusing to register untrusted {label} path '{}' (must be a local Windows disk path without UNC, traversal, or control characters)",
+            cleaned.display()
+        )));
+    }
+    Ok(cleaned)
+}
+
+pub fn resolve_autostart_target(
+    config_path: &Path,
+    hidden_console: bool,
+) -> Result<AutostartConfigTarget, AutostartError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        AutostartError::InvalidPath(format!("Failed to locate current flowx.exe path: {e}"))
+    })?;
+    resolve_autostart_target_with_exe(&exe, config_path, hidden_console)
+}
+
+pub fn resolve_autostart_target_with_exe(
+    exe_path: &Path,
+    config_path: &Path,
+    hidden_console: bool,
+) -> Result<AutostartConfigTarget, AutostartError> {
+    let norm_exe = normalize_trusted_local_path(exe_path, "executable")?;
+    let norm_cfg = normalize_trusted_local_path(config_path, "config")?;
+    Ok(AutostartConfigTarget {
+        exe_path: norm_exe,
+        config_path: norm_cfg,
+        hidden_console,
+    })
+}
+
+/// 构造 `HKCU\...\Run` 的完整命令行（`flowx.exe serve --config <ABS> [--background]`）
+pub fn build_run_command_line(target: &AutostartConfigTarget) -> String {
+    let mut parts = vec![
+        quote_windows_arg(&target.exe_path.to_string_lossy()),
+        "serve".to_string(),
+        "--config".to_string(),
+        quote_windows_arg(&target.config_path.to_string_lossy()),
+    ];
+    if target.hidden_console {
+        parts.push("--background".to_string());
+    }
+    parts.join(" ")
+}
+
+/// 构造计划任务 `<Arguments>` 字符串
+pub fn build_task_arguments(target: &AutostartConfigTarget) -> String {
+    let mut parts = vec![
+        "serve".to_string(),
+        "--config".to_string(),
+        quote_windows_arg(&target.config_path.to_string_lossy()),
+    ];
+    if target.hidden_console {
+        parts.push("--background".to_string());
+    }
+    parts.join(" ")
+}
+
+/// 按 Windows `CommandLineToArgvW` 词法拆分命令行参数，与 `quote_windows_arg` 互逆
+pub fn parse_windows_command_line(cmd: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while i < chars.len() {
+            match chars[i] {
+                ' ' | '\t' if !in_quotes => break,
+                '\\' => {
+                    let mut slashes = 0usize;
+                    while i < chars.len() && chars[i] == '\\' {
+                        slashes += 1;
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == '"' {
+                        for _ in 0..(slashes / 2) {
+                            arg.push('\\');
+                        }
+                        if slashes % 2 == 1 {
+                            arg.push('"');
+                        } else {
+                            in_quotes = !in_quotes;
+                        }
+                        i += 1;
+                    } else {
+                        for _ in 0..slashes {
+                            arg.push('\\');
+                        }
+                    }
+                }
+                '"' => {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+                c => {
+                    arg.push(c);
+                    i += 1;
+                }
+            }
+        }
+        args.push(arg);
+    }
+    args
+}
+
+pub fn parse_run_command_line(raw: &str) -> Option<ParsedAutostartEntry> {
+    let argv = parse_windows_command_line(raw);
+    let exe = argv.first()?.trim().to_string();
+    if exe.is_empty() {
+        return None;
+    }
+    let mut config_path = None;
+    let mut hidden_console = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        if argv[i] == "--config" {
+            if let Some(v) = argv.get(i + 1) {
+                config_path = Some(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = argv[i].strip_prefix("--config=") {
+            config_path = Some(v.to_string());
+        } else if argv[i] == "--background" || argv[i] == "--background-worker" {
+            hidden_console = true;
+        }
+        i += 1;
+    }
+    Some(ParsedAutostartEntry {
+        executable_path: exe,
+        config_path,
+        hidden_console,
+        enabled_in_task: true,
+    })
+}
+
+/// 解析 Windows `Explorer\StartupApproved\Run` 12 字节二进制标记：
+/// 首字节为奇数（常见 `0x03`、`0x07`）表示用户已在任务管理器「启动应用」中禁用该项；
+/// 首字节为偶数（常见 `0x02`、`0x06`）或无记录表示启用。
+pub fn is_startup_approved_disabled(raw_bytes: &[u8]) -> bool {
+    raw_bytes.first().is_some_and(|&b| b & 1 == 1)
+}
+
+fn xml_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 生成符合 Windows Task Scheduler 1.2 规范的 UTF-16LE 任务定义 XML
+pub fn build_scheduled_task_xml(target: &AutostartConfigTarget, user_sid: &str) -> String {
+    let exe_str = target.exe_path.to_string_lossy();
+    let args_str = build_task_arguments(target);
+    let work_dir = target
+        .config_path
+        .parent()
+        .or_else(|| target.exe_path.parent())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>FlowX Transparent Proxy and Process Routing Engine (Auto-start on logon)</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user_sid}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user_sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
+      <WorkingDirectory>{work_dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        user_sid = xml_escape(user_sid),
+        command = xml_escape(&exe_str),
+        arguments = xml_escape(&args_str),
+        work_dir = xml_escape(&work_dir),
+    )
+}
+
+/// 使用 `quick_xml` 解析 `schtasks /Query /XML` 输出的计划任务定义
+pub fn parse_scheduled_task_xml(xml: &str) -> Option<ParsedAutostartEntry> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut stack: Vec<String> = Vec::new();
+    let mut command: Option<String> = None;
+    let mut arguments: Option<String> = None;
+    let mut settings_enabled = true;
+    let mut logon_trigger_enabled = true;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                stack.push(local);
+            }
+            Ok(Event::End(_)) => {
+                stack.pop();
+            }
+            Ok(Event::Text(t)) => {
+                let text = t.unescape().ok()?.into_owned();
+                let path: Vec<&str> = stack.iter().map(String::as_str).collect();
+                match path.as_slice() {
+                    [.., "Exec", "Command"] => command = Some(text),
+                    [.., "Exec", "Arguments"] => arguments = Some(text),
+                    [.., "Settings", "Enabled"] => {
+                        settings_enabled = !text.eq_ignore_ascii_case("false");
+                    }
+                    [.., "LogonTrigger", "Enabled"] => {
+                        logon_trigger_enabled = !text.eq_ignore_ascii_case("false");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+
+    let raw_cmd = command?.trim().to_string();
+    if raw_cmd.is_empty() {
+        return None;
+    }
+    // 兼容 <Command> 被额外引号包裹或未包裹两种形式
+    let exe_clean = raw_cmd.trim_matches('"').to_string();
+    let combined = match arguments
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(args) => format!("{} {}", quote_windows_arg(&exe_clean), args),
+        None => quote_windows_arg(&exe_clean),
+    };
+    let mut parsed = parse_run_command_line(&combined)?;
+    parsed.enabled_in_task = settings_enabled && logon_trigger_enabled;
+    Some(parsed)
+}
+
+fn normalize_path_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .filter(|rest| {
+            let b = rest.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        })
+        .unwrap_or(trimmed);
+    let slash_norm = stripped.replace('/', "\\");
+    let no_trailing = if slash_norm.len() > 3 {
+        slash_norm.trim_end_matches('\\')
+    } else {
+        slash_norm.as_str()
+    };
+    no_trailing.to_lowercase()
+}
+
+fn compute_path_mismatch(
+    entry: &ParsedAutostartEntry,
+    current_exe: Option<&Path>,
+    current_config: Option<&Path>,
+) -> bool {
+    if let Some(cur_exe) = current_exe {
+        let cur_norm = normalize_path_for_compare(&cur_exe.to_string_lossy());
+        let reg_norm = normalize_path_for_compare(&entry.executable_path);
+        if cur_norm != reg_norm {
+            return true;
+        }
+    }
+    if let Some(cur_cfg) = current_config {
+        let cur_cfg_abs = std::path::absolute(cur_cfg).unwrap_or_else(|_| cur_cfg.to_path_buf());
+        let cur_norm = normalize_path_for_compare(&cur_cfg_abs.to_string_lossy());
+        match entry.config_path.as_deref() {
+            Some(reg_cfg) => {
+                if cur_norm != normalize_path_for_compare(reg_cfg) {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    false
+}
+
+pub fn query_status_with_backend(
+    backend: &dyn AutostartBackend,
+    current_exe: Option<&Path>,
+    current_config: Option<&Path>,
+    extra_warning: Option<String>,
+) -> Result<AutostartStatus, AutostartError> {
+    let raw = backend.query_state()?;
+    let run_entry = raw.run_command.as_deref().and_then(parse_run_command_line);
+    let task_entry = raw.task_xml.as_deref().and_then(parse_scheduled_task_xml);
+
+    let has_run = run_entry.is_some();
+    let has_task = task_entry.is_some();
+    let conflict_dual_entries = has_run && has_task;
+
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(w) = raw.task_query_warning {
+        warnings.push(w);
+    }
+    if let Some(w) = extra_warning {
+        warnings.push(w);
+    }
+
+    let (enabled, mode, blocked_by_windows, active_entry, command_line, task_name) =
+        if let Some(te) = task_entry {
+            let blocked = !te.enabled_in_task;
+            let cmd = format!(
+                "{} {}",
+                quote_windows_arg(&te.executable_path),
+                build_task_arguments(&AutostartConfigTarget {
+                    exe_path: PathBuf::from(&te.executable_path),
+                    config_path: PathBuf::from(te.config_path.as_deref().unwrap_or_default()),
+                    hidden_console: te.hidden_console,
+                })
+            );
+            (
+                !blocked,
+                Some(AutostartMode::Elevated),
+                blocked,
+                Some(te),
+                Some(cmd),
+                Some(AUTOSTART_TASK_NAME.to_string()),
+            )
+        } else if let Some(re) = run_entry {
+            let blocked = raw
+                .run_startup_approved
+                .as_deref()
+                .is_some_and(is_startup_approved_disabled);
+            (
+                !blocked,
+                Some(AutostartMode::Standard),
+                blocked,
+                Some(re),
+                raw.run_command.clone(),
+                None,
+            )
+        } else {
+            (false, None, false, None, None, None)
+        };
+
+    let path_mismatch = active_entry
+        .as_ref()
+        .is_some_and(|entry| compute_path_mismatch(entry, current_exe, current_config));
+
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" | "))
+    };
+
+    Ok(AutostartStatus {
+        supported: true,
+        enabled,
+        mode,
+        blocked_by_windows,
+        conflict_dual_entries,
+        can_configure_elevated: raw.is_elevated,
+        low_integrity: raw.is_low_integrity,
+        executable_path: active_entry.as_ref().map(|e| e.executable_path.clone()),
+        config_path: active_entry.as_ref().and_then(|e| e.config_path.clone()),
+        hidden_console: active_entry.as_ref().is_none_or(|e| e.hidden_console),
+        command_line,
+        task_name,
+        path_mismatch,
+        warning,
+    })
+}
+
+pub fn apply_autostart_with_backend(
+    backend: &dyn AutostartBackend,
+    enabled: bool,
+    mode_pref: AutostartModePreference,
+    hidden_console: bool,
+    current_exe: &Path,
+    current_config: &Path,
+) -> Result<AutostartStatus, AutostartError> {
+    let raw = backend.query_state()?;
+    if raw.is_low_integrity {
+        return Err(AutostartError::LowIntegrity(
+            "Current process is running at Windows Low Mandatory Integrity Level and cannot modify Windows startup entries; move FlowX to a standard directory or run from a normal/Administrator terminal.".to_string(),
+        ));
+    }
+
+    let has_task = raw.task_xml.is_some();
+    let has_run = raw.run_command.is_some();
+
+    if !enabled {
+        if has_task && !raw.is_elevated {
+            return Err(AutostartError::RequiresAdmin(
+                "Administrator privileges are required to remove the elevated Windows scheduled task (\\FlowX\\AutoStart).".to_string(),
+            ));
+        }
+        if has_task {
+            backend.remove_elevated_task()?;
+        }
+        if has_run {
+            backend.remove_run_entry()?;
+        }
+        if raw.run_startup_approved.is_some() {
+            let _ = backend.clear_startup_approved();
+        }
+        return query_status_with_backend(backend, Some(current_exe), Some(current_config), None);
+    }
+
+    let target = resolve_autostart_target_with_exe(current_exe, current_config, hidden_console)?;
+    let chosen_mode = match mode_pref {
+        AutostartModePreference::Auto => {
+            if raw.is_elevated {
+                AutostartMode::Elevated
+            } else {
+                AutostartMode::Standard
+            }
+        }
+        AutostartModePreference::Standard => AutostartMode::Standard,
+        AutostartModePreference::Elevated => AutostartMode::Elevated,
+    };
+
+    match chosen_mode {
+        AutostartMode::Elevated => {
+            if !raw.is_elevated {
+                return Err(AutostartError::RequiresAdmin(
+                    "Administrator privileges are required to enable elevated auto-start (Windows Task Scheduler ONLOGON with HighestAvailable).".to_string(),
+                ));
+            }
+            backend.install_elevated_task(&target)?;
+            // 清理可能残留的普通注册表启动项，防止登录后重复拉起双实例
+            if has_run {
+                let _ = backend.remove_run_entry();
+            }
+            if raw.run_startup_approved.is_some() {
+                let _ = backend.clear_startup_approved();
+            }
+        }
+        AutostartMode::Standard => {
+            if has_task && !raw.is_elevated {
+                return Err(AutostartError::RequiresAdmin(
+                    "An elevated auto-start task (\\FlowX\\AutoStart) is currently active; Administrator privileges are required to remove it before switching to standard mode.".to_string(),
+                ));
+            }
+            let cmd_line = build_run_command_line(&target);
+            backend.set_run_entry(&cmd_line)?;
+            let _ = backend.clear_startup_approved();
+            if has_task {
+                backend.remove_elevated_task()?;
+            }
+        }
+    }
+
+    query_status_with_backend(backend, Some(current_exe), Some(current_config), None)
+}
+
+fn env_windivert_override_warning(config_path: &Path) -> Option<String> {
+    let env_dll = std::env::var("FLOWX_WINDIVERT_DLL").ok()?;
+    let trimmed = env_dll.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 若当前通过包装器环境变量 FLOWX_WINDIVERT_DLL 加载自定义驱动，但 XML 未持久化 <DllPath>，
+    // 提醒用户开机直启 flowx.exe 不会继承包装器注入的环境变量。
+    let has_xml_dll = std::fs::read_to_string(config_path)
+        .ok()
+        .and_then(|xml| crate::config::ProfileConfig::from_xml(&xml).ok())
+        .and_then(|cfg| cfg.transparent_proxy)
+        .and_then(|tp| tp.dll_path)
+        .is_some_and(|p| !p.trim().is_empty());
+    if has_xml_dll {
+        return None;
+    }
+    Some(format!(
+        "FLOWX_WINDIVERT_DLL ('{trimmed}') is active in this session but not saved in flowx.xml <DllPath>; run `flowx transparent config --dll-path` if WinDivert is not in flowx.exe's directory."
+    ))
+}
+
+pub fn query_status(config_path: &Path) -> Result<AutostartStatus, AutostartError> {
+    let exe = std::env::current_exe().ok();
+    let backend = WindowsAutostartBackend;
+    query_status_with_backend(
+        &backend,
+        exe.as_deref(),
+        Some(config_path),
+        env_windivert_override_warning(config_path),
+    )
+}
+
+pub fn apply_autostart(
+    enabled: bool,
+    mode_pref: AutostartModePreference,
+    hidden_console: bool,
+    config_path: &Path,
+) -> Result<AutostartStatus, AutostartError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        AutostartError::InvalidPath(format!("Failed to locate current flowx.exe path: {e}"))
+    })?;
+    let backend = WindowsAutostartBackend;
+    let mut status = apply_autostart_with_backend(
+        &backend,
+        enabled,
+        mode_pref,
+        hidden_console,
+        &exe,
+        config_path,
+    )?;
+    if status.enabled
+        && status.warning.is_none()
+        && let Some(w) = env_windivert_override_warning(config_path)
+    {
+        status.warning = Some(w);
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    pub struct MockAutostartBackend {
+        pub state: Mutex<RawAutostartState>,
+    }
+
+    impl MockAutostartBackend {
+        pub fn new(is_elevated: bool, is_low_integrity: bool) -> Self {
+            Self {
+                state: Mutex::new(RawAutostartState {
+                    is_elevated,
+                    is_low_integrity,
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    impl AutostartBackend for MockAutostartBackend {
+        fn query_state(&self) -> Result<RawAutostartState, AutostartError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn set_run_entry(&self, command_line: &str) -> Result<(), AutostartError> {
+            self.state.lock().unwrap().run_command = Some(command_line.to_string());
+            Ok(())
+        }
+
+        fn remove_run_entry(&self) -> Result<(), AutostartError> {
+            self.state.lock().unwrap().run_command = None;
+            Ok(())
+        }
+
+        fn clear_startup_approved(&self) -> Result<(), AutostartError> {
+            self.state.lock().unwrap().run_startup_approved = None;
+            Ok(())
+        }
+
+        fn install_elevated_task(
+            &self,
+            target: &AutostartConfigTarget,
+        ) -> Result<(), AutostartError> {
+            let xml = build_scheduled_task_xml(target, "S-1-5-21-1000-2000-3000-1001");
+            self.state.lock().unwrap().task_xml = Some(xml);
+            Ok(())
+        }
+
+        fn remove_elevated_task(&self) -> Result<(), AutostartError> {
+            self.state.lock().unwrap().task_xml = None;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::MockAutostartBackend;
+    use super::*;
+
+    #[test]
+    fn test_run_command_line_roundtrip_and_quoting() {
+        let target = AutostartConfigTarget {
+            exe_path: PathBuf::from(r"C:\Program Files\FlowX\flowx.exe"),
+            config_path: PathBuf::from(r"D:\My Profiles\work flowx.xml"),
+            hidden_console: true,
+        };
+        let cmd = build_run_command_line(&target);
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\FlowX\flowx.exe" serve --config "D:\My Profiles\work flowx.xml" --background"#
+        );
+        let parsed = parse_run_command_line(&cmd).unwrap();
+        assert_eq!(parsed.executable_path, r"C:\Program Files\FlowX\flowx.exe");
+        assert_eq!(
+            parsed.config_path.as_deref(),
+            Some(r"D:\My Profiles\work flowx.xml")
+        );
+        assert!(parsed.hidden_console);
+
+        let visible_target = AutostartConfigTarget {
+            hidden_console: false,
+            ..target
+        };
+        let cmd_vis = build_run_command_line(&visible_target);
+        assert!(!cmd_vis.contains("--background"));
+        let parsed_vis = parse_run_command_line(&cmd_vis).unwrap();
+        assert!(!parsed_vis.hidden_console);
+    }
+
+    #[test]
+    fn test_scheduled_task_xml_roundtrip_and_escaping() {
+        let target = AutostartConfigTarget {
+            exe_path: PathBuf::from(r"C:\Tools\R&D\flowx.exe"),
+            config_path: PathBuf::from(r"C:\Users\O'Connor & Co\flowx.xml"),
+            hidden_console: true,
+        };
+        let xml = build_scheduled_task_xml(&target, "S-1-5-21-111-222-333-1001");
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains("R&amp;D"));
+        assert!(xml.contains("O&apos;Connor &amp; Co"));
+
+        let parsed = parse_scheduled_task_xml(&xml).expect("must parse task XML");
+        assert_eq!(parsed.executable_path, r"C:\Tools\R&D\flowx.exe");
+        assert_eq!(
+            parsed.config_path.as_deref(),
+            Some(r"C:\Users\O'Connor & Co\flowx.xml")
+        );
+        assert!(parsed.hidden_console);
+        assert!(parsed.enabled_in_task);
+
+        let disabled_xml = xml.replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        let parsed_disabled = parse_scheduled_task_xml(&disabled_xml).unwrap();
+        assert!(!parsed_disabled.enabled_in_task);
+    }
+
+    #[test]
+    fn test_startup_approved_disabled_flags() {
+        assert!(!is_startup_approved_disabled(&[]));
+        assert!(!is_startup_approved_disabled(&[
+            2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(!is_startup_approved_disabled(&[
+            6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        ]));
+        assert!(is_startup_approved_disabled(&[
+            3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8
+        ]));
+        assert!(is_startup_approved_disabled(&[
+            7, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8
+        ]));
+    }
+
+    #[test]
+    fn test_dual_mode_state_machine_and_fail_closed_boundaries() {
+        let exe = PathBuf::from(r"C:\FlowX\flowx.exe");
+        let cfg = PathBuf::from(r"C:\FlowX\flowx.xml");
+
+        // 1. Standard user: Auto selects Standard (HKCU Run) and rejects Elevated
+        let std_backend = MockAutostartBackend::new(false, false);
+        let st = apply_autostart_with_backend(
+            &std_backend,
+            true,
+            AutostartModePreference::Auto,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.mode, Some(AutostartMode::Standard));
+        assert!(st.hidden_console);
+        assert!(!st.path_mismatch);
+        assert!(!st.blocked_by_windows);
+
+        let err_elev = apply_autostart_with_backend(
+            &std_backend,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(err_elev, AutostartError::RequiresAdmin(_)));
+
+        // 2. Task Manager StartupApproved disable sets blocked_by_windows=true & enabled=false;
+        //    re-enabling clears StartupApproved override cleanly
+        std_backend.state.lock().unwrap().run_startup_approved =
+            Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let blocked =
+            query_status_with_backend(&std_backend, Some(&exe), Some(&cfg), None).unwrap();
+        assert!(!blocked.enabled);
+        assert!(blocked.blocked_by_windows);
+        assert_eq!(blocked.mode, Some(AutostartMode::Standard));
+
+        let recovered = apply_autostart_with_backend(
+            &std_backend,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(recovered.enabled);
+        assert!(!recovered.blocked_by_windows);
+
+        // 3. Path mismatch detected when current config or exe moves
+        let moved_cfg = PathBuf::from(r"D:\Other\flowx.xml");
+        let mismatch =
+            query_status_with_backend(&std_backend, Some(&exe), Some(&moved_cfg), None).unwrap();
+        assert!(mismatch.path_mismatch);
+
+        // 4. Elevated admin: Auto selects Elevated, removes old HKCU Run entry cleanly
+        std_backend.state.lock().unwrap().is_elevated = true;
+        let elev_st = apply_autostart_with_backend(
+            &std_backend,
+            true,
+            AutostartModePreference::Auto,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(elev_st.enabled);
+        assert_eq!(elev_st.mode, Some(AutostartMode::Elevated));
+        assert_eq!(elev_st.task_name.as_deref(), Some(AUTOSTART_TASK_NAME));
+        assert!(!elev_st.conflict_dual_entries);
+        assert!(std_backend.state.lock().unwrap().run_command.is_none());
+
+        // 5. Dropping admin privileges while Elevated task exists -> disable/switch fails closed with RequiresAdmin
+        std_backend.state.lock().unwrap().is_elevated = false;
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &std_backend,
+                false,
+                AutostartModePreference::Auto,
+                true,
+                &exe,
+                &cfg,
+            ),
+            Err(AutostartError::RequiresAdmin(_))
+        ));
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &std_backend,
+                true,
+                AutostartModePreference::Standard,
+                true,
+                &exe,
+                &cfg,
+            ),
+            Err(AutostartError::RequiresAdmin(_))
+        ));
+
+        // 6. Regaining admin privileges allows switching back to Standard or Disabling completely
+        std_backend.state.lock().unwrap().is_elevated = true;
+        let back_std = apply_autostart_with_backend(
+            &std_backend,
+            true,
+            AutostartModePreference::Standard,
+            false,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(back_std.enabled);
+        assert_eq!(back_std.mode, Some(AutostartMode::Standard));
+        assert!(!back_std.hidden_console);
+        assert!(std_backend.state.lock().unwrap().task_xml.is_none());
+
+        let disabled = apply_autostart_with_backend(
+            &std_backend,
+            false,
+            AutostartModePreference::Auto,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.mode, None);
+
+        // 7. Low integrity process rejected fail-closed; untrusted UNC path rejected
+        let low_backend = MockAutostartBackend::new(false, true);
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &low_backend,
+                true,
+                AutostartModePreference::Standard,
+                true,
+                &exe,
+                &cfg,
+            ),
+            Err(AutostartError::LowIntegrity(_))
+        ));
+
+        let unc_cfg = PathBuf::from(r"\\fileserver\share\flowx.xml");
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &std_backend,
+                true,
+                AutostartModePreference::Standard,
+                true,
+                &exe,
+                &unc_cfg,
+            ),
+            Err(AutostartError::InvalidPath(_))
+        ));
+    }
+}

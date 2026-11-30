@@ -17,7 +17,8 @@ use crate::interceptor::dispatcher::DispatcherConfig;
 
 #[allow(unused_imports)]
 pub(crate) use platform::{
-    SECURITY_MANDATORY_MEDIUM_RID, is_low_integrity_rid, process_integrity_rid,
+    SECURITY_MANDATORY_MEDIUM_RID, current_user_sid_string, is_low_integrity_rid,
+    load_system32_library, process_integrity_rid, resolve_system32_executable,
 };
 pub use platform::{
     build_elevated_relaunch_args, flush_dns_cache, is_low_integrity_process, is_process_elevated,
