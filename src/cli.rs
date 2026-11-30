@@ -262,6 +262,8 @@ mod tests {
                 config_path: "env-custom.xml".into(),
                 transparent_override: None,
                 replace_pid: None,
+                background: false,
+                background_worker: false,
             }
         );
 
@@ -291,6 +293,8 @@ mod tests {
                 config_path: "custom.xml".into(),
                 transparent_override: None,
                 replace_pid: None,
+                background: false,
+                background_worker: false,
             }
         );
         assert_eq!(
@@ -300,6 +304,8 @@ mod tests {
                 config_path: "custom.xml".into(),
                 transparent_override: None,
                 replace_pid: None,
+                background: false,
+                background_worker: false,
             }
         );
         assert_eq!(
@@ -314,6 +320,8 @@ mod tests {
                 config_path: "flowx.xml".into(),
                 transparent_override: Some(true),
                 replace_pid: Some(4321),
+                background: false,
+                background_worker: false,
             }
         );
         assert_eq!(
@@ -322,12 +330,31 @@ mod tests {
                 "serve".into(),
                 "--no-transparent".into(),
                 "--replace-pid=777".into(),
+                "--background".into(),
             ])
             .unwrap(),
             LaunchMode::Serve {
                 config_path: "flowx.xml".into(),
                 transparent_override: Some(false),
                 replace_pid: Some(777),
+                background: true,
+                background_worker: false,
+            }
+        );
+        assert_eq!(
+            resolve_launch_mode(&[
+                "flowx".into(),
+                "--background-worker".into(),
+                "--config".into(),
+                "bg.xml".into(),
+            ])
+            .unwrap(),
+            LaunchMode::Serve {
+                config_path: "bg.xml".into(),
+                transparent_override: None,
+                replace_pid: None,
+                background: false,
+                background_worker: true,
             }
         );
         assert!(
@@ -343,6 +370,17 @@ mod tests {
         );
         assert!(
             parse_global_opts(&["flowx".into(), "--transparent".into(), "status".into()]).is_err()
+        );
+        assert!(
+            parse_global_opts(&["flowx".into(), "--background".into(), "status".into()]).is_err()
+        );
+        assert!(
+            parse_global_opts(&[
+                "flowx".into(),
+                "--background-worker".into(),
+                "status".into()
+            ])
+            .is_err()
         );
         assert!(should_run_cli(&["flowx".into(), "status".into()]));
         assert!(should_run_cli(&["flowx".into(), "--help".into()]));

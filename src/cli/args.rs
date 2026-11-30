@@ -12,6 +12,8 @@ pub enum LaunchMode {
         config_path: String,
         transparent_override: Option<bool>,
         replace_pid: Option<u32>,
+        background: bool,
+        background_worker: bool,
     },
     Cli,
 }
@@ -50,6 +52,8 @@ fn is_subcommand_bool_flag(name: &str) -> bool {
             | "block-quic"
             | "no-block-quic"
             | "clear-dll-path"
+            | "background"
+            | "no-background"
     )
 }
 
@@ -82,6 +86,7 @@ fn is_known_subcommand_value_flag(name: &str) -> bool {
             | "dll-path"
             | "filter"
             | "search"
+            | "mode"
     )
 }
 
@@ -140,6 +145,8 @@ pub(super) fn parse_cli_invocation_with_env(
     let mut show_help = false;
     let mut transparent_override: Option<bool> = None;
     let mut replace_pid: Option<u32> = None;
+    let mut background = false;
+    let mut background_worker = false;
     let mut rest: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -274,6 +281,16 @@ pub(super) fn parse_cli_invocation_with_env(
                 i += 1;
                 continue;
             }
+            if arg == "--background" {
+                background = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--background-worker" {
+                background_worker = true;
+                i += 1;
+                continue;
+            }
         }
 
         if let Some(stripped) = arg.strip_prefix("--") {
@@ -345,6 +362,8 @@ pub(super) fn parse_cli_invocation_with_env(
                 config_path: config_path.clone(),
                 transparent_override,
                 replace_pid,
+                background,
+                background_worker,
             },
             opts: GlobalCliOpts {
                 config_path,
@@ -374,6 +393,8 @@ pub(super) fn parse_cli_invocation_with_env(
                 config_path: config_path.clone(),
                 transparent_override,
                 replace_pid,
+                background,
+                background_worker,
             },
             opts: GlobalCliOpts {
                 config_path,
@@ -396,6 +417,9 @@ pub(super) fn parse_cli_invocation_with_env(
         }
         if replace_pid.is_some() {
             bail!("Flag --replace-pid can only be used with daemon mode (`flowx [serve]`)");
+        }
+        if background || background_worker {
+            bail!("Flag --background can only be used with daemon mode (`flowx [serve]`)");
         }
     }
 
@@ -607,6 +631,7 @@ fn canonical_flag_group(flag: &str) -> &str {
         "hijack-dns" | "no-hijack-dns" => "hijack-dns",
         "block-quic" | "no-block-quic" => "block-quic",
         "dll-path" | "clear-dll-path" => "dll-path",
+        "background" | "no-background" => "background",
         other => other,
     }
 }
@@ -728,12 +753,20 @@ pub fn print_help() {
 FlowX v{} — Transparent Proxy & Process Routing Engine CLI
 
 USAGE:
-  flowx [serve] [--config <flowx.xml>] [--transparent | --no-transparent]
+  flowx [serve] [--config <flowx.xml>] [--transparent | --no-transparent] [--background]
   flowx <SUBCOMMAND> [OPTIONS] [--config <flowx.xml>] [--api <127.0.0.1:40080>] [--offline] [--json]
 
 SUBCOMMANDS:
   status
       Show daemon online/offline status, endpoints, node/rule counts, and default fallback action.
+
+  stop
+      Gracefully stop the running FlowX daemon (flushes WinDivert and DNS cache; requires running daemon).
+
+  autostart [status]
+  autostart enable [--mode <auto|standard|elevated>] [--background | --no-background]
+  autostart disable
+      Inspect or configure Windows login autostart (HKCU Registry Run or elevated Task Scheduler without UAC).
 
   transparent status
   transparent enable | disable

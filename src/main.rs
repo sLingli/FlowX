@@ -87,13 +87,21 @@ mod entry {
     pub(super) async fn run() -> anyhow::Result<()> {
         let raw_args: Vec<String> = std::env::args().collect();
         let wants_json = cli::wants_json_output(&raw_args);
-        let (config_path, transparent_override, replace_pid) =
+        let (config_path, transparent_override, replace_pid, background, background_worker) =
             match cli::resolve_launch_mode(&raw_args) {
                 Ok(cli::LaunchMode::Serve {
                     config_path,
                     transparent_override,
                     replace_pid,
-                }) => (config_path, transparent_override, replace_pid),
+                    background,
+                    background_worker,
+                }) => (
+                    config_path,
+                    transparent_override,
+                    replace_pid,
+                    background,
+                    background_worker,
+                ),
                 Ok(cli::LaunchMode::Cli) => {
                     if let Err(err) = cli::run_cli(&raw_args).await {
                         cli::emit_cli_error_and_exit(&err, wants_json);
@@ -103,15 +111,52 @@ mod entry {
                 Err(err) => cli::emit_cli_error_and_exit(&err, wants_json),
             };
 
+        if background && !background_worker {
+            flowx::autostart::spawn_background_worker(&raw_args)
+                .context("Failed to launch FlowX background worker")?;
+            return Ok(());
+        }
+
         // 1. 初始化标准结构化日志（支持通过 FLOWX_LOG / RUST_LOG 调整日志级别，默认 INFO）
-        let subscriber = FmtSubscriber::builder()
-            .with_max_level(resolve_log_level())
-            .finish();
-        tracing::subscriber::set_global_default(subscriber)?;
+        // 后台无控制台模式自动将日志轮转写入 `%LOCALAPPDATA%\FlowX\logs\flowx.log`
+        let mut background_log_path: Option<String> = None;
+        if background_worker {
+            match flowx::autostart::open_background_log_file() {
+                Ok((file, log_path)) => {
+                    background_log_path = Some(log_path.to_string_lossy().into_owned());
+                    let subscriber = FmtSubscriber::builder()
+                        .with_max_level(resolve_log_level())
+                        .with_ansi(false)
+                        .with_writer(std::sync::Mutex::new(file))
+                        .finish();
+                    tracing::subscriber::set_global_default(subscriber)?;
+                }
+                Err(_) => {
+                    let subscriber = FmtSubscriber::builder()
+                        .with_max_level(resolve_log_level())
+                        .with_ansi(false)
+                        .finish();
+                    tracing::subscriber::set_global_default(subscriber)?;
+                }
+            }
+        } else {
+            let subscriber = FmtSubscriber::builder()
+                .with_max_level(resolve_log_level())
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)?;
+        }
 
         info!("============================================================");
         info!("     FlowX - Modern Transparent Proxy & Process Routing Engine      ");
         info!("============================================================");
+
+        if background_worker {
+            if let Some(ref lp) = background_log_path {
+                info!("[Startup] Running in silent background mode (log: {})", lp);
+            } else {
+                info!("[Startup] Running in silent background mode");
+            }
+        }
 
         if let Some(old_pid) = replace_pid {
             info!(
@@ -229,9 +274,10 @@ mod entry {
         .with_shutdown_sender(shutdown_tx.clone());
         let api_listener = api_server.bind().await?;
 
-        // 5.5 在启动透明代理前提前注册 Windows 5 路控制台停机信号并持续保活至停机排空全部完成，
-        // 避免启动期或首次 Ctrl+C 排空期间收到关闭/二次 Ctrl+C 时绕过 WinDivert 停止与 DNS 缓存清理。
+        // 5.5 在启动透明代理前提前注册 Windows 5 路控制台停机信号与后台 WM_ENDSESSION 顶层窗口监听，
+        // 并持续保活至停机排空全部完成，避免启动期或无控制台后台模式下关机/注销绕过 WinDivert 停止与 DNS 缓存清理。
         let mut os_signals = WindowsShutdownSignals::register()?;
+        let mut end_session_monitor = flowx::autostart::WindowsEndSessionMonitor::start();
 
         // 6. 若配置或启动参数开启了透明代理，则尝试加载 WinDivert 驱动；失败时保留守护进程并记录诊断供前端修复
         if transparent_mgr.settings().enabled {
@@ -339,16 +385,33 @@ mod entry {
         });
 
         info!("[Ready] Web console ready at: http://127.0.0.1:40080");
-        info!("[Ready] Press Ctrl+C (or close console window) to stop FlowX core");
+        if background_worker {
+            info!(
+                "[Ready] Running in background mode; use `flowx stop` or the Web console to stop FlowX core"
+            );
+        } else {
+            info!("[Ready] Press Ctrl+C (or close console window) to stop FlowX core");
+        }
 
-        // 8. 同时等待 Windows 控制台停机信号、内部停机通知（如提权交接）与核心任务异常退出
+        // 8. 同时等待 Windows 控制台停机信号、注销/关机窗口广播、内部停机通知与核心任务异常退出
         let mut main_shutdown_rx = shutdown_rx.clone();
-        let wait_result = wait_for_shutdown_or_core_exit(
-            &mut core_tasks,
-            &mut main_shutdown_rx,
-            os_signals.recv(),
-        )
-        .await;
+        let wait_result = {
+            let os_and_session_signal = async {
+                tokio::select! {
+                    res = os_signals.recv() => res,
+                    _ = end_session_monitor.wait_end_session() => Ok(OsShutdownSignal {
+                        name: "Windows Session End",
+                        urgent: true,
+                    }),
+                }
+            };
+            wait_for_shutdown_or_core_exit(
+                &mut core_tasks,
+                &mut main_shutdown_rx,
+                os_and_session_signal,
+            )
+            .await
+        };
 
         let (urgent_shutdown, cancel_active_conns, final_error) = match wait_result {
             Ok(ShutdownOutcome::OsSignal(sig)) => (sig.urgent, sig.urgent, None),
@@ -371,6 +434,7 @@ mod entry {
             }
         }
         transparent_stop_guard.stop_async().await;
+        end_session_monitor.notify_cleanup_done();
 
         // 优雅排空：等待所有核心循环（包括释放监听端口与回写 /api/transparent/elevate 的 200 OK）退出
         let drain_start = Instant::now();
@@ -414,7 +478,8 @@ mod entry {
             while core_tasks.join_next().await.is_some() {}
         }
 
-        // 显式保持 os_signals 存活至全部停机排空与 WinDivert 停止结束后再释放
+        // 显式保持 os_signals 与 end_session_monitor 存活至全部停机排空与 WinDivert 停止结束后再释放
+        drop(end_session_monitor);
         drop(os_signals);
 
         if let Some(err) = final_error {

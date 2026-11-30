@@ -714,9 +714,6 @@ pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
-    if let Some(parent) = exe_path.parent() {
-        cmd.current_dir(parent);
-    }
     let _child = cmd.spawn()?;
     Ok(())
 }
