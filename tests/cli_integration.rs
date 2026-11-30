@@ -1534,3 +1534,264 @@ async fn test_cli_binary_stdout_stderr_json_and_emit_cli_error_and_exit() {
     accept_task.abort();
     let _ = accept_task.await;
 }
+
+struct CliMockAutostartBackend {
+    state: std::sync::Mutex<flowx::autostart::RawAutostartState>,
+}
+
+impl CliMockAutostartBackend {
+    fn new(is_elevated: bool, is_low_integrity: bool) -> Self {
+        Self {
+            state: std::sync::Mutex::new(flowx::autostart::RawAutostartState {
+                is_elevated,
+                is_low_integrity,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+impl flowx::autostart::AutostartBackend for CliMockAutostartBackend {
+    fn query_state(
+        &self,
+    ) -> Result<flowx::autostart::RawAutostartState, flowx::autostart::AutostartError> {
+        Ok(self.state.lock().unwrap().clone())
+    }
+
+    fn set_run_entry(&self, command_line: &str) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().run_command = Some(command_line.to_string());
+        Ok(())
+    }
+
+    fn remove_run_entry(&self) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().run_command = None;
+        Ok(())
+    }
+
+    fn clear_startup_approved(&self) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().run_startup_approved = None;
+        Ok(())
+    }
+
+    fn install_elevated_task(
+        &self,
+        target: &flowx::autostart::AutostartConfigTarget,
+    ) -> Result<(), flowx::autostart::AutostartError> {
+        let xml =
+            flowx::autostart::build_scheduled_task_xml(target, "S-1-5-21-1000-2000-3000-1001");
+        self.state.lock().unwrap().task_xml = Some(xml);
+        Ok(())
+    }
+
+    fn remove_elevated_task(&self) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().task_xml = None;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
+    // 1. Argument validation (zero host Registry/Task Scheduler side effects)
+    assert!(
+        run_cli(&[
+            "flowx".into(),
+            "--offline".into(),
+            "autostart".into(),
+            "enable".into(),
+            "--background".into(),
+            "--no-background".into(),
+        ])
+        .await
+        .is_err()
+    );
+    assert!(
+        run_cli(&[
+            "flowx".into(),
+            "--offline".into(),
+            "autostart".into(),
+            "enable".into(),
+            "--mode".into(),
+            "bogus".into(),
+        ])
+        .await
+        .is_err()
+    );
+    assert!(
+        run_cli(&[
+            "flowx".into(),
+            "--offline".into(),
+            "autostart".into(),
+            "unknown-sub".into(),
+        ])
+        .await
+        .is_err()
+    );
+    assert!(
+        run_cli(&["flowx".into(), "--offline".into(), "stop".into()])
+            .await
+            .is_err()
+    );
+    assert!(
+        run_cli(&[
+            "flowx".into(),
+            "--api".into(),
+            "127.0.0.1:40080".into(),
+            "stop".into(),
+            "extra".into(),
+        ])
+        .await
+        .is_err()
+    );
+
+    // 2. Online `flowx autostart` + `flowx stop` against an in-process mock-backed ApiServer
+    let cfg_guard = TempConfigGuard::new("flowx_cli_autostart");
+    let store = Arc::new(ConfigStore::new(cfg_guard.path()));
+    let (rt, _) = store.load_or_init(&DEFAULT_SELF_PORTS).unwrap();
+    let backend = Arc::new(CliMockAutostartBackend::new(false, false));
+
+    let mgr = Arc::new(ConnectionManager::new());
+    let re = Arc::new(RuleEngine::new(rt.rules, rt.default_action));
+    let nodes = Arc::new(RwLock::new(rt.proxy_nodes));
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let srv = ApiServer::new(
+        "127.0.0.1:0".parse().unwrap(),
+        mgr,
+        Arc::clone(&re),
+        Arc::clone(&nodes),
+    )
+    .with_self_ports(DEFAULT_SELF_PORTS.to_vec())
+    .with_config_store(Arc::clone(&store))
+    .with_autostart_backend(Arc::clone(&backend) as Arc<dyn flowx::autostart::AutostartBackend>)
+    .with_shutdown_sender(shutdown_tx.clone());
+    let listener = srv.bind().await.unwrap();
+    let api_addr = listener.local_addr().unwrap().to_string();
+    let server_rx = shutdown_rx.clone();
+    let server_task = tokio::spawn(async move { srv.run(listener, server_rx).await });
+
+    run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        api_addr.clone(),
+        "--json".into(),
+        "autostart".into(),
+        "status".into(),
+    ])
+    .await
+    .unwrap();
+
+    run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        api_addr.clone(),
+        "--json".into(),
+        "autostart".into(),
+        "enable".into(),
+        "--mode".into(),
+        "standard".into(),
+        "--background".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        backend
+            .state
+            .lock()
+            .unwrap()
+            .run_command
+            .as_deref()
+            .is_some_and(|c| c.contains("--background")),
+        "online autostart enable must write standard run entry with --background"
+    );
+
+    let elev_err = run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        api_addr.clone(),
+        "--json".into(),
+        "autostart".into(),
+        "enable".into(),
+        "--mode".into(),
+        "elevated".into(),
+    ])
+    .await
+    .unwrap_err();
+    let elev_json = format_cli_error_json(&elev_err);
+    assert_eq!(elev_json["code"], "ERR_AUTOSTART_REQUIRES_ADMIN");
+
+    run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        api_addr.clone(),
+        "autostart".into(),
+        "disable".into(),
+    ])
+    .await
+    .unwrap();
+    assert!(backend.state.lock().unwrap().run_command.is_none());
+
+    run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        api_addr.clone(),
+        "--json".into(),
+        "stop".into(),
+    ])
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !*shutdown_rx.borrow() {
+            shutdown_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("flowx stop must signal ApiServer shutdown_tx");
+    tokio::time::timeout(std::time::Duration::from_secs(3), server_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 3. Real `flowx.exe` subprocess checks (safe read-only/validation paths only)
+    let bin = env!("CARGO_BIN_EXE_flowx");
+
+    let out_help = tokio::process::Command::new(bin)
+        .arg("--help")
+        .output()
+        .await
+        .unwrap();
+    assert!(out_help.status.success());
+    let help_text = String::from_utf8_lossy(&out_help.stdout);
+    assert!(help_text.contains("--background"));
+    assert!(help_text.contains("autostart"));
+    assert!(help_text.contains("stop"));
+
+    let out_stop_offline = tokio::process::Command::new(bin)
+        .args(["--offline", "--json", "stop"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out_stop_offline.status.code(), Some(1));
+    assert!(out_stop_offline.stderr.is_empty());
+    let stop_err_json: Value = serde_json::from_slice(&out_stop_offline.stdout).unwrap();
+    assert_eq!(stop_err_json["ok"], Value::Bool(false));
+
+    let out_bad_mode = tokio::process::Command::new(bin)
+        .args([
+            "--offline",
+            "--json",
+            "autostart",
+            "enable",
+            "--mode",
+            "invalid",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(out_bad_mode.status.code(), Some(1));
+    assert!(out_bad_mode.stderr.is_empty());
+    let mode_err_json: Value = serde_json::from_slice(&out_bad_mode.stdout).unwrap();
+    assert_eq!(mode_err_json["ok"], Value::Bool(false));
+    assert_eq!(mode_err_json["code"], "ERR_AUTOSTART_INVALID_MODE");
+    assert_eq!(mode_err_json["status"], 400);
+}

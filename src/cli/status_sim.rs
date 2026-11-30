@@ -75,6 +75,13 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
                 "Active Conns:   {}",
                 stats_val["active_connections_count"].as_u64().unwrap_or(0)
             );
+            if sys_val["background"].as_bool().unwrap_or(false) {
+                if let Some(lp) = sys_val["log_path"].as_str().filter(|s| !s.is_empty()) {
+                    println!("Run Mode:       BACKGROUND (log: {})", lp);
+                } else {
+                    println!("Run Mode:       BACKGROUND");
+                }
+            }
             if let Some(tp) = sys_val.get("transparent") {
                 println!(
                     "Transparent:    enabled={} running={} elevated={} hijack_dns={} block_quic={}",

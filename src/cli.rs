@@ -1,4 +1,5 @@
 mod args;
+mod autostart;
 mod bridge;
 mod conn;
 mod http_client;
@@ -77,6 +78,8 @@ pub async fn run_cli_with_env(args: &[String], env: &CliEnv) -> Result<()> {
             Ok(())
         }
         "status" => status_sim::cmd_status(&opts).await,
+        "stop" => autostart::cmd_stop(&opts).await,
+        "autostart" => autostart::cmd_autostart(&opts).await,
         "transparent" => transparent::cmd_transparent(&opts).await,
         "node" => node::cmd_node(&opts).await,
         "rule" => rule::cmd_rule(&opts).await,
