@@ -1113,6 +1113,16 @@
       border-color: var(--accent);
     }
 
+    .as-mode-select {
+      width: auto;
+      min-width: 220px;
+      max-width: 100%;
+      min-block-size: 32px;
+      padding: 4px 10px;
+      font-size: 0.75rem;
+      flex-shrink: 0;
+    }
+
     .tp-stats-grid {
       display: grid;
       grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -2561,6 +2571,74 @@
             </div>
           </div>
 
+          <div class="card" id="as-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">
+                  <span data-i18n="as_card_title">Startup &amp; lifecycle</span>
+                  <span class="status-chip" id="as-status-badge"><span class="signal-dot" aria-hidden="true"></span><span data-i18n="as_status_disabled">Disabled</span></span>
+                  <span class="status-chip" id="as-runmode-badge" style="display:none;"><span class="signal-dot accent" aria-hidden="true"></span><span data-i18n="as_runmode_background">Background mode</span></span>
+                </h2>
+                <p class="card-sub" data-i18n="as_card_sub">Automatically start FlowX on Windows sign-in and manage core process shutdown</p>
+              </div>
+              <div class="tp-controls">
+                <button type="button" class="btn btn-sm" id="btn-as-sync" style="display:none;" onclick="syncAutostartPath()" data-i18n="as_btn_sync">Sync current path</button>
+                <button type="button" class="btn btn-sm btn-danger-ghost" id="btn-core-stop" onclick="confirmStopCore()" data-i18n="as_btn_stop_core">Stop core</button>
+                <label class="switch" data-i18n-title="as_master_switch_title" title="Enable or disable Windows auto-start">
+                  <input type="checkbox" switch role="switch" id="as-toggle-switch" data-i18n-aria-label="as_master_switch_title" aria-label="Enable or disable Windows auto-start" onchange="onAutostartToggleChange(this.checked)">
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="tp-alert" id="as-alert-box" role="status" style="display:none;">
+              <div id="as-alert-text" style="flex:1; min-width:220px;"></div>
+            </div>
+
+            <div class="tp-grid">
+              <div class="tp-options">
+                <div class="tp-option-row">
+                  <div>
+                    <label class="tp-option-title" for="as-mode-select" data-i18n="as_opt_mode_title">Startup mode</label>
+                    <p class="tp-option-desc" data-i18n="as_opt_mode_desc">Elevated task starts as Administrator at logon without UAC prompts (recommended for WinDivert)</p>
+                  </div>
+                  <select class="form-select as-mode-select" id="as-mode-select" onchange="onAutostartModeChange(this.value)">
+                    <option value="standard" data-i18n="as_mode_opt_standard">Standard (Registry Run)</option>
+                    <option value="elevated" data-i18n="as_mode_opt_elevated">Elevated (Scheduled Task · No UAC)</option>
+                  </select>
+                </div>
+
+                <div class="tp-option-row">
+                  <div>
+                    <label class="tp-option-title" for="as-hidden-switch" data-i18n="as_opt_hidden_title">Silent background launch</label>
+                    <p class="tp-option-desc" data-i18n="as_opt_hidden_desc">Starts without a persistent console window and writes rotating logs to %LOCALAPPDATA%\FlowX\logs</p>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" switch role="switch" id="as-hidden-switch" checked onchange="onAutostartHiddenChange(this.checked)">
+                    <span class="slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <div class="kv-list">
+                  <div class="kv-row">
+                    <span class="kv-key" data-i18n="as_kv_entry">Registered target</span>
+                    <span class="kv-val mono" id="as-entry-target" style="font-size:0.75rem;">-</span>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-key" data-i18n="as_kv_config">Startup profile</span>
+                    <span class="kv-val mono" id="as-entry-config" style="font-size:0.75rem;">-</span>
+                  </div>
+                  <div class="kv-row">
+                    <span class="kv-key" data-i18n="as_kv_log">Background log</span>
+                    <span class="kv-val mono" id="as-log-path" style="font-size:0.75rem;">-</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-header">
               <div>
@@ -3155,7 +3233,42 @@
         tp_err_already_elevated: '当前进程已具备管理员权限',
         tp_err_elevate_failed: '触发管理员提权重启失败',
         tp_err_invalid_dll_path: 'WinDivert DLL 路径无效或包含非法字符',
-        tp_err_start_failed: 'WinDivert 透明代理启动失败'
+        tp_err_start_failed: 'WinDivert 透明代理启动失败',
+
+        as_card_title: '开机自启动与服务控制',
+        as_card_sub: 'Windows 登录后自动启动 FlowX，并支持后台静默运行与安全停止核心服务',
+        as_master_switch_title: '开启或关闭 Windows 登录开机自启动',
+        as_status_disabled: '已关闭',
+        as_status_standard: '已启用 · 普通模式',
+        as_status_elevated: '已启用 · 提权免 UAC',
+        as_status_blocked: '被 Windows 禁用',
+        as_runmode_background: '后台静默模式',
+        as_btn_sync: '同步当前路径',
+        as_btn_stop_core: '停止核心服务',
+        as_opt_mode_title: '自启动模式',
+        as_opt_mode_desc: '提权模式通过计划任务免 UAC 管理员自启，开机即可直接启用 WinDivert 透明代理',
+        as_mode_opt_standard: '普通模式 · 注册表 Run',
+        as_mode_opt_elevated: '提权模式 · 计划任务（免 UAC）',
+        as_opt_hidden_title: '静默后台启动',
+        as_opt_hidden_desc: '登录后无黑框常驻后台运行，并将轮转日志写入 %LOCALAPPDATA%\\FlowX\\logs',
+        as_kv_entry: '已注册程序 / 任务',
+        as_kv_config: '启动配置文件',
+        as_kv_log: '后台日志路径',
+        as_log_foreground: '前台控制台输出',
+        as_msg_low_integrity: '当前进程处于 Windows 低完整性级别，无法修改登录自启动配置；请移至普通目录或以管理员终端启动',
+        as_msg_blocked_by_windows: '当前自启动项已在 Windows 任务管理器「启动应用」或任务计划程序中被禁用；重新打开右侧开关即可恢复激活',
+        as_msg_conflict_dual: '检测到注册表与计划任务双项并存；点击「同步当前路径」即可收敛为单一启动项，避免重复拉起双实例',
+        as_msg_path_mismatch: '已注册的可执行文件或配置文件路径与当前运行实例不一致；点击「同步当前路径」一键更新',
+        as_msg_need_admin_elevated: '配置或移除免 UAC 提权计划任务需要管理员权限；请先点击上方「以管理员重启」并确认 UAC 授权',
+        confirm_stop_core_title: '停止 FlowX 核心服务',
+        confirm_stop_core_msg: '确定要停止 FlowX 核心服务吗？系统将先关闭 WinDivert 透明拦截并清理 Fake-IP DNS 缓存，随后退出守护进程。',
+        toast_as_enabled_standard: '已开启开机自启动（普通模式 · 注册表）',
+        toast_as_enabled_elevated: '已开启开机自启动（提权模式 · 计划任务免 UAC）',
+        toast_as_disabled: '已关闭 Windows 开机自启动',
+        toast_as_synced: '已同步开机自启动配置与路径',
+        toast_as_fail: '更新开机自启动配置失败',
+        toast_core_stopping: '已发送停机指令，FlowX 核心正在清理网络并退出',
+        toast_core_stop_fail: '停止 FlowX 核心服务失败'
       },
       'en-US': {
         app_title: 'FlowX — Transparent Proxy & Process Routing Console',
@@ -3458,7 +3571,42 @@
         tp_err_already_elevated: 'FlowX is already running with Administrator privileges',
         tp_err_elevate_failed: 'Failed to launch elevated FlowX instance',
         tp_err_invalid_dll_path: 'Invalid WinDivert DLL path or illegal characters',
-        tp_err_start_failed: 'Failed to start WinDivert transparent proxy'
+        tp_err_start_failed: 'Failed to start WinDivert transparent proxy',
+
+        as_card_title: 'Startup & lifecycle',
+        as_card_sub: 'Automatically start FlowX on Windows sign-in and manage core process shutdown',
+        as_master_switch_title: 'Enable or disable Windows login auto-start',
+        as_status_disabled: 'Disabled',
+        as_status_standard: 'Enabled · Standard',
+        as_status_elevated: 'Enabled · Elevated (No UAC)',
+        as_status_blocked: 'Disabled by Windows',
+        as_runmode_background: 'Background mode',
+        as_btn_sync: 'Sync current path',
+        as_btn_stop_core: 'Stop core',
+        as_opt_mode_title: 'Startup mode',
+        as_opt_mode_desc: 'Elevated task starts as Administrator at logon without UAC prompts (recommended for WinDivert)',
+        as_mode_opt_standard: 'Standard (Registry Run)',
+        as_mode_opt_elevated: 'Elevated (Scheduled Task · No UAC)',
+        as_opt_hidden_title: 'Silent background launch',
+        as_opt_hidden_desc: 'Starts without a persistent console window and writes rotating logs to %LOCALAPPDATA%\\FlowX\\logs',
+        as_kv_entry: 'Registered target',
+        as_kv_config: 'Startup profile',
+        as_kv_log: 'Background log',
+        as_log_foreground: 'Foreground console output',
+        as_msg_low_integrity: 'Process is running at Windows Low Integrity Level and cannot modify login auto-start; move FlowX to a standard folder or launch from an Administrator terminal',
+        as_msg_blocked_by_windows: 'Auto-start entry is currently disabled in Windows Task Manager or Task Scheduler; toggle the switch on to re-activate it',
+        as_msg_conflict_dual: 'Both Registry Run and Scheduled Task entries exist; click Sync current path to converge to a single startup entry',
+        as_msg_path_mismatch: 'Registered executable or profile path differs from this FlowX instance; click Sync current path to update it',
+        as_msg_need_admin_elevated: 'Administrator privileges are required to manage the elevated scheduled task; click Restart as Administrator above first',
+        confirm_stop_core_title: 'Stop FlowX core',
+        confirm_stop_core_msg: 'Stop the FlowX core service now? WinDivert interception will stop and the Windows DNS cache will be flushed before exiting.',
+        toast_as_enabled_standard: 'Windows auto-start enabled (Standard · Registry Run)',
+        toast_as_enabled_elevated: 'Windows auto-start enabled (Elevated · Task Scheduler)',
+        toast_as_disabled: 'Windows auto-start disabled',
+        toast_as_synced: 'Synchronized auto-start configuration and paths',
+        toast_as_fail: 'Failed to update auto-start configuration',
+        toast_core_stopping: 'Shutdown requested; FlowX core is flushing network state and exiting',
+        toast_core_stop_fail: 'Failed to stop FlowX core service'
       }
     };
 
@@ -3498,6 +3646,12 @@
       tpBusy: false,
       tpElevating: false,
       tpDllDirty: false,
+      autostart: null,
+      asSeq: 0,
+      asBusy: false,
+      asSelectedMode: null,
+      asHiddenPref: true,
+      coreStopping: false,
       chartHoverIdx: null,
       historyDown: new Array(MAX_HISTORY).fill(0),
       historyUp: new Array(MAX_HISTORY).fill(0)
@@ -3622,6 +3776,7 @@
 
       updateTabMeta();
       renderSystemInfo();
+      renderAutostartCard();
       renderConnections();
       renderNodes();
       renderRules();
@@ -3996,6 +4151,10 @@
       if (online) {
         pill.classList.remove('offline');
         txt.textContent = t('health_online');
+        if (state.coreStopping) {
+          state.coreStopping = false;
+          renderAutostartCard();
+        }
       } else {
         pill.classList.add('offline');
         txt.textContent = t('health_offline');
@@ -4154,6 +4313,7 @@
           .join('');
       }
       renderTransparentCard(s.transparent);
+      renderAutostartCard();
     }
 
     function setStatusChip(el, dotTone, label, i18nKey) {
@@ -4457,6 +4617,241 @@
         state.tpElevating = false;
         renderTransparentCard(state.system.transparent);
       }
+    }
+
+    /* Windows Auto-Start & Core Lifecycle (On-Demand — never polled in 1s loop) */
+    function effectiveAutostartMode(d) {
+      if (d && d.mode) return d.mode;
+      if (state.asSelectedMode === 'standard' || state.asSelectedMode === 'elevated') {
+        return state.asSelectedMode;
+      }
+      return d && d.can_configure_elevated ? 'elevated' : 'standard';
+    }
+
+    function renderAutostartCard() {
+      const card = document.getElementById('as-card');
+      if (!card) return;
+      const d = state.autostart || {};
+      const sys = state.system || {};
+      const enabled = Boolean(d.enabled);
+      const blocked = Boolean(d.blocked_by_windows);
+      const conflict = Boolean(d.conflict_dual_entries);
+      const mismatch = Boolean(d.path_mismatch);
+      const canElevated = Boolean(d.can_configure_elevated);
+      const lowIntegrity = Boolean(d.low_integrity);
+      const effectiveMode = effectiveAutostartMode(d);
+
+      const statusBadge = document.getElementById('as-status-badge');
+      if (enabled && d.mode === 'elevated') {
+        setStatusChip(statusBadge, 'live', t('as_status_elevated'), 'as_status_elevated');
+      } else if (enabled) {
+        setStatusChip(statusBadge, 'ok', t('as_status_standard'), 'as_status_standard');
+      } else if (blocked) {
+        setStatusChip(statusBadge, 'warn', t('as_status_blocked'), 'as_status_blocked');
+      } else {
+        setStatusChip(statusBadge, '', t('as_status_disabled'), 'as_status_disabled');
+      }
+
+      const runBadge = document.getElementById('as-runmode-badge');
+      if (runBadge) {
+        runBadge.style.display = sys.background ? 'inline-flex' : 'none';
+      }
+
+      const masterEl = document.getElementById('as-toggle-switch');
+      const modeEl = document.getElementById('as-mode-select');
+      const hiddenEl = document.getElementById('as-hidden-switch');
+      const syncBtn = document.getElementById('btn-as-sync');
+      const stopBtn = document.getElementById('btn-core-stop');
+
+      if (!state.asBusy) {
+        masterEl.checked = enabled;
+        modeEl.value = effectiveMode;
+        hiddenEl.checked = (d.mode || enabled || blocked)
+          ? Boolean(d.hidden_console)
+          : state.asHiddenPref;
+      }
+
+      const locked = state.asBusy || state.tpElevating || state.coreStopping;
+      masterEl.disabled = locked || lowIntegrity;
+      modeEl.disabled = locked || lowIntegrity;
+      hiddenEl.disabled = locked || lowIntegrity;
+      if (syncBtn) {
+        syncBtn.style.display = (enabled && (mismatch || conflict)) ? 'inline-flex' : 'none';
+        syncBtn.disabled = locked || lowIntegrity;
+      }
+      if (stopBtn) {
+        stopBtn.disabled = state.tpElevating || state.coreStopping;
+      }
+
+      const entryParts = [];
+      if (d.task_name) entryParts.push(d.task_name);
+      if (d.executable_path) entryParts.push(d.executable_path);
+      document.getElementById('as-entry-target').textContent = entryParts.join(' · ') || '-';
+      document.getElementById('as-entry-config').textContent = d.config_path || '-';
+      document.getElementById('as-log-path').textContent = sys.log_path
+        ? sys.log_path
+        : (sys.inbound_addr ? t('as_log_foreground') : '-');
+
+      const alertBox = document.getElementById('as-alert-box');
+      const alertText = document.getElementById('as-alert-text');
+      alertBox.className = 'tp-alert';
+      alertBox.setAttribute('role', 'status');
+      if (lowIntegrity) {
+        alertBox.className = 'tp-alert error';
+        alertBox.setAttribute('role', 'alert');
+        alertText.textContent = t('as_msg_low_integrity');
+        alertBox.style.display = 'flex';
+      } else if (blocked) {
+        alertText.textContent = t('as_msg_blocked_by_windows');
+        alertBox.style.display = 'flex';
+      } else if (conflict) {
+        alertText.textContent = t('as_msg_conflict_dual');
+        alertBox.style.display = 'flex';
+      } else if (mismatch) {
+        alertText.textContent = t('as_msg_path_mismatch');
+        alertBox.style.display = 'flex';
+      } else if (effectiveMode === 'elevated' && !canElevated) {
+        alertText.textContent = t('as_msg_need_admin_elevated');
+        alertBox.style.display = 'flex';
+      } else if (d.warning) {
+        alertBox.className = 'tp-alert info';
+        alertText.textContent = d.warning;
+        alertBox.style.display = 'flex';
+      } else {
+        alertBox.style.display = 'none';
+      }
+    }
+
+    async function loadAutostart() {
+      const mySeq = ++state.asSeq;
+      try {
+        const res = await fetchWithTimeout('/api/autostart/status', {}, 12000);
+        const data = await res.json().catch(() => null);
+        if (mySeq !== state.asSeq) return;
+        if (res.ok && data) {
+          state.autostart = data;
+          if (data.mode) {
+            state.asSelectedMode = data.mode;
+            state.asHiddenPref = Boolean(data.hidden_console);
+          }
+          renderAutostartCard();
+        }
+      } catch (_) {}
+    }
+
+    async function applyAutostartUpdate(payload, successToastKey) {
+      if (state.asBusy || state.tpElevating || state.coreStopping) return;
+      state.asBusy = true;
+      const mySeq = ++state.asSeq;
+      renderAutostartCard();
+      try {
+        const res = await fetchWithTimeout('/api/autostart', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }, 15000);
+        const data = await res.json().catch(() => ({}));
+        if (mySeq !== state.asSeq) return;
+        if (res.ok) {
+          state.autostart = data;
+          if (data.mode) {
+            state.asSelectedMode = data.mode;
+            state.asHiddenPref = Boolean(data.hidden_console);
+          }
+          const toastKey = successToastKey || (data.enabled
+            ? (data.mode === 'elevated' ? 'toast_as_enabled_elevated' : 'toast_as_enabled_standard')
+            : 'toast_as_disabled');
+          showToast(t(toastKey));
+        } else {
+          showToast(data.error || t('toast_as_fail'), 'error');
+          await loadAutostart();
+        }
+      } catch (e) {
+        if (mySeq !== state.asSeq) return;
+        showToast(t('toast_req_fail', { error: netErrText(e) }), 'error');
+        await loadAutostart();
+      } finally {
+        state.asBusy = false;
+        renderAutostartCard();
+      }
+    }
+
+    async function onAutostartToggleChange(enabled) {
+      const modeEl = document.getElementById('as-mode-select');
+      const hiddenEl = document.getElementById('as-hidden-switch');
+      if (!enabled) {
+        await applyAutostartUpdate({ enabled: false }, 'toast_as_disabled');
+        return;
+      }
+      const mode = modeEl ? modeEl.value : 'auto';
+      const hidden = hiddenEl ? Boolean(hiddenEl.checked) : true;
+      state.asSelectedMode = mode;
+      state.asHiddenPref = hidden;
+      await applyAutostartUpdate({ enabled: true, mode, hidden_console: hidden }, null);
+    }
+
+    async function onAutostartModeChange(nextMode) {
+      state.asSelectedMode = nextMode;
+      const d = state.autostart || {};
+      if (!d.enabled) {
+        renderAutostartCard();
+        return;
+      }
+      const hiddenEl = document.getElementById('as-hidden-switch');
+      const hidden = hiddenEl ? Boolean(hiddenEl.checked) : true;
+      await applyAutostartUpdate({ enabled: true, mode: nextMode, hidden_console: hidden }, null);
+    }
+
+    async function onAutostartHiddenChange(hidden) {
+      state.asHiddenPref = Boolean(hidden);
+      const d = state.autostart || {};
+      if (!d.enabled) {
+        renderAutostartCard();
+        return;
+      }
+      const mode = d.mode || effectiveAutostartMode(d);
+      await applyAutostartUpdate({ enabled: true, mode, hidden_console: Boolean(hidden) }, 'toast_as_synced');
+    }
+
+    async function syncAutostartPath() {
+      const d = state.autostart || {};
+      const mode = effectiveAutostartMode(d);
+      const hiddenEl = document.getElementById('as-hidden-switch');
+      const hidden = hiddenEl ? Boolean(hiddenEl.checked) : true;
+      await applyAutostartUpdate({ enabled: true, mode, hidden_console: hidden }, 'toast_as_synced');
+    }
+
+    function confirmStopCore() {
+      if (state.coreStopping || state.tpElevating) return;
+      openConfirmModal(
+        'confirm_stop_core_title',
+        'confirm_stop_core_msg',
+        {},
+        async () => {
+          state.coreStopping = true;
+          renderAutostartCard();
+          try {
+            const res = await fetchWithTimeout('/api/system/shutdown', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{}'
+            }, 5000);
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+              setHealthStatus(false);
+              showToast(t('toast_core_stopping'), 'info');
+            } else {
+              state.coreStopping = false;
+              renderAutostartCard();
+              showToast(data.error || t('toast_core_stop_fail'), 'error');
+            }
+          } catch (e) {
+            state.coreStopping = false;
+            renderAutostartCard();
+            showToast(t('toast_req_fail', { error: netErrText(e) }), 'error');
+          }
+        }
+      );
     }
 
     /* Throughput Oscilloscope (Focal Visual Moment) */
@@ -5736,7 +6131,7 @@
     }
 
     async function refreshAll() {
-      await Promise.all([loadNodes(), loadRules(), pollRealtime({ force: true, recordHistory: false })]);
+      await Promise.all([loadNodes(), loadRules(), loadAutostart(), pollRealtime({ force: true, recordHistory: false })]);
     }
 
     (async function bootstrap() {

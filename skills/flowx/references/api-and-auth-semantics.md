@@ -16,6 +16,8 @@
 | Web UI 页面 / 按钮控件 | `flowx` CLI 命令 | HTTP JSON API | 离线 `--offline` 支持 |
 | --- | --- | --- | --- |
 | 仪表盘系统概览 / 入站端口 / 流量统计 / 刷新 | `flowx status --json` | `GET /api/health`, `GET /api/system`, `GET /api/stats` | 部分（XML 静态概览） |
+| Windows 开机自启动（状态 / 开关 / 模式 / 静默后台 / 路径同步） | `flowx autostart status \| enable [--mode auto\|standard\|elevated] [--[no-]background] \| disable` | `GET /api/autostart/status`, `POST` / `PUT /api/autostart` | 是（直读/改本机注册表或计划任务，不改 XML） |
+| 停止核心服务 (`Stop core`) | `flowx stop --json` | `POST /api/system/shutdown` | 否（通知运行中守护进程优雅清理并退出） |
 | 透明代理主开关 (`tp-toggle-switch`) | `flowx transparent enable` / `disable` | `POST /api/transparent/toggle` | 是（仅改 XML） |
 | 以管理员身份重启 (`Restart as Administrator`) | `flowx transparent elevate` | `POST /api/transparent/elevate` | 否（弹 UAC 重启守护进程） |
 | 选择性 DNS 劫持 / 阻断 QUIC 开关 | `flowx transparent config --[no-]hijack-dns --[no-]block-quic` | `PUT` / `POST /api/transparent/config` | 是 |
@@ -42,7 +44,7 @@
 
 - **在线模式（Online）**：CLI 默认连接 `127.0.0.1:40080`（可通过 `--api <ADDR>` 或 `$env:FLOWX_API` 覆盖），直接同步内存状态并原子持久化到 `flowx.xml`。
 - **显式离线模式（`--offline`）**：不连接守护进程，直接校验并原子读写 `--config` / `$env:FLOWX_CONFIG`（未设置或空白时回落至 `.\flowx.xml`）。
-  - `flowx conn` 与 `flowx transparent elevate` 要求守护进程在线，`--offline` 下直接报错退出。
+  - `flowx conn`、`flowx transparent elevate` 与 `flowx stop` 要求守护进程在线，`--offline` 下直接报错退出。
   - 只读命令在配置文件缺失时直接报错，绝不新建空白配置。
   - 变更命令若参数或规则校验失败，不会在磁盘提前生成或破坏配置文件。
 - **默认地址离线回退**：仅当未显式指定 `--api` / `$env:FLOWX_API` 且连接默认 `127.0.0.1:40080` 返回 `ConnectionRefused` 时，`status` / `transparent` / `node` / `rule` / `default` / `sim` 会回退离线 XML；若自定义 `--api` 连接失败、请求超时或服务端返回 HTTP 错误，CLI 直接报错，防止配置分脑。
@@ -107,3 +109,11 @@
 - `dll_found` / `sys_found`：是否在可信路径定位到成对的 `WinDivert.dll` 与 `WinDivert64.sys`（优先级：先匹配 `transparent config --dll-path` 指定的本机绝对路径；未配置时优先匹配环境变量 `$env:FLOWX_WINDIVERT_DLL`，再依次回落至 `flowx.exe` 同级目录与同级 `driver\` 子目录，**不搜索当前工作目录 CWD**）。
 - `running` / `ready`：WinDivert 驱动是否正在运行 / 环境是否已全部就绪。
 - `tcp_intercepted_total` / `tcp_passthrough_total` / `dns_hijacked_total` / `quic_blocked_total`：透明引擎实时拦截、旁路直通、DNS 劫持与 QUIC 阻断计数。
+
+---
+
+## Windows 开机自启动双模式与权限语义
+
+- **操作系统为唯一真源**：自启动状态直接保存在 Windows 注册表（`standard`：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 键名 `FlowX`）或 Windows 任务计划程序（`elevated`：`\FlowX\AutoStart`，`ONLOGON` + `HighestAvailable` 免 UAC 管理员自启），**不写入 `flowx.xml`**，以防 XML 复制到其他机器时产生失真状态。
+- **单活收敛与权限边界**：切换模式时自动清理对端启动项以防登录双启动；非管理员尝试启用 `elevated` 或尝试移除/切换已有的 `elevated` 计划任务时返回 `409 Conflict`（`ERR_AUTOSTART_REQUIRES_ADMIN`）；低完整性进程返回 `409 Conflict`（`ERR_AUTOSTART_LOW_INTEGRITY`）。
+- **静默后台与自定义驱动路径**：默认附带 `--background` 以无控制台窗口运行并将轮转日志写入 `%LOCALAPPDATA%\FlowX\logs\flowx.log`；若通过 npm 包装器环境变量 `FLOWX_WINDIVERT_DLL` 指向自定义目录的 WinDivert 驱动，开机直接启动 `flowx.exe` 不会继承包装器环境变量，请先执行 `flowx transparent config --dll-path <PATH>` 将路径持久化到 `flowx.xml`。

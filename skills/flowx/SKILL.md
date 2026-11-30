@@ -54,8 +54,13 @@ FlowX 是基于 Rust 的 Windows 进程级透明网络代理与分流引擎，�
 ## 三、 CLI 高频命令速查（覆盖全部控制台按钮与开关）
 
 ```powershell
-# 1. 状态、健康与透明代理控制 / UAC 提权
+# 1. 状态、健康、透明代理控制 / UAC 提权与开机自启动
 flowx status --json
+flowx serve --background
+flowx stop --json
+flowx autostart status --json
+flowx autostart enable --mode auto --background --json
+flowx autostart disable --json
 flowx transparent status --json
 flowx transparent doctor --json
 flowx transparent enable --json
