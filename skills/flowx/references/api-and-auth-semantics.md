@@ -17,7 +17,7 @@
 | --- | --- | --- | --- |
 | 仪表盘系统概览 / 入站端口 / 流量统计 / 刷新 | `flowx status --json` | `GET /api/health`, `GET /api/system`, `GET /api/stats` | 部分（XML 静态概览） |
 | Windows 开机自启动（状态 / 开关 / 模式 / 静默后台 / 路径同步） | `flowx autostart status \| enable [--mode auto\|standard\|elevated] [--[no-]background] \| disable` | `GET /api/autostart/status`, `POST` / `PUT /api/autostart` | 是（直读/改本机注册表或计划任务，不改 XML） |
-| 停止核心服务 (`Stop core`) | `flowx stop --json` | `POST /api/system/shutdown` | 否（通知运行中守护进程优雅清理并退出） |
+| 停止核心服务 (`Stop core`) | `flowx stop [--no-wait] --json` | `POST /api/system/shutdown` | 否（通知运行中守护进程优雅清理并等待端口关闭） |
 | 透明代理主开关 (`tp-toggle-switch`) | `flowx transparent enable` / `disable` | `POST /api/transparent/toggle` | 是（仅改 XML） |
 | 以管理员身份重启 (`Restart as Administrator`) | `flowx transparent elevate` | `POST /api/transparent/elevate` | 否（弹 UAC 重启守护进程） |
 | 选择性 DNS 劫持 / 阻断 QUIC 开关 | `flowx transparent config --[no-]hijack-dns --[no-]block-quic` | `PUT` / `POST /api/transparent/config` | 是 |
@@ -47,7 +47,7 @@
   - `flowx conn`、`flowx transparent elevate` 与 `flowx stop` 要求守护进程在线，`--offline` 下直接报错退出。
   - 只读命令在配置文件缺失时直接报错，绝不新建空白配置。
   - 变更命令若参数或规则校验失败，不会在磁盘提前生成或破坏配置文件。
-- **默认地址离线回退**：仅当未显式指定 `--api` / `$env:FLOWX_API` 且连接默认 `127.0.0.1:40080` 返回 `ConnectionRefused` 时，`status` / `transparent` / `node` / `rule` / `default` / `sim` 会回退离线 XML；若自定义 `--api` 连接失败、请求超时或服务端返回 HTTP 错误，CLI 直接报错，防止配置分脑。
+- **默认地址离线回退**：仅当未显式指定 `--api` / `$env:FLOWX_API` 且连接默认 `127.0.0.1:40080` 返回 `ConnectionRefused` 时，`status` / `autostart` / `transparent` / `node` / `rule` / `default` / `sim` 会回退离线模式（其中 `autostart` 直读/改本机注册表或计划任务，其余读写本地 XML）；若自定义 `--api` 连接失败、请求超时或服务端返回 HTTP 错误，CLI 直接报错，防止配置分脑。
 - **全局参数与语言协商**：CLI 支持 `--` 选项终止符分隔位置参数，并按 `FLOWX_LANG` → `LC_ALL` → `LC_MESSAGES` → `LANG`（默认英文）协商本地化语言及请求头 `Accept-Language`。
 
 ---
