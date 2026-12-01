@@ -81,6 +81,7 @@ pub struct ApiServer {
     ping_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
+    autostart_lock: Arc<Mutex<()>>,
     lifecycle_state: Arc<AtomicU8>,
     autostart_backend: Option<Arc<dyn AutostartBackend>>,
     #[cfg(test)]
@@ -111,6 +112,7 @@ impl ApiServer {
             ping_semaphore: Arc::new(Semaphore::new(MAX_PING_CONCURRENCY)),
             mutation_semaphore: Arc::new(Semaphore::new(MAX_MUTATION_CONCURRENCY)),
             mutation_lock: Arc::new(Mutex::new(())),
+            autostart_lock: Arc::new(Mutex::new(())),
             lifecycle_state: Arc::new(AtomicU8::new(LIFECYCLE_IDLE)),
             autostart_backend: None,
             #[cfg(test)]
@@ -259,6 +261,7 @@ impl ApiServer {
             let ping_semaphore = Arc::clone(&self.ping_semaphore);
             let mutation_semaphore = Arc::clone(&self.mutation_semaphore);
             let mutation_lock = Arc::clone(&self.mutation_lock);
+            let autostart_lock = Arc::clone(&self.autostart_lock);
             let lifecycle_state = Arc::clone(&self.lifecycle_state);
             let autostart_backend = self.autostart_backend.clone();
             #[cfg(test)]
@@ -288,6 +291,7 @@ impl ApiServer {
                     ping_semaphore,
                     mutation_semaphore,
                     mutation_lock,
+                    autostart_lock,
                     lifecycle_state,
                     autostart_backend,
                     elevate_runner,
@@ -1230,6 +1234,7 @@ mod tests {
         let re2 = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
         let nodes2 = Arc::new(RwLock::new(HashMap::new()));
         let mut_lock = Arc::new(Mutex::new(()));
+        let as_lock = Arc::new(Mutex::new(()));
         let mut_sem = Arc::new(Semaphore::new(4));
         let ping_sem = Arc::new(Semaphore::new(4));
         let lifecycle = Arc::new(AtomicU8::new(LIFECYCLE_IDLE));
@@ -1252,6 +1257,7 @@ mod tests {
                 ping_sem,
                 mut_sem,
                 mut_lock,
+                as_lock,
                 lifecycle,
                 None,
                 None,
@@ -1537,8 +1543,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_p2_api_concurrent_elevate_and_shutdown_tristate_gate() {
-        // 单一三态 AtomicU8 闸门：极端并发 POST /api/transparent/elevate 与 POST /api/system/shutdown 必有且仅有 1 笔成功，绝不同时双失败
+    async fn test_p2_api_autostart_strict_schema_lock_isolation_and_tristate_gate() {
+        use crate::autostart::test_support::MockAutostartBackend;
+
+        // 1. `AutostartUpdateRequest` deny_unknown_fields + 慢 autostart 不阻塞常规规则写入 mutation_lock
+        let mgr = Arc::new(ConnectionManager::new());
+        let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+        let nodes = Arc::new(RwLock::new(HashMap::new()));
+        let mock_backend = Arc::new(MockAutostartBackend::new(false, false));
+        mock_backend.faults.lock().unwrap().apply_delay = Some(Duration::from_millis(450));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let srv = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr, re, nodes)
+            .with_autostart_backend(
+                Arc::clone(&mock_backend) as Arc<dyn crate::autostart::AutostartBackend>
+            )
+            .with_shutdown_sender(shutdown_tx.clone());
+        let listener = srv.bind().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let server_task = tokio::spawn(async move { srv.run(listener, shutdown_rx).await });
+
+        // 1a. 未知字段 `hidden` 必须被 deny_unknown_fields 拒绝（400 ERR_INVALID_AUTOSTART_BODY）
+        let bad_body = r#"{"enabled":true,"hidden":false}"#;
+        let bad_resp = raw_http(
+            addr,
+            &format!(
+                "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            bad_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "unknown field in /api/autostart must return 400: {bad_resp}"
+        );
+        assert!(bad_resp.contains("ERR_INVALID_AUTOSTART_BODY"));
+
+        // 1b. 启动耗时 450ms 的 POST /api/autostart，同时并发执行 POST /api/rules/default，后者绝不得被 autostart_lock 阻塞
+        let ok_body = r#"{"enabled":true,"mode":"standard","hidden_console":true}"#;
+        let as_task = tokio::spawn(async move {
+            raw_http(
+                addr,
+                &format!(
+                    "POST /api/autostart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_body}",
+                    ok_body.len()
+                ),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let rule_start = std::time::Instant::now();
+        let def_body = r#"{"action":"Block"}"#;
+        let def_resp = raw_http(
+            addr,
+            &format!(
+                "POST /api/rules/default HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{def_body}",
+                def_body.len()
+            ),
+        )
+        .await;
+        let rule_elapsed = rule_start.elapsed();
+        assert!(def_resp.starts_with("HTTP/1.1 200 OK"), "resp: {def_resp}");
+        assert!(
+            rule_elapsed < Duration::from_millis(250),
+            "POST /api/rules/default must NOT wait on slow /api/autostart (elapsed={:?})",
+            rule_elapsed
+        );
+        let as_resp = as_task.await.unwrap();
+        assert!(as_resp.starts_with("HTTP/1.1 200 OK"), "as_resp: {as_resp}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+
+        // 2. 单一三态 AtomicU8 闸门：极端并发 POST /api/transparent/elevate 与 POST /api/system/shutdown 必有且仅有 1 笔成功，绝不同时双失败
         let mgr2 = Arc::new(ConnectionManager::new());
         let re2 = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
         let nodes2 = Arc::new(RwLock::new(HashMap::new()));

@@ -9,6 +9,7 @@ use crate::autostart::{
 use crate::control::ControlError;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutostartUpdateRequest {
     pub enabled: bool,
     pub mode: Option<String>,
@@ -16,9 +17,15 @@ pub struct AutostartUpdateRequest {
 }
 
 pub fn resolve_default_config_path(config_store_path: Option<&Path>) -> PathBuf {
-    config_store_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("flowx.xml"))
+    if let Some(p) = config_store_path {
+        return p.to_path_buf();
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("flowx.xml");
+    }
+    PathBuf::from("flowx.xml")
 }
 
 pub fn parse_mode_preference(raw: Option<&str>) -> Result<AutostartModePreference, ControlError> {
@@ -30,7 +37,7 @@ pub fn parse_mode_preference(raw: Option<&str>) -> Result<AutostartModePreferenc
     }
 }
 
-fn map_autostart_error(err: AutostartError) -> ControlError {
+fn map_autostart_error(err: AutostartError, is_query: bool) -> ControlError {
     match err {
         AutostartError::RequiresAdmin(detail) => ControlError::conflict_with_detail(
             "ERR_AUTOSTART_REQUIRES_ADMIN",
@@ -47,16 +54,26 @@ fn map_autostart_error(err: AutostartError) -> ControlError {
             "error.autostart_invalid_path",
             detail,
         ),
-        AutostartError::BackendFailed(detail) => ControlError::internal_with_detail(
-            "ERR_AUTOSTART_APPLY_FAILED",
-            "error.autostart_apply_failed",
-            detail,
-        ),
+        AutostartError::BackendFailed(detail) => {
+            if is_query {
+                ControlError::internal_with_detail(
+                    "ERR_AUTOSTART_STATUS_FAILED",
+                    "error.autostart_status_failed",
+                    detail,
+                )
+            } else {
+                ControlError::internal_with_detail(
+                    "ERR_AUTOSTART_APPLY_FAILED",
+                    "error.autostart_apply_failed",
+                    detail,
+                )
+            }
+        }
     }
 }
 
 pub fn get_autostart_status(config_path: &Path) -> Result<AutostartStatus, ControlError> {
-    query_status(config_path).map_err(map_autostart_error)
+    query_status(config_path).map_err(|e| map_autostart_error(e, true))
 }
 
 pub fn get_autostart_status_with_backend(
@@ -64,7 +81,8 @@ pub fn get_autostart_status_with_backend(
     exe_path: Option<&Path>,
     config_path: Option<&Path>,
 ) -> Result<AutostartStatus, ControlError> {
-    query_status_with_backend(backend, exe_path, config_path, None).map_err(map_autostart_error)
+    query_status_with_backend(backend, exe_path, config_path, None)
+        .map_err(|e| map_autostart_error(e, true))
 }
 
 pub fn apply_autostart_update(
@@ -74,7 +92,7 @@ pub fn apply_autostart_update(
     let mode_pref = parse_mode_preference(req.mode.as_deref())?;
     let hidden_console = req.hidden_console.unwrap_or(true);
     apply_autostart(req.enabled, mode_pref, hidden_console, config_path)
-        .map_err(map_autostart_error)
+        .map_err(|e| map_autostart_error(e, false))
 }
 
 pub fn apply_autostart_update_with_backend(
@@ -93,7 +111,7 @@ pub fn apply_autostart_update_with_backend(
         exe_path,
         config_path,
     )
-    .map_err(map_autostart_error)
+    .map_err(|e| map_autostart_error(e, false))
 }
 
 #[cfg(test)]

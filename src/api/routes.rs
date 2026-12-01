@@ -47,6 +47,7 @@ pub(super) async fn handle_api_request(
     ping_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
+    autostart_lock: Arc<Mutex<()>>,
     lifecycle_state: Arc<AtomicU8>,
     autostart_backend: Option<Arc<dyn AutostartBackend>>,
     elevate_runner: Option<ElevateRunner>,
@@ -481,6 +482,57 @@ pub(super) async fn handle_api_request(
         return Ok(());
     }
 
+    // POST|PUT /api/autostart：使用独立 `autostart_lock` 串行化外部 OS 注册表/计划任务写操作，
+    // 既不无效克隆节点/规则表，也不会阻塞或饿死共享 `mutation_lock` 上的常规配置变更接口。
+    if matches!(method, "POST" | "PUT") && path == "/api/autostart" {
+        let Ok(_as_guard) =
+            tokio::time::timeout(Duration::from_secs(15), autostart_lock.lock()).await
+        else {
+            send_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                JSON_CONTENT_TYPE,
+                &json_error(locale, "ERR_OVERLOADED", "error.mutation_overloaded"),
+            )
+            .await?;
+            return Ok(());
+        };
+        let lc = lifecycle_state.load(Ordering::Acquire);
+        if lc == LIFECYCLE_SHUTTING_DOWN || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
+            let (st, code, key) = if lc == LIFECYCLE_ELEVATING {
+                (
+                    "409 Conflict",
+                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
+                    "error.transparent_elevate_in_progress",
+                )
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                )
+            };
+            send_http_response(
+                &mut stream,
+                st,
+                JSON_CONTENT_TYPE,
+                &json_error(locale, code, key),
+            )
+            .await?;
+            return Ok(());
+        }
+        let (status, content_type, body) = handle_autostart_update(
+            req_body,
+            config_store.clone(),
+            autostart_backend.clone(),
+            locale,
+        )
+        .await;
+        drop(_as_guard);
+        send_http_response(&mut stream, status, content_type, &body).await?;
+        return Ok(());
+    }
+
     let is_mutation = is_mutation_endpoint(method, path);
     let (mut mutation_guard, mut mutation_sem_permit) = if is_mutation {
         let Ok(sem_permit) = mutation_semaphore.try_acquire() else {
@@ -684,15 +736,6 @@ pub(super) async fn handle_api_request(
         ("GET", "/api/autostart/status") => {
             handle_autostart_status(config_store.clone(), autostart_backend.clone(), locale).await
         }
-        ("POST" | "PUT", "/api/autostart") => {
-            handle_autostart_update(
-                req_body,
-                config_store.clone(),
-                autostart_backend.clone(),
-                locale,
-            )
-            .await
-        }
         _ => (
             "404 Not Found",
             JSON_CONTENT_TYPE,
@@ -812,7 +855,7 @@ pub(super) fn is_mutation_endpoint(method: &str, path: &str) -> bool {
                     | "/api/rules/move"
                     | "/api/transparent/toggle"
             )
-            | ("PUT" | "POST", "/api/transparent/config" | "/api/autostart")
+            | ("PUT" | "POST", "/api/transparent/config")
     )
 }
 

@@ -32,8 +32,8 @@ pub(super) async fn handle_autostart_status(
         Ok(Err(err)) => control_error_to_http(err, locale),
         Err(join_err) => control_error_to_http(
             ControlError::internal_with_detail(
-                "ERR_AUTOSTART_APPLY_FAILED",
-                "error.autostart_apply_failed",
+                "ERR_AUTOSTART_STATUS_FAILED",
+                "error.autostart_status_failed",
                 format!("Autostart status background task failed: {join_err}"),
             ),
             locale,

@@ -263,8 +263,10 @@ fn translate_zh(key: &str) -> &'static str {
         "error.server_shutting_down" => "FlowX 服务正在关闭，暂不接受新的变更请求",
 
         // 开机自启动与生命周期
-        "error.invalid_autostart_body" => "开机自启动请求体格式无效",
-        "error.autostart_invalid_mode" => "无效的自启动模式，仅支持 auto / standard / elevated",
+        "error.invalid_autostart_body" => "开机自启动请求体格式无效或包含未知字段",
+        "error.autostart_invalid_mode" => {
+            "无效的自启动模式，仅支持 auto / standard（别名 run、registry）/ elevated（别名 task、admin）"
+        }
         "error.autostart_requires_admin" => {
             "配置或管理提权计划任务自启动需要以管理员身份运行 FlowX"
         }
@@ -272,8 +274,9 @@ fn translate_zh(key: &str) -> &'static str {
             "当前进程处于 Windows 低完整性级别，无法修改登录自启动配置，请将程序移至普通目录或以标准/管理员权限启动"
         }
         "error.autostart_invalid_path" => {
-            "程序路径或配置文件路径不安全或格式无效，拒绝写入开机自启动"
+            "程序路径或配置文件路径无效、包含环境变量展开语法（%）或不安全，拒绝写入开机自启动"
         }
+        "error.autostart_status_failed" => "查询 Windows 开机自启动状态失败",
         "error.autostart_apply_failed" => "应用 Windows 开机自启动配置失败",
         "error.shutdown_unavailable" => "当前服务实例未挂载优雅停机通道",
 
@@ -425,9 +428,11 @@ fn translate_en(key: &str) -> &'static str {
         }
 
         // Auto-start & lifecycle
-        "error.invalid_autostart_body" => "Invalid auto-start request payload",
+        "error.invalid_autostart_body" => {
+            "Invalid auto-start request payload or unknown fields present"
+        }
         "error.autostart_invalid_mode" => {
-            "Invalid auto-start mode; only auto / standard / elevated are supported"
+            "Invalid auto-start mode; supported values: auto / standard (aliases: run, registry) / elevated (aliases: task, admin)"
         }
         "error.autostart_requires_admin" => {
             "Administrator privileges are required to manage elevated scheduled-task auto-start"
@@ -436,8 +441,9 @@ fn translate_en(key: &str) -> &'static str {
             "Current process is running at Windows Low Integrity Level and cannot modify login auto-start; move FlowX to a standard directory or run with standard/Administrator privileges"
         }
         "error.autostart_invalid_path" => {
-            "Executable or configuration path is invalid or untrusted; refusing to register auto-start"
+            "Executable or configuration path is invalid, contains environment variable expansion syntax, or is untrusted; refusing to register auto-start"
         }
+        "error.autostart_status_failed" => "Failed to query Windows auto-start status",
         "error.autostart_apply_failed" => "Failed to apply Windows auto-start configuration",
         "error.shutdown_unavailable" => {
             "Graceful shutdown channel is unavailable on this server instance"
@@ -537,6 +543,7 @@ mod tests {
             "error.autostart_requires_admin",
             "error.autostart_low_integrity",
             "error.autostart_invalid_path",
+            "error.autostart_status_failed",
             "error.autostart_apply_failed",
             "error.shutdown_unavailable",
         ] {
