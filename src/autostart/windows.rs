@@ -1,16 +1,23 @@
 use std::ffi::c_void;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, FreeLibrary, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION,
+    STARTUPINFOW, WaitForSingleObject,
+};
 
 use super::{
     AUTOSTART_RUN_VALUE_NAME, AUTOSTART_TASK_NAME, AutostartBackend, AutostartConfigTarget,
@@ -18,7 +25,7 @@ use super::{
 };
 use crate::transparent::{
     current_user_sid_string, is_low_integrity_process, is_process_elevated, load_system32_library,
-    resolve_system32_executable,
+    quote_windows_arg, resolve_system32_executable,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -501,16 +508,396 @@ fn decode_windows_xml_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn looks_like_access_denied(stderr: &[u8]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchtasksErrorKind {
+    AccessDenied,
+    NotFound,
+    Unknown,
+}
+
+fn classify_schtasks_error(stderr: &[u8]) -> SchtasksErrorKind {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if text.contains("access is denied") || text.contains("0x80070005") || text.contains("拒绝访问")
+    if text.contains("0x80070005")
+        || text.contains("access is denied")
+        || text.contains("拒绝访问")
+        // GBK 编码的「拒绝访问」字节序列: BE DC BE F8 B7 C3 CE CA
+        || stderr
+            .windows(8)
+            .any(|w| w == [0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA])
     {
-        return true;
+        return SchtasksErrorKind::AccessDenied;
     }
-    // GBK 编码的「拒绝访问」字节序列: BE DC BE F8 B7 C3 CE CA
-    stderr
-        .windows(8)
-        .any(|w| w == [0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA])
+    if text.contains("0x80070002")
+        || text.contains("0x80070003")
+        || text.contains("cannot find the file specified")
+        || text.contains("cannot find the path specified")
+        || text.contains("does not exist")
+        || text.contains("系统找不到指定的文件")
+        || text.contains("系统找不到指定的路径")
+        // GBK 编码的「系统找不到指定的文件」
+        || stderr.windows(20).any(|w| {
+            w == [
+                0xCF, 0xB5, 0xCD, 0xB3, 0xD5, 0xD2, 0xB2, 0xBB, 0xB5, 0xBD, 0xD6, 0xB8, 0xB6, 0xA8,
+                0xB5, 0xC4, 0xCE, 0xC4, 0xBC, 0xFE,
+            ]
+        })
+        // GBK 编码的「系统找不到指定的路径」
+        || stderr.windows(20).any(|w| {
+            w == [
+                0xCF, 0xB5, 0xCD, 0xB3, 0xD5, 0xD2, 0xB2, 0xBB, 0xB5, 0xBD, 0xD6, 0xB8, 0xB6, 0xA8,
+                0xB5, 0xC4, 0xC2, 0xB7, 0xBE, 0xB6,
+            ]
+        })
+    {
+        return SchtasksErrorKind::NotFound;
+    }
+    SchtasksErrorKind::Unknown
+}
+
+fn looks_like_access_denied(stderr: &[u8]) -> bool {
+    classify_schtasks_error(stderr) == SchtasksErrorKind::AccessDenied
+}
+
+// =============================================================================
+// Win32 Task Scheduler 2.0 COM 只读探测（语言无关结构化 HRESULT，避免 schtasks 文本误判）
+// =============================================================================
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const CLSID_TASK_SCHEDULER: Guid = Guid {
+    data1: 0x0f87_369f,
+    data2: 0xa4e5,
+    data3: 0x4cfc,
+    data4: [0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd],
+};
+
+const IID_ITASK_SERVICE: Guid = Guid {
+    data1: 0x2fab_a4c7,
+    data2: 0x4da9,
+    data3: 0x4013,
+    data4: [0x96, 0x97, 0x20, 0xcc, 0x3f, 0xd4, 0x0f, 0x85],
+};
+
+const CLSCTX_INPROC_SERVER: u32 = 1;
+const COINIT_MULTITHREADED: u32 = 0;
+const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+const HRESULT_PATH_NOT_FOUND: i32 = 0x8007_0003u32 as i32;
+const HRESULT_ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ComVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    #[cfg(target_pointer_width = "64")]
+    data: [u64; 2],
+    #[cfg(target_pointer_width = "32")]
+    data: [u64; 1],
+}
+
+impl ComVariant {
+    const fn empty() -> Self {
+        Self {
+            vt: 0,
+            r1: 0,
+            r2: 0,
+            r3: 0,
+            #[cfg(target_pointer_width = "64")]
+            data: [0; 2],
+            #[cfg(target_pointer_width = "32")]
+            data: [0; 1],
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<ComVariant>() == 24);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<ComVariant>() == 16);
+
+type Bstr = *mut u16;
+type CoInitializeExFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+type CoUninitializeFn = unsafe extern "system" fn();
+type CoCreateInstanceFn =
+    unsafe extern "system" fn(*const Guid, *mut c_void, u32, *const Guid, *mut *mut c_void) -> i32;
+type SysAllocStringFn = unsafe extern "system" fn(*const u16) -> Bstr;
+type SysFreeStringFn = unsafe extern "system" fn(Bstr);
+type SysStringLenFn = unsafe extern "system" fn(Bstr) -> u32;
+
+type UnknownReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+type TaskServiceGetFolderFn = unsafe extern "system" fn(*mut c_void, Bstr, *mut *mut c_void) -> i32;
+type TaskServiceConnectFn =
+    unsafe extern "system" fn(*mut c_void, ComVariant, ComVariant, ComVariant, ComVariant) -> i32;
+type TaskFolderGetTaskFn = unsafe extern "system" fn(*mut c_void, Bstr, *mut *mut c_void) -> i32;
+type RegisteredTaskGetXmlFn = unsafe extern "system" fn(*mut c_void, *mut Bstr) -> i32;
+
+struct OleComApi {
+    _ole32: usize,
+    _oleaut32: usize,
+    co_init: CoInitializeExFn,
+    co_uninit: CoUninitializeFn,
+    co_create: CoCreateInstanceFn,
+    sys_alloc: SysAllocStringFn,
+    sys_free: SysFreeStringFn,
+    sys_len: SysStringLenFn,
+}
+
+static OLE_COM_API: OnceLock<Option<OleComApi>> = OnceLock::new();
+
+fn load_ole_com_api() -> Option<&'static OleComApi> {
+    OLE_COM_API
+        .get_or_init(|| unsafe {
+            let Ok(ole32) = load_system32_library("ole32.dll") else {
+                return None;
+            };
+            let Ok(oleaut32) = load_system32_library("oleaut32.dll") else {
+                FreeLibrary(ole32);
+                return None;
+            };
+            macro_rules! load_fn {
+                ($module:expr, $cstr:expr, $ty:ty) => {{
+                    match GetProcAddress($module, $cstr.as_ptr().cast::<u8>()) {
+                        Some(p) => {
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+                        }
+                        None => {
+                            FreeLibrary(oleaut32);
+                            FreeLibrary(ole32);
+                            return None;
+                        }
+                    }
+                }};
+            }
+            Some(OleComApi {
+                _ole32: ole32 as usize,
+                _oleaut32: oleaut32 as usize,
+                co_init: load_fn!(ole32, c"CoInitializeEx", CoInitializeExFn),
+                co_uninit: load_fn!(ole32, c"CoUninitialize", CoUninitializeFn),
+                co_create: load_fn!(ole32, c"CoCreateInstance", CoCreateInstanceFn),
+                sys_alloc: load_fn!(oleaut32, c"SysAllocString", SysAllocStringFn),
+                sys_free: load_fn!(oleaut32, c"SysFreeString", SysFreeStringFn),
+                sys_len: load_fn!(oleaut32, c"SysStringLen", SysStringLenFn),
+            })
+        })
+        .as_ref()
+}
+
+struct ComObj(*mut c_void);
+
+impl ComObj {
+    unsafe fn vtable_entry(&self, index: usize) -> *const c_void {
+        unsafe {
+            let vtable = *(self.0.cast::<*const *const c_void>());
+            *vtable.add(index)
+        }
+    }
+}
+
+impl Drop for ComObj {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release =
+                    std::mem::transmute::<*const c_void, UnknownReleaseFn>(self.vtable_entry(2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+struct BstrGuard {
+    api: &'static OleComApi,
+    ptr: Bstr,
+}
+
+impl BstrGuard {
+    fn from_str(api: &'static OleComApi, text: &str) -> Option<Self> {
+        let wide = to_wide_null(text);
+        let ptr = unsafe { (api.sys_alloc)(wide.as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { api, ptr })
+        }
+    }
+
+    fn adopt(api: &'static OleComApi, ptr: Bstr) -> Self {
+        Self { api, ptr }
+    }
+
+    fn to_string_lossy(&self) -> String {
+        if self.ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let len = (self.api.sys_len)(self.ptr) as usize;
+            let slice = std::slice::from_raw_parts(self.ptr, len);
+            String::from_utf16_lossy(slice)
+        }
+    }
+}
+
+impl Drop for BstrGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                (self.api.sys_free)(self.ptr);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComTaskQuery {
+    Found(String),
+    NotFound,
+    AccessDenied,
+    Error(String),
+}
+
+fn split_task_folder_and_name(full_path: &str) -> (&str, &str) {
+    let trimmed = full_path.trim();
+    if let Some(pos) = trimmed.rfind('\\') {
+        let folder = if pos == 0 { r"\" } else { &trimmed[..pos] };
+        let name = &trimmed[pos + 1..];
+        (folder, name)
+    } else {
+        (r"\", trimmed)
+    }
+}
+
+fn query_task_via_com(full_task_path: &str) -> ComTaskQuery {
+    let Some(api) = load_ole_com_api() else {
+        return ComTaskQuery::Error("ole32.dll/oleaut32.dll unavailable".to_string());
+    };
+    let (folder_str, name_str) = split_task_folder_and_name(full_task_path);
+    if name_str.is_empty() {
+        return ComTaskQuery::Error("empty scheduled task name".to_string());
+    }
+
+    unsafe {
+        let hr_init = (api.co_init)(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        let should_uninit = hr_init >= 0;
+        if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+            return ComTaskQuery::Error(format!(
+                "CoInitializeEx failed (HRESULT 0x{:08X})",
+                hr_init as u32
+            ));
+        }
+        struct ComUninitGuard(&'static OleComApi, bool);
+        impl Drop for ComUninitGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    unsafe {
+                        (self.0.co_uninit)();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComUninitGuard(api, should_uninit);
+
+        let mut svc_raw: *mut c_void = std::ptr::null_mut();
+        let hr_create = (api.co_create)(
+            &CLSID_TASK_SCHEDULER,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITASK_SERVICE,
+            &mut svc_raw,
+        );
+        if hr_create < 0 || svc_raw.is_null() {
+            return ComTaskQuery::Error(format!(
+                "CoCreateInstance(TaskScheduler) failed (HRESULT 0x{:08X})",
+                hr_create as u32
+            ));
+        }
+        let svc = ComObj(svc_raw);
+
+        // ITaskService::Connect (vtable slot 10)
+        let connect =
+            std::mem::transmute::<*const c_void, TaskServiceConnectFn>(svc.vtable_entry(10));
+        let empty = ComVariant::empty();
+        let hr_conn = connect(svc.0, empty, empty, empty, empty);
+        if hr_conn == HRESULT_ACCESS_DENIED {
+            return ComTaskQuery::AccessDenied;
+        }
+        if hr_conn < 0 {
+            return ComTaskQuery::Error(format!(
+                "ITaskService::Connect failed (HRESULT 0x{:08X})",
+                hr_conn as u32
+            ));
+        }
+
+        let Some(folder_bstr) = BstrGuard::from_str(api, folder_str) else {
+            return ComTaskQuery::Error("SysAllocString failed for task folder".to_string());
+        };
+        let Some(name_bstr) = BstrGuard::from_str(api, name_str) else {
+            return ComTaskQuery::Error("SysAllocString failed for task name".to_string());
+        };
+
+        // ITaskService::GetFolder (vtable slot 7)
+        let get_folder =
+            std::mem::transmute::<*const c_void, TaskServiceGetFolderFn>(svc.vtable_entry(7));
+        let mut folder_raw: *mut c_void = std::ptr::null_mut();
+        let hr_folder = get_folder(svc.0, folder_bstr.ptr, &mut folder_raw);
+        if hr_folder == HRESULT_FILE_NOT_FOUND || hr_folder == HRESULT_PATH_NOT_FOUND {
+            return ComTaskQuery::NotFound;
+        }
+        if hr_folder == HRESULT_ACCESS_DENIED {
+            return ComTaskQuery::AccessDenied;
+        }
+        if hr_folder < 0 || folder_raw.is_null() {
+            return ComTaskQuery::Error(format!(
+                "ITaskService::GetFolder('{}') failed (HRESULT 0x{:08X})",
+                folder_str, hr_folder as u32
+            ));
+        }
+        let folder = ComObj(folder_raw);
+
+        // ITaskFolder::GetTask (vtable slot 13)
+        let get_task =
+            std::mem::transmute::<*const c_void, TaskFolderGetTaskFn>(folder.vtable_entry(13));
+        let mut task_raw: *mut c_void = std::ptr::null_mut();
+        let hr_task = get_task(folder.0, name_bstr.ptr, &mut task_raw);
+        if hr_task == HRESULT_FILE_NOT_FOUND || hr_task == HRESULT_PATH_NOT_FOUND {
+            return ComTaskQuery::NotFound;
+        }
+        if hr_task == HRESULT_ACCESS_DENIED {
+            return ComTaskQuery::AccessDenied;
+        }
+        if hr_task < 0 || task_raw.is_null() {
+            return ComTaskQuery::Error(format!(
+                "ITaskFolder::GetTask('{}') failed (HRESULT 0x{:08X})",
+                name_str, hr_task as u32
+            ));
+        }
+        let task = ComObj(task_raw);
+
+        // IRegisteredTask::get_Xml (vtable slot 20)
+        let get_xml =
+            std::mem::transmute::<*const c_void, RegisteredTaskGetXmlFn>(task.vtable_entry(20));
+        let mut xml_bstr: Bstr = std::ptr::null_mut();
+        let hr_xml = get_xml(task.0, &mut xml_bstr);
+        if hr_xml == HRESULT_ACCESS_DENIED {
+            return ComTaskQuery::AccessDenied;
+        }
+        if hr_xml < 0 || xml_bstr.is_null() {
+            return ComTaskQuery::Error(format!(
+                "IRegisteredTask::get_Xml failed (HRESULT 0x{:08X})",
+                hr_xml as u32
+            ));
+        }
+        let xml_guard = BstrGuard::adopt(api, xml_bstr);
+        ComTaskQuery::Found(xml_guard.to_string_lossy())
+    }
 }
 
 fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
@@ -544,39 +931,70 @@ impl AutostartBackend for WindowsAutostartBackend {
         let run_startup_approved =
             reg.query_binary_value(STARTUP_APPROVED_SUBKEY, AUTOSTART_RUN_VALUE_NAME)?;
 
-        let (task_xml, task_query_warning) = match run_schtasks_bounded(&[
-            "/Query",
-            "/TN",
-            AUTOSTART_TASK_NAME,
-            "/XML",
-        ]) {
-            Ok(out) if out.success => {
-                let decoded = decode_windows_xml_bytes(&out.stdout);
-                if decoded.contains("<Task") {
-                    (Some(decoded), None)
+        // 优先经由 Win32 Task Scheduler 2.0 COM 获取结构化 HRESULT（语言无关且无需派生子进程）；
+        // 仅在 COM 初始化失败时回退至 schtasks.exe，且未知错误严格 fail-closed 保留 task_query_warning。
+        let (task_xml, task_query_warning) = match query_task_via_com(AUTOSTART_TASK_NAME) {
+            ComTaskQuery::Found(xml) => {
+                if xml.contains("<Task") {
+                    (Some(xml), None)
                 } else {
-                    (None, None)
-                }
-            }
-            Ok(out) => {
-                if looks_like_access_denied(&out.stderr) {
                     (
                         None,
                         Some(
-                            "Unable to inspect scheduled task \\FlowX\\AutoStart without Administrator privileges."
+                            "Scheduled task \\FlowX\\AutoStart returned unexpected XML payload."
                                 .to_string(),
                         ),
                     )
-                } else {
-                    (None, None)
                 }
             }
-            Err(e) => (
+            ComTaskQuery::NotFound => (None, None),
+            ComTaskQuery::AccessDenied => (
                 None,
-                Some(format!(
-                    "Scheduled task inspection degraded ({e}); reporting registry state only."
-                )),
+                Some(
+                    "Unable to inspect scheduled task \\FlowX\\AutoStart without Administrator privileges (HRESULT 0x80070005)."
+                        .to_string(),
+                ),
             ),
+            ComTaskQuery::Error(com_err) => {
+                match run_schtasks_bounded(&["/Query", "/TN", AUTOSTART_TASK_NAME, "/XML"]) {
+                    Ok(out) if out.success => {
+                        let decoded = decode_windows_xml_bytes(&out.stdout);
+                        if decoded.contains("<Task") {
+                            (Some(decoded), None)
+                        } else {
+                            (
+                                None,
+                                Some(format!(
+                                    "Scheduled task inspection returned unexpected XML after COM fallback ({com_err})."
+                                )),
+                            )
+                        }
+                    }
+                    Ok(out) => match classify_schtasks_error(&out.stderr) {
+                        SchtasksErrorKind::NotFound => (None, None),
+                        SchtasksErrorKind::AccessDenied => (
+                            None,
+                            Some(
+                                "Unable to inspect scheduled task \\FlowX\\AutoStart without Administrator privileges."
+                                    .to_string(),
+                            ),
+                        ),
+                        SchtasksErrorKind::Unknown => (
+                            None,
+                            Some(format!(
+                                "Unable to verify scheduled task \\FlowX\\AutoStart (COM: {com_err}; schtasks exit={:?}).",
+                                out.exit_code
+                            )),
+                        ),
+                    },
+                    Err(e) => (
+                        None,
+                        Some(format!(
+                            "Scheduled task inspection failed (COM: {com_err}; schtasks: {e})."
+                        )),
+                    ),
+                }
+            }
         };
 
         Ok(RawAutostartState {
@@ -648,7 +1066,7 @@ impl AutostartBackend for WindowsAutostartBackend {
         ])?;
         if out.success {
             Ok(())
-        } else if looks_like_access_denied(&out.stderr) {
+        } else if !is_process_elevated() || looks_like_access_denied(&out.stderr) {
             Err(AutostartError::RequiresAdmin(
                 "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
                     .to_string(),
@@ -665,32 +1083,297 @@ impl AutostartBackend for WindowsAutostartBackend {
     fn remove_elevated_task(&self) -> Result<(), AutostartError> {
         let out = run_schtasks_bounded(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])?;
         if out.success {
-            Ok(())
-        } else if looks_like_access_denied(&out.stderr) {
-            Err(AutostartError::RequiresAdmin(
+            return Ok(());
+        }
+        let err_kind = classify_schtasks_error(&out.stderr);
+        if err_kind == SchtasksErrorKind::AccessDenied {
+            return Err(AutostartError::RequiresAdmin(
                 "Administrator privileges are required to remove the elevated Windows scheduled task (\\FlowX\\AutoStart)."
                     .to_string(),
-            ))
-        } else {
-            // 若任务已不存在则幂等成功，其他错误向上返回
-            let check = run_schtasks_bounded(&["/Query", "/TN", AUTOSTART_TASK_NAME])?;
-            if !check.success && !looks_like_access_denied(&check.stderr) {
-                return Ok(());
+            ));
+        }
+
+        // 严禁把未知失败或非中英文拒绝访问误判为“任务不存在”：
+        // 必须经由 COM 结构化 HRESULT（0x80070002/0x80070003）或明确 NotFound 才幂等返回 Ok(())。
+        match query_task_via_com(AUTOSTART_TASK_NAME) {
+            ComTaskQuery::NotFound => Ok(()),
+            ComTaskQuery::AccessDenied => Err(AutostartError::RequiresAdmin(
+                "Administrator privileges are required to remove the elevated Windows scheduled task (\\FlowX\\AutoStart) (HRESULT 0x80070005)."
+                    .to_string(),
+            )),
+            ComTaskQuery::Found(_) => {
+                if !is_process_elevated() {
+                    return Err(AutostartError::RequiresAdmin(
+                        "Administrator privileges are required to remove the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                            .to_string(),
+                    ));
+                }
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(AutostartError::BackendFailed(format!(
+                    "schtasks /Delete failed while task still exists (exit={:?}): {}",
+                    out.exit_code, msg
+                )))
             }
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(AutostartError::BackendFailed(format!(
-                "schtasks /Delete failed (exit={:?}): {}",
-                out.exit_code, msg
-            )))
+            ComTaskQuery::Error(com_err) => {
+                if err_kind == SchtasksErrorKind::NotFound {
+                    return Ok(());
+                }
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(AutostartError::BackendFailed(format!(
+                    "schtasks /Delete failed (exit={:?}: {}; COM verify: {})",
+                    out.exit_code, msg, com_err
+                )))
+            }
         }
     }
 }
 
-/// 引导进程调用：以 `CREATE_NO_WINDOW` 派生内部 `--background-worker` 守护进程，在 Win10 与 Win11（含 Windows Terminal）下均不残留黑框
+// =============================================================================
+// 后台静默启动就绪握手与有界大小轮转日志
+// =============================================================================
+
+const BG_READY_ADDR_ENV: &str = "FLOWX_BG_READY_ADDR";
+const BG_READY_TOKEN_ENV: &str = "FLOWX_BG_READY_TOKEN";
+const BG_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const BG_READY_REPLACE_PID_TIMEOUT: Duration = Duration::from_secs(30);
+const BG_HANDSHAKE_MAX_BYTES: usize = 4096;
+
+/// 后台静默日志文件单文件上限（16 MiB；加上 `.prev` 历史文件总占用不超过 ~32 MiB）
+pub const MAX_BACKGROUND_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+static BG_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_background_ready_token() -> String {
+    let seq = BG_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), nanos, seq)
+}
+
+/// 后台子进程向父启动器回传就绪或失败原因的一次性握手通知器
+pub struct BackgroundReadyNotifier {
+    target: Option<(String, String)>,
+    sent: bool,
+}
+
+impl BackgroundReadyNotifier {
+    pub fn from_env() -> Self {
+        let addr = std::env::var(BG_READY_ADDR_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let token = std::env::var(BG_READY_TOKEN_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            target: addr.zip(token),
+            sent: false,
+        }
+    }
+
+    pub fn mark_ready(&mut self) {
+        if self.sent {
+            return;
+        }
+        self.sent = true;
+        if let Some((ref addr, ref token)) = self.target {
+            send_background_handshake_line(addr, &format!("OK {token}\n"));
+        }
+    }
+
+    pub fn mark_failed(&mut self, err_msg: &str) {
+        if self.sent {
+            return;
+        }
+        self.sent = true;
+        if let Some((ref addr, ref token)) = self.target {
+            let clean: String = err_msg
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .take(2048)
+                .collect();
+            send_background_handshake_line(addr, &format!("ERR {token} {clean}\n"));
+        }
+    }
+}
+
+impl Drop for BackgroundReadyNotifier {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.mark_failed("FlowX background worker exited before becoming ready");
+        }
+    }
+}
+
+fn send_background_handshake_line(addr: &str, line: &str) {
+    let Ok(sock_addr) = addr.parse() else {
+        return;
+    };
+    if let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.write_all(line.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+enum HandshakePoll {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+fn poll_handshake_listener(listener: &TcpListener, token: &str) -> HandshakePoll {
+    let ok_prefix = format!("OK {token}");
+    let err_prefix = format!("ERR {token} ");
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; BG_HANDSHAKE_MAX_BYTES];
+                let mut total = 0usize;
+                while total < buf.len() {
+                    match stream.read(&mut buf[total..]) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n;
+                            if buf[..total].contains(&b'\n') {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let raw = String::from_utf8_lossy(&buf[..total]);
+                let line = raw.lines().next().unwrap_or("").trim();
+                if line == ok_prefix {
+                    return HandshakePoll::Ready;
+                }
+                if let Some(msg) = line.strip_prefix(&err_prefix) {
+                    let trimmed = msg.trim();
+                    return HandshakePoll::Failed(if trimmed.is_empty() {
+                        "FlowX background worker failed to start".to_string()
+                    } else {
+                        trimmed.to_string()
+                    });
+                }
+                // 忽略 token 不匹配的杂散连接，继续检查下一个排队连接
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return HandshakePoll::Pending,
+            Err(_) => return HandshakePoll::Pending,
+        }
+    }
+}
+
+fn build_child_unicode_env_block(extra: &[(&str, &str)]) -> Vec<u16> {
+    let mut entries: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let k_lossy = k.to_string_lossy();
+        if extra.iter().any(|(ek, _)| k_lossy.eq_ignore_ascii_case(ek)) {
+            continue;
+        }
+        entries.push((k.encode_wide().collect(), v.encode_wide().collect()));
+    }
+    for (ek, ev) in extra {
+        entries.push((ek.encode_utf16().collect(), ev.encode_utf16().collect()));
+    }
+    entries.sort_by(|(a, _), (b, _)| {
+        let au: Vec<u16> = a
+            .iter()
+            .map(|&c| {
+                if (b'a' as u16..=b'z' as u16).contains(&c) {
+                    c - 32
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let bu: Vec<u16> = b
+            .iter()
+            .map(|&c| {
+                if (b'a' as u16..=b'z' as u16).contains(&c) {
+                    c - 32
+                } else {
+                    c
+                }
+            })
+            .collect();
+        au.cmp(&bu)
+    });
+
+    let mut block: Vec<u16> = Vec::new();
+    for (k, v) in entries {
+        if k.is_empty() || k.contains(&0) || v.contains(&0) {
+            continue;
+        }
+        block.extend_from_slice(&k);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn wait_for_background_handshake(
+    listener: &TcpListener,
+    child_process: HANDLE,
+    token: &str,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match poll_handshake_listener(listener, token) {
+            HandshakePoll::Ready => return Ok(()),
+            HandshakePoll::Failed(msg) => return Err(io::Error::other(msg)),
+            HandshakePoll::Pending => {}
+        }
+
+        if unsafe { WaitForSingleObject(child_process, 0) } == WAIT_OBJECT_0 {
+            let mut exit_code: u32 = 1;
+            unsafe {
+                let _ = GetExitCodeProcess(child_process, &mut exit_code);
+            }
+            // 进程刚退出前可能已经写入了握手结果，退出后再排空一次监听队列避免竞态丢报错
+            match poll_handshake_listener(listener, token) {
+                HandshakePoll::Ready => return Ok(()),
+                HandshakePoll::Failed(msg) => return Err(io::Error::other(msg)),
+                HandshakePoll::Pending => {
+                    return Err(io::Error::other(format!(
+                        "FlowX background worker exited before becoming ready (exit code: {exit_code})"
+                    )));
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Timed out after {}s waiting for FlowX background worker to become ready",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// 引导进程调用：以 `CreateProcessW(bInheritHandles = FALSE, CREATE_NO_WINDOW)` 派生内部 `--background-worker`
+/// 守护进程，彻底避免子进程继承调用方 stdout/stderr 管道句柄导致脚本/CI 捕获输出永久卡死，
+/// 并等待子进程完成端口绑定与服务就绪（或快速传回启动失败原因与非零退出码）。
 pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
     let exe_path = std::env::current_exe()?;
     let mut child_args: Vec<String> = Vec::with_capacity(raw_args.len() + 1);
     let mut saw_background = false;
+    let mut has_replace_pid = false;
     for arg in raw_args.iter().skip(1) {
         if arg == "--background" {
             if !saw_background {
@@ -702,38 +1385,169 @@ pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
         if arg == "--background-worker" {
             continue;
         }
+        if arg == "--replace-pid" || arg.starts_with("--replace-pid=") {
+            has_replace_pid = true;
+        }
         child_args.push(arg.clone());
     }
     if !saw_background {
         child_args.push("--background-worker".to_string());
     }
 
-    let mut cmd = Command::new(&exe_path);
-    cmd.args(&child_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    let _child = cmd.spawn()?;
-    Ok(())
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let ready_addr = listener.local_addr()?.to_string();
+    let token = next_background_ready_token();
+
+    let exe_str = exe_path.to_string_lossy();
+    let mut cmd_line = quote_windows_arg(&exe_str);
+    for a in &child_args {
+        cmd_line.push(' ');
+        cmd_line.push_str(&quote_windows_arg(a));
+    }
+    let exe_w = to_wide_null(&exe_str);
+    let mut cmd_line_w = to_wide_null(&cmd_line);
+    let env_block = build_child_unicode_env_block(&[
+        (BG_READY_ADDR_ENV, &ready_addr),
+        (BG_READY_TOKEN_ENV, &token),
+    ]);
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            exe_w.as_ptr(),
+            cmd_line_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // bInheritHandles = FALSE：绝不继承父进程的任何管道/套接字句柄
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast::<c_void>(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+    let _thread_guard = HandleGuard(pi.hThread);
+    let _proc_guard = HandleGuard(pi.hProcess);
+
+    let timeout = if has_replace_pid {
+        BG_READY_REPLACE_PID_TIMEOUT
+    } else {
+        BG_READY_TIMEOUT
+    };
+    wait_for_background_handshake(&listener, pi.hProcess, &token, timeout)
 }
 
-/// 为后台静默模式打开轮转日志文件（`%LOCALAPPDATA%\FlowX\logs\flowx.log`，保留一份 `flowx.log.prev`）
-pub fn open_background_log_file() -> io::Result<(std::fs::File, PathBuf)> {
-    let log_dir = user_flowx_data_dir().join("logs");
-    std::fs::create_dir_all(&log_dir)?;
-    let log_path = log_dir.join("flowx.log");
-    let prev_path = log_dir.join("flowx.log.prev");
-    if log_path.exists() {
-        let _ = std::fs::remove_file(&prev_path);
-        let _ = std::fs::rename(&log_path, &prev_path);
+/// 运行期有界大小轮转日志文件写入器：单文件超过 `max_bytes` 时关闭句柄、滚动覆盖 `flowx.log.prev` 并重建 `flowx.log`，
+/// 防止后台常驻进程长期运行撑爆系统盘。
+pub struct RotatingLogFile {
+    log_path: PathBuf,
+    prev_path: PathBuf,
+    file: Option<std::fs::File>,
+    current_bytes: u64,
+    max_bytes: u64,
+}
+
+impl RotatingLogFile {
+    pub fn open_in_dir(log_dir: &Path, max_bytes: u64) -> io::Result<(Self, PathBuf)> {
+        std::fs::create_dir_all(log_dir)?;
+        let log_path = log_dir.join("flowx.log");
+        let prev_path = log_dir.join("flowx.log.prev");
+        if log_path.exists() {
+            let _ = std::fs::remove_file(&prev_path);
+            let _ = std::fs::rename(&log_path, &prev_path);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)?;
+        Ok((
+            Self {
+                log_path: log_path.clone(),
+                prev_path,
+                file: Some(file),
+                current_bytes: 0,
+                max_bytes: max_bytes.max(1),
+            },
+            log_path,
+        ))
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&log_path)?;
-    Ok((file, log_path))
+
+    fn rotate_now(&mut self) -> io::Result<()> {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+            drop(f);
+        }
+        let _ = std::fs::remove_file(&self.prev_path);
+        let _ = std::fs::rename(&self.log_path, &self.prev_path);
+        let fresh = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.log_path)?;
+        self.file = Some(fresh);
+        self.current_bytes = 0;
+        Ok(())
+    }
+}
+
+impl Write for RotatingLogFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.current_bytes > 0
+            && self.current_bytes.saturating_add(buf.len() as u64) > self.max_bytes
+        {
+            let _ = self.rotate_now();
+        }
+        if self.file.is_none() {
+            let reopened = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_path)?;
+            self.current_bytes = reopened.metadata().map(|m| m.len()).unwrap_or(0);
+            self.file = Some(reopened);
+        }
+        let f = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("background log file unavailable"))?;
+        let n = f.write(buf)?;
+        self.current_bytes = self.current_bytes.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(f) = self.file.as_mut() {
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// 为后台静默模式打开有界轮转日志文件（`%LOCALAPPDATA%\FlowX\logs\flowx.log`，单文件上限 16 MiB 并保留一份 `flowx.log.prev`）
+pub fn open_background_log_file() -> io::Result<(RotatingLogFile, PathBuf)> {
+    let log_dir = user_flowx_data_dir().join("logs");
+    RotatingLogFile::open_in_dir(&log_dir, MAX_BACKGROUND_LOG_BYTES)
 }
 
 // =============================================================================
@@ -745,6 +1559,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_QUERYENDSESSION: u32 = 0x0011;
 const WM_ENDSESSION: u32 = 0x0016;
 const WM_NCCREATE: u32 = 0x0081;
+const WM_NCDESTROY: u32 = 0x0082;
 const GWLP_USERDATA: i32 = -21;
 
 #[repr(C)]
@@ -817,17 +1632,84 @@ type GetMessageWFn = unsafe extern "system" fn(*mut Msg, HWND, u32, u32) -> i32;
 type TranslateMessageFn = unsafe extern "system" fn(*const Msg) -> i32;
 type DispatchMessageWFn = unsafe extern "system" fn(*const Msg) -> LRESULT;
 type PostMessageWFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> i32;
+#[cfg(test)]
+type SendMessageWFn = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 type PostQuitMessageFn = unsafe extern "system" fn(i32);
 type SetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32, isize) -> isize;
 type GetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32) -> isize;
+type IsWindowFn = unsafe extern "system" fn(HWND) -> i32;
 
-struct EndSessionWindowState {
-    notify_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    cleanup_done_rx: Option<mpsc::Receiver<()>>,
-    def_wnd_proc: DefWindowProcWFn,
+/// 进程级 `System32\user32.dll` 符号缓存：永不提前 `FreeLibrary`，彻底消除跨线程 `Drop` 悬空函数指针风险
+struct User32Api {
+    _module: usize,
+    register_class: RegisterClassExWFn,
+    unregister_class: UnregisterClassWFn,
+    create_window: CreateWindowExWFn,
     destroy_window: DestroyWindowFn,
+    def_wnd_proc: DefWindowProcWFn,
+    get_message: GetMessageWFn,
+    translate_message: TranslateMessageFn,
+    dispatch_message: DispatchMessageWFn,
+    post_message: PostMessageWFn,
+    #[cfg(test)]
+    send_message: SendMessageWFn,
     post_quit: PostQuitMessageFn,
     set_long_ptr: SetWindowLongPtrWFn,
+    get_long_ptr: GetWindowLongPtrWFn,
+    is_window: IsWindowFn,
+}
+
+static USER32_API: OnceLock<Option<User32Api>> = OnceLock::new();
+
+fn load_user32_api() -> Option<&'static User32Api> {
+    USER32_API
+        .get_or_init(|| unsafe {
+            let Ok(user32) = load_system32_library("user32.dll") else {
+                return None;
+            };
+            macro_rules! sym {
+                ($cstr:expr, $ty:ty) => {{
+                    match GetProcAddress(user32, $cstr.as_ptr().cast::<u8>()) {
+                        Some(p) => {
+                            std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
+                        }
+                        None => {
+                            FreeLibrary(user32);
+                            return None;
+                        }
+                    }
+                }};
+            }
+
+            Some(User32Api {
+                _module: user32 as usize,
+                register_class: sym!(c"RegisterClassExW", RegisterClassExWFn),
+                unregister_class: sym!(c"UnregisterClassW", UnregisterClassWFn),
+                create_window: sym!(c"CreateWindowExW", CreateWindowExWFn),
+                destroy_window: sym!(c"DestroyWindow", DestroyWindowFn),
+                def_wnd_proc: sym!(c"DefWindowProcW", DefWindowProcWFn),
+                get_message: sym!(c"GetMessageW", GetMessageWFn),
+                translate_message: sym!(c"TranslateMessage", TranslateMessageFn),
+                dispatch_message: sym!(c"DispatchMessageW", DispatchMessageWFn),
+                post_message: sym!(c"PostMessageW", PostMessageWFn),
+                #[cfg(test)]
+                send_message: sym!(c"SendMessageW", SendMessageWFn),
+                post_quit: sym!(c"PostQuitMessage", PostQuitMessageFn),
+                set_long_ptr: sym!(c"SetWindowLongPtrW", SetWindowLongPtrWFn),
+                get_long_ptr: sym!(c"GetWindowLongPtrW", GetWindowLongPtrWFn),
+                is_window: sym!(c"IsWindow", IsWindowFn),
+            })
+        })
+        .as_ref()
+}
+
+/// 窗口所有权通过 `Box::into_raw` 交给 `GWLP_USERDATA`，仅在 `WM_NCDESTROY` 回收；
+/// 所有可变通道均经由 `Mutex` 做内部可变访问，杜绝 Win32 同步重入回调时的 `&mut` 别名 UB。
+struct EndSessionWindowState {
+    notify_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    cleanup_done_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    reclaimed: Arc<AtomicBool>,
+    window_alive: Arc<AtomicBool>,
 }
 
 unsafe extern "system" fn end_session_wnd_proc(
@@ -836,75 +1718,86 @@ unsafe extern "system" fn end_session_wnd_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
+    let Some(api) = load_user32_api() else {
+        return 0;
+    };
     unsafe {
-        if msg == WM_NCCREATE {
-            let cs = l_param as *const CreateStructW;
-            if !cs.is_null() {
-                let state_ptr = (*cs).lp_create_params as *mut EndSessionWindowState;
-                if !state_ptr.is_null() {
-                    ((*state_ptr).set_long_ptr)(hwnd, GWLP_USERDATA, state_ptr as isize);
-                    return ((*state_ptr).def_wnd_proc)(hwnd, msg, w_param, l_param);
-                }
-            }
-            return 1;
-        }
-
-        // 在无法读取 USERDATA 前兜底：只有成功存入 state_ptr 的窗口才会收到后续消息
-        // 这里从 user32 已缓存在 state 内的函数指针安全读取
-        let state_ptr = get_wnd_userdata_fallback(hwnd);
-        if state_ptr.is_null() {
-            return 0;
-        }
-        let state = &mut *state_ptr;
-
         match msg {
-            WM_QUERYENDSESSION => {
-                if let Some(tx) = state.notify_tx.take() {
-                    let _ = tx.send(());
+            WM_NCCREATE => {
+                let cs = l_param as *const CreateStructW;
+                if !cs.is_null() {
+                    let state_ptr = (*cs).lp_create_params as *mut EndSessionWindowState;
+                    if !state_ptr.is_null() {
+                        (api.set_long_ptr)(hwnd, GWLP_USERDATA, state_ptr as isize);
+                    }
                 }
+                (api.def_wnd_proc)(hwnd, msg, w_param, l_param)
+            }
+            WM_QUERYENDSESSION => {
+                // Win32 两阶段关机协议：询问阶段仅同意（返回 1），绝不提前停机，
+                // 以防用户在其他应用弹窗中点击“取消关机”导致 FlowX 被误杀断网。
                 1
             }
             WM_ENDSESSION => {
                 if w_param != 0 {
-                    if let Some(tx) = state.notify_tx.take() {
+                    let state_ptr =
+                        (api.get_long_ptr)(hwnd, GWLP_USERDATA) as *const EndSessionWindowState;
+                    let (notify_tx, cleanup_rx) = if !state_ptr.is_null() {
+                        let state = &*state_ptr;
+                        let tx = state
+                            .notify_tx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        let rx = state
+                            .cleanup_done_rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        (tx, rx)
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(tx) = notify_tx {
                         let _ = tx.send(());
                     }
                     // 在 Windows 注销/关机窗口内最多等待 2.5s，确保 WinDivert 停止与 DNS 刷新完成
-                    if let Some(rx) = state.cleanup_done_rx.take() {
+                    if let Some(rx) = cleanup_rx {
                         let _ = rx.recv_timeout(Duration::from_millis(2500));
                     }
                 }
                 0
             }
             WM_CLOSE => {
-                (state.destroy_window)(hwnd);
+                // 调用 DestroyWindow 同步重入 WM_DESTROY / WM_NCDESTROY 前不持有任何 state 引用
+                (api.destroy_window)(hwnd);
                 0
             }
             WM_DESTROY => {
-                (state.post_quit)(0);
+                (api.post_quit)(0);
                 0
             }
-            _ => (state.def_wnd_proc)(hwnd, msg, w_param, l_param),
+            WM_NCDESTROY => {
+                let state_ptr =
+                    (api.get_long_ptr)(hwnd, GWLP_USERDATA) as *mut EndSessionWindowState;
+                if !state_ptr.is_null() {
+                    (api.set_long_ptr)(hwnd, GWLP_USERDATA, 0);
+                    let boxed = Box::from_raw(state_ptr);
+                    boxed.window_alive.store(false, Ordering::Release);
+                    boxed.reclaimed.store(true, Ordering::Release);
+                    drop(boxed);
+                }
+                (api.def_wnd_proc)(hwnd, msg, w_param, l_param)
+            }
+            _ => (api.def_wnd_proc)(hwnd, msg, w_param, l_param),
         }
     }
-}
-
-static END_SESSION_GET_LONG_PTR: std::sync::atomic::AtomicPtr<c_void> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-unsafe fn get_wnd_userdata_fallback(hwnd: HWND) -> *mut EndSessionWindowState {
-    let fn_ptr = END_SESSION_GET_LONG_PTR.load(Ordering::Acquire);
-    if fn_ptr.is_null() {
-        return std::ptr::null_mut();
-    }
-    let get_long_ptr: GetWindowLongPtrWFn = unsafe { std::mem::transmute(fn_ptr) };
-    unsafe { get_long_ptr(hwnd, GWLP_USERDATA) as *mut EndSessionWindowState }
 }
 
 /// 后台不可见顶层窗口监听器：捕获 Windows 注销/关机广播（`WM_QUERYENDSESSION` / `WM_ENDSESSION`）
 pub struct WindowsEndSessionMonitor {
     hwnd: usize,
-    post_message: Option<PostMessageWFn>,
+    window_alive: Arc<AtomicBool>,
     notify_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     cleanup_done_tx: Option<mpsc::Sender<()>>,
     cleaned_up: Arc<AtomicBool>,
@@ -917,11 +1810,12 @@ impl WindowsEndSessionMonitor {
         let (notify_tx, notify_rx) = tokio::sync::oneshot::channel::<()>();
         let (cleanup_done_tx, cleanup_done_rx) = mpsc::channel::<()>();
         let cleaned_up = Arc::new(AtomicBool::new(false));
+        let window_alive = Arc::new(AtomicBool::new(false));
 
         if is_low_integrity_process() {
             return Self {
                 hwnd: 0,
-                post_message: None,
+                window_alive,
                 notify_rx: None,
                 cleanup_done_tx: Some(cleanup_done_tx),
                 cleaned_up,
@@ -929,44 +1823,25 @@ impl WindowsEndSessionMonitor {
             };
         }
 
-        let (ready_tx, ready_rx) = mpsc::channel::<Option<(usize, PostMessageWFn)>>();
+        let Some(api) = load_user32_api() else {
+            return Self {
+                hwnd: 0,
+                window_alive,
+                notify_rx: None,
+                cleanup_done_tx: Some(cleanup_done_tx),
+                cleaned_up,
+                thread: None,
+            };
+        };
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_bg = Arc::clone(&aborted);
+        let window_alive_bg = Arc::clone(&window_alive);
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<usize>>();
+
         let thread = std::thread::Builder::new()
             .name("flowx-endsession".to_string())
             .spawn(move || unsafe {
-                let Ok(user32) = load_system32_library("user32.dll") else {
-                    let _ = ready_tx.send(None);
-                    return;
-                };
-                macro_rules! sym {
-                    ($cstr:expr, $ty:ty) => {{
-                        match GetProcAddress(user32, $cstr.as_ptr().cast::<u8>()) {
-                            Some(p) => {
-                                std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(p)
-                            }
-                            None => {
-                                FreeLibrary(user32);
-                                let _ = ready_tx.send(None);
-                                return;
-                            }
-                        }
-                    }};
-                }
-
-                let register_class = sym!(c"RegisterClassExW", RegisterClassExWFn);
-                let unregister_class = sym!(c"UnregisterClassW", UnregisterClassWFn);
-                let create_window = sym!(c"CreateWindowExW", CreateWindowExWFn);
-                let destroy_window = sym!(c"DestroyWindow", DestroyWindowFn);
-                let def_wnd_proc = sym!(c"DefWindowProcW", DefWindowProcWFn);
-                let get_message = sym!(c"GetMessageW", GetMessageWFn);
-                let translate_message = sym!(c"TranslateMessage", TranslateMessageFn);
-                let dispatch_message = sym!(c"DispatchMessageW", DispatchMessageWFn);
-                let post_message = sym!(c"PostMessageW", PostMessageWFn);
-                let post_quit = sym!(c"PostQuitMessage", PostQuitMessageFn);
-                let set_long_ptr = sym!(c"SetWindowLongPtrW", SetWindowLongPtrWFn);
-                let get_long_ptr = sym!(c"GetWindowLongPtrW", GetWindowLongPtrWFn);
-
-                END_SESSION_GET_LONG_PTR.store(get_long_ptr as *mut c_void, Ordering::Release);
-
                 let class_name = format!(
                     "FlowXEndSessionWnd_{}_{}",
                     std::process::id(),
@@ -991,22 +1866,20 @@ impl WindowsEndSessionMonitor {
                     lpsz_class_name: class_w.as_ptr(),
                     h_icon_sm: std::ptr::null_mut(),
                 };
-                if register_class(&wc) == 0 {
-                    FreeLibrary(user32);
+                if (api.register_class)(&wc) == 0 {
                     let _ = ready_tx.send(None);
                     return;
                 }
 
-                let mut state = Box::new(EndSessionWindowState {
-                    notify_tx: Some(notify_tx),
-                    cleanup_done_rx: Some(cleanup_done_rx),
-                    def_wnd_proc,
-                    destroy_window,
-                    post_quit,
-                    set_long_ptr,
-                });
+                let reclaimed = Arc::new(AtomicBool::new(false));
+                let raw_state = Box::into_raw(Box::new(EndSessionWindowState {
+                    notify_tx: Mutex::new(Some(notify_tx)),
+                    cleanup_done_rx: Mutex::new(Some(cleanup_done_rx)),
+                    reclaimed: Arc::clone(&reclaimed),
+                    window_alive: Arc::clone(&window_alive_bg),
+                }));
 
-                let hwnd = create_window(
+                let hwnd = (api.create_window)(
                     0,
                     class_w.as_ptr(),
                     title_w.as_ptr(),
@@ -1018,16 +1891,29 @@ impl WindowsEndSessionMonitor {
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    (&mut *state as *mut EndSessionWindowState).cast::<c_void>(),
+                    raw_state.cast::<c_void>(),
                 );
                 if hwnd.is_null() {
-                    unregister_class(class_w.as_ptr(), std::ptr::null_mut());
-                    FreeLibrary(user32);
+                    if !reclaimed.load(Ordering::Acquire) {
+                        drop(Box::from_raw(raw_state));
+                    }
+                    (api.unregister_class)(class_w.as_ptr(), std::ptr::null_mut());
                     let _ = ready_tx.send(None);
                     return;
                 }
 
-                let _ = ready_tx.send(Some((hwnd as usize, post_message)));
+                window_alive_bg.store(true, Ordering::Release);
+
+                // 若主线程已在等待超时分支放弃，则立刻销毁窗口并退出，杜绝进入 GetMessageW 死锁
+                if aborted_bg.load(Ordering::Acquire) || ready_tx.send(Some(hwnd as usize)).is_err()
+                {
+                    if (api.is_window)(hwnd) != 0 {
+                        (api.destroy_window)(hwnd);
+                    }
+                    window_alive_bg.store(false, Ordering::Release);
+                    (api.unregister_class)(class_w.as_ptr(), std::ptr::null_mut());
+                    return;
+                }
 
                 let mut msg = Msg {
                     hwnd: std::ptr::null_mut(),
@@ -1037,32 +1923,64 @@ impl WindowsEndSessionMonitor {
                     time: 0,
                     pt: Point { x: 0, y: 0 },
                 };
-                while get_message(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    translate_message(&msg);
-                    dispatch_message(&msg);
+                while (api.get_message)(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    (api.translate_message)(&msg);
+                    (api.dispatch_message)(&msg);
                 }
 
-                set_long_ptr(hwnd, GWLP_USERDATA, 0);
-                drop(state);
-                unregister_class(class_w.as_ptr(), std::ptr::null_mut());
-                FreeLibrary(user32);
+                // 若因外部 WM_QUIT 或 GetMessageW 返回 -1 退出循环，显式销毁未释放的 HWND，
+                // 触发 WM_NCDESTROY 回收堆内存并保证 UnregisterClassW 成功。
+                if (api.is_window)(hwnd) != 0 {
+                    (api.destroy_window)(hwnd);
+                }
+                window_alive_bg.store(false, Ordering::Release);
+                (api.unregister_class)(class_w.as_ptr(), std::ptr::null_mut());
             });
 
         match thread {
             Ok(handle) => match ready_rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(Some((hwnd, post_message))) => Self {
+                Ok(Some(hwnd)) => Self {
                     hwnd,
-                    post_message: Some(post_message),
+                    window_alive,
                     notify_rx: Some(notify_rx),
                     cleanup_done_tx: Some(cleanup_done_tx),
                     cleaned_up,
                     thread: Some(handle),
                 },
-                _ => {
+                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = handle.join();
                     Self {
                         hwnd: 0,
-                        post_message: None,
+                        window_alive,
+                        notify_rx: None,
+                        cleanup_done_tx: Some(cleanup_done_tx),
+                        cleaned_up,
+                        thread: None,
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    aborted.store(true, Ordering::Release);
+                    match ready_rx.try_recv() {
+                        Ok(Some(hwnd)) => {
+                            if window_alive.load(Ordering::Acquire) {
+                                unsafe {
+                                    (api.post_message)(hwnd as HWND, WM_CLOSE, 0, 0);
+                                }
+                            }
+                            let _ = handle.join();
+                        }
+                        Ok(None) => {
+                            let _ = handle.join();
+                        }
+                        Err(_) => {
+                            // 丢弃 ready_rx 后，若子线程刚创建完窗口，其 ready_tx.send 会立刻失败并自行清理退出；
+                            // 不在此阻塞 join，避免极端桌面挂起场景引发启动死锁。
+                            drop(ready_rx);
+                        }
+                    }
+                    Self {
+                        hwnd: 0,
+                        window_alive,
                         notify_rx: None,
                         cleanup_done_tx: Some(cleanup_done_tx),
                         cleaned_up,
@@ -1072,7 +1990,7 @@ impl WindowsEndSessionMonitor {
             },
             Err(_) => Self {
                 hwnd: 0,
-                post_message: None,
+                window_alive,
                 notify_rx: None,
                 cleanup_done_tx: Some(cleanup_done_tx),
                 cleaned_up,
@@ -1081,7 +1999,8 @@ impl WindowsEndSessionMonitor {
         }
     }
 
-    /// 仅当真实收到 Windows 注销/关机广播时返回；未初始化或通道关闭时永不误触发
+    /// 仅当真实收到 Windows 注销/关机广播（`WM_ENDSESSION` 且 `wParam != 0`）时返回；
+    /// 未初始化、取消关机或通道关闭时永不误触发
     pub async fn wait_end_session(&mut self) {
         if let Some(rx) = self.notify_rx.as_mut()
             && rx.await.is_ok()
@@ -1101,16 +2020,37 @@ impl WindowsEndSessionMonitor {
             let _ = tx.send(());
         }
     }
+
+    #[cfg(test)]
+    fn test_send_message(&self, msg: u32, w_param: WPARAM, l_param: LPARAM) -> Option<LRESULT> {
+        if self.hwnd == 0 || !self.window_alive.load(Ordering::Acquire) {
+            return None;
+        }
+        let api = load_user32_api()?;
+        Some(unsafe { (api.send_message)(self.hwnd as HWND, msg, w_param, l_param) })
+    }
+
+    #[cfg(test)]
+    fn test_post_message(&self, msg: u32, w_param: WPARAM, l_param: LPARAM) -> bool {
+        if self.hwnd == 0 || !self.window_alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(api) = load_user32_api() else {
+            return false;
+        };
+        unsafe { (api.post_message)(self.hwnd as HWND, msg, w_param, l_param) != 0 }
+    }
 }
 
 impl Drop for WindowsEndSessionMonitor {
     fn drop(&mut self) {
         self.notify_cleanup_done();
         if self.hwnd != 0
-            && let Some(post_message) = self.post_message
+            && self.window_alive.load(Ordering::Acquire)
+            && let Some(api) = load_user32_api()
         {
             unsafe {
-                post_message(self.hwnd as HWND, WM_CLOSE, 0, 0);
+                (api.post_message)(self.hwnd as HWND, WM_CLOSE, 0, 0);
             }
         }
         if let Some(handle) = self.thread.take() {
@@ -1136,13 +2076,35 @@ mod tests {
         assert!(looks_like_access_denied(&[
             0xBE, 0xDC, 0xBE, 0xF8, 0xB7, 0xC3, 0xCE, 0xCA
         ]));
-        assert!(!looks_like_access_denied(
-            b"ERROR: The system cannot find the file specified."
-        ));
+        assert_eq!(
+            classify_schtasks_error(b"ERROR: The system cannot find the file specified."),
+            SchtasksErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_schtasks_error(b"ERROR: 0x80070002"),
+            SchtasksErrorKind::NotFound
+        );
+        assert_eq!(
+            classify_schtasks_error("错误: 系统找不到指定的文件。".as_bytes()),
+            SchtasksErrorKind::NotFound
+        );
+        // 非英/简中拒绝访问或 RPC 故障绝不得被误判为 NotFound（必须严格 fail-closed 为 Unknown）
+        for unknown_stderr in [
+            "エラー: アクセスが拒否されました。".as_bytes(),
+            "錯誤: 存取被拒。".as_bytes(),
+            b"ERROR: The RPC server is unavailable.".as_slice(),
+            b"".as_slice(),
+        ] {
+            assert_eq!(
+                classify_schtasks_error(unknown_stderr),
+                SchtasksErrorKind::Unknown,
+                "must not misclassify unknown/foreign error as NotFound"
+            );
+        }
     }
 
     #[test]
-    fn test_readonly_windows_registry_query_and_end_session_monitor_lifecycle() {
+    fn test_readonly_windows_registry_and_com_task_scheduler_query() {
         // 只读探测当前注册表（绝不写入或删除任何系统项）
         let reg = AdvapiReg::load().expect("advapi32.dll must load from System32");
         let missing = reg
@@ -1150,9 +2112,121 @@ mod tests {
             .unwrap();
         assert_eq!(missing, None);
 
-        // WindowsEndSessionMonitor 可正常启停并零泄漏退出（低完整性沙盒也会平滑降级）
+        // 只读探测 Win32 Task Scheduler 2.0 COM（验证 x64/x86 VARIANT/BSTR 与 vtable 槽位及语言无关 HRESULT）
+        if !is_low_integrity_process() {
+            assert_eq!(
+                query_task_via_com(r"\__FlowX_NonExistent_Folder_Probe__\__NoTask__"),
+                ComTaskQuery::NotFound
+            );
+            assert_eq!(
+                query_task_via_com(r"\__FlowX_NonExistent_Root_Task_Probe__"),
+                ComTaskQuery::NotFound
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_end_session_query_and_cancel_do_not_trigger_real_endsession_triggers() {
         let mut monitor = WindowsEndSessionMonitor::start();
+        if monitor.hwnd == 0 {
+            // 低完整性沙盒下允许静默降级，仍验证 Drop 清理不挂死
+            monitor.notify_cleanup_done();
+            drop(monitor);
+            return;
+        }
+
+        // 1. WM_QUERYENDSESSION 仅返回 1（同意关机），绝不得提前触发停机
+        let query_res = monitor.test_send_message(WM_QUERYENDSESSION, 0, 0);
+        assert_eq!(query_res, Some(1));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), monitor.wait_end_session())
+                .await
+                .is_err(),
+            "WM_QUERYENDSESSION must NOT trigger shutdown"
+        );
+
+        // 2. 用户取消关机时 Windows 发送 WM_ENDSESSION(wParam = 0)，绝不得触发停机
+        let cancel_res = monitor.test_send_message(WM_ENDSESSION, 0, 0);
+        assert_eq!(cancel_res, Some(0));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), monitor.wait_end_session())
+                .await
+                .is_err(),
+            "WM_ENDSESSION(FALSE) must NOT trigger shutdown"
+        );
+
+        // 3. 真正确认关机时 WM_ENDSESSION(wParam = 1) 必须触发 wait_end_session，并在 notify_cleanup_done 后优雅退出
+        assert!(monitor.test_post_message(WM_ENDSESSION, 1, 0));
+        tokio::time::timeout(Duration::from_secs(2), monitor.wait_end_session())
+            .await
+            .expect("WM_ENDSESSION(TRUE) must wake wait_end_session");
         monitor.notify_cleanup_done();
         drop(monitor);
+    }
+
+    #[test]
+    fn test_rotating_log_file_bounded_rotation_and_background_handshake() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "flowx_rotlog_test_{}_{}",
+                std::process::id(),
+                next_background_ready_token()
+            ));
+        let _dir_guard = TempDirGuard(dir.clone());
+
+        // 1. 有界轮转日志：单文件上限 128 字节，多次写入后 flowx.log 始终有界且滚存 flowx.log.prev
+        let (mut writer, log_path) = RotatingLogFile::open_in_dir(&dir, 128).unwrap();
+        let prev_path = dir.join("flowx.log.prev");
+        for i in 0..8 {
+            let line = format!("log-entry-{i:02}-0123456789abcdef0123456789abcdef\n");
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+
+        let cur_len = std::fs::metadata(&log_path).unwrap().len();
+        let prev_len = std::fs::metadata(&prev_path).unwrap().len();
+        assert!(
+            cur_len > 0 && cur_len <= 128,
+            "current log file must stay bounded within 128 bytes, got {cur_len}"
+        );
+        assert!(
+            prev_len > 0 && prev_len <= 128,
+            "previous rotated log file must exist and stay bounded, got {prev_len}"
+        );
+
+        // 2. 后台就绪握手：忽略错误 token 连接，正确接收 OK 与 ERR
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let token = next_background_ready_token();
+
+        send_background_handshake_line(&addr, "OK wrong-token\n");
+        assert!(matches!(
+            poll_handshake_listener(&listener, &token),
+            HandshakePoll::Pending
+        ));
+
+        send_background_handshake_line(&addr, &format!("OK {token}\n"));
+        assert!(matches!(
+            poll_handshake_listener(&listener, &token),
+            HandshakePoll::Ready
+        ));
+
+        let token2 = next_background_ready_token();
+        send_background_handshake_line(&addr, &format!("ERR {token2} port 40080 already in use\n"));
+        match poll_handshake_listener(&listener, &token2) {
+            HandshakePoll::Failed(msg) => assert!(msg.contains("port 40080 already in use")),
+            _ => panic!("expected HandshakePoll::Failed"),
+        }
     }
 }

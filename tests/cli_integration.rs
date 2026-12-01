@@ -1151,38 +1151,36 @@ async fn test_cli_online_clear_user_clear_apps_and_rule_move_id_flag() {
     let _ = srv_handle.await;
 }
 
+async fn run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.kill_on_drop(true);
+    for k in [
+        "FLOWX_API",
+        "FLOWX_CONFIG",
+        "FLOWX_LANG",
+        "LC_ALL",
+        "LC_MESSAGES",
+        "LANG",
+    ] {
+        cmd.env_remove(k);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(15), cmd.args(args).output())
+        .await
+        .expect("flowx subprocess timed out")
+        .expect("spawn flowx binary")
+}
+
 #[tokio::test]
 async fn test_cli_binary_stdout_stderr_json_and_emit_cli_error_and_exit() {
-    use std::time::Duration;
     use tokio::net::TcpListener;
-    use tokio::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_flowx");
     let cfg_guard = TempConfigGuard::new("flowx_cli_bin_stdio");
     let cfg_str = cfg_guard.as_str();
-
-    async fn run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
-        let mut cmd = Command::new(bin);
-        cmd.stdin(std::process::Stdio::null());
-        cmd.kill_on_drop(true);
-        for k in [
-            "FLOWX_API",
-            "FLOWX_CONFIG",
-            "FLOWX_LANG",
-            "LC_ALL",
-            "LC_MESSAGES",
-            "LANG",
-        ] {
-            cmd.env_remove(k);
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        tokio::time::timeout(Duration::from_secs(15), cmd.args(args).output())
-            .await
-            .expect("flowx subprocess timed out")
-            .expect("spawn flowx binary")
-    }
 
     // Prepare a profile with 1 reachable local node (id=101) referenced by DevProxy
     let alive = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1752,46 +1750,214 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         .unwrap()
         .unwrap();
 
-    // 3. Real `flowx.exe` subprocess checks (safe read-only/validation paths only)
+    // 3. Real `flowx.exe` subprocess checks via isolated `run_bin` (cleaned env, Stdio::null, kill_on_drop, timeout)
     let bin = env!("CARGO_BIN_EXE_flowx");
 
-    let out_help = tokio::process::Command::new(bin)
-        .arg("--help")
-        .output()
-        .await
-        .unwrap();
+    let out_help = run_bin(bin, &["--help"], &[("FLOWX_API", "://poisoned-host-env")]).await;
     assert!(out_help.status.success());
+    assert!(out_help.stderr.is_empty());
     let help_text = String::from_utf8_lossy(&out_help.stdout);
     assert!(help_text.contains("--background"));
     assert!(help_text.contains("autostart"));
     assert!(help_text.contains("stop"));
 
-    let out_stop_offline = tokio::process::Command::new(bin)
-        .args(["--offline", "--json", "stop"])
-        .output()
-        .await
-        .unwrap();
+    let out_stop_offline = run_bin(
+        bin,
+        &["--offline", "--json", "stop"],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
     assert_eq!(out_stop_offline.status.code(), Some(1));
     assert!(out_stop_offline.stderr.is_empty());
     let stop_err_json: Value = serde_json::from_slice(&out_stop_offline.stdout).unwrap();
     assert_eq!(stop_err_json["ok"], Value::Bool(false));
 
-    let out_bad_mode = tokio::process::Command::new(bin)
-        .args([
+    let out_bad_mode = run_bin(
+        bin,
+        &[
             "--offline",
             "--json",
             "autostart",
             "enable",
             "--mode",
             "invalid",
-        ])
-        .output()
-        .await
-        .unwrap();
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
     assert_eq!(out_bad_mode.status.code(), Some(1));
     assert!(out_bad_mode.stderr.is_empty());
     let mode_err_json: Value = serde_json::from_slice(&out_bad_mode.stdout).unwrap();
     assert_eq!(mode_err_json["ok"], Value::Bool(false));
     assert_eq!(mode_err_json["code"], "ERR_AUTOSTART_INVALID_MODE");
     assert_eq!(mode_err_json["status"], 400);
+
+    // 4. `flowx --background` readiness/failure handshake & live log non-clobbering checks:
+    //    Both broken config and occupied daemon port must fail non-zero and leave an existing `flowx.log` untouched.
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let local_app_dir = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join(format!("flowx_cli_bg_appdata_{}", std::process::id()));
+    let _local_app_guard = TempDirGuard(local_app_dir.clone());
+    let logs_dir = local_app_dir.join("FlowX").join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let sentinel_log = logs_dir.join("flowx.log");
+    let prev_log = logs_dir.join("flowx.log.prev");
+    let sentinel_content = "LIVE_DAEMON_LOG_SENTINEL_DO_NOT_ROTATE\n";
+    std::fs::write(&sentinel_log, sentinel_content).unwrap();
+    let local_app_str = local_app_dir.to_string_lossy().to_string();
+
+    // 4a. Corrupt XML config -> `--background` propagates failure (non-zero) and never rotates existing flowx.log
+    let bad_cfg_guard = TempConfigGuard::new("flowx_cli_bg_badxml");
+    std::fs::write(bad_cfg_guard.path(), "<NotValidFlowXXml").unwrap();
+    let bad_cfg_str = bad_cfg_guard.as_str();
+    let out_bg_bad = run_bin(
+        bin,
+        &["serve", "--config", &bad_cfg_str, "--background"],
+        &[
+            ("LOCALAPPDATA", &local_app_str),
+            ("FLOWX_API", "://poisoned-host-env"),
+        ],
+    )
+    .await;
+    assert!(
+        !out_bg_bad.status.success(),
+        "corrupt config under --background must exit non-zero"
+    );
+    let bg_bad_err = String::from_utf8_lossy(&out_bg_bad.stderr);
+    assert!(
+        bg_bad_err.contains("Failed to load configuration file"),
+        "expected propagated config error, got stderr: {bg_bad_err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel_log).unwrap(),
+        sentinel_content,
+        "failed --background launch must not clobber live flowx.log"
+    );
+    assert!(
+        !prev_log.exists(),
+        "failed --background launch must not rotate flowx.log"
+    );
+
+    // 4b. Occupied daemon port (bind 127.0.0.1:40080 if free, or collide with existing listener) ->
+    //     `--background` fails fast non-zero and leaves live flowx.log untouched.
+    {
+        let _port_blocker = tokio::net::TcpListener::bind("127.0.0.1:40080").await.ok();
+        let valid_cfg_str = cfg_guard.as_str();
+        let out_bg_conflict = run_bin(
+            bin,
+            &[
+                "serve",
+                "--config",
+                &valid_cfg_str,
+                "--no-transparent",
+                "--background",
+            ],
+            &[
+                ("LOCALAPPDATA", &local_app_str),
+                ("FLOWX_API", "://poisoned-host-env"),
+            ],
+        )
+        .await;
+        assert!(
+            !out_bg_conflict.status.success(),
+            "port-occupied --background launch must fail non-zero"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel_log).unwrap(),
+            sentinel_content,
+            "port-conflict --background launch must not clobber live flowx.log"
+        );
+        assert!(
+            !prev_log.exists(),
+            "port-conflict --background launch must not rotate flowx.log to .prev"
+        );
+    }
+
+    // 4c. Happy-path end-to-end `flowx serve --no-transparent --background` -> immediate `flowx status --json` -> `flowx stop --json`
+    //     (only when all 3 default daemon ports are currently free on this host).
+    let default_ports_free = {
+        let p_dns = std::net::UdpSocket::bind("127.0.0.1:1053").is_ok();
+        let p_in = std::net::TcpListener::bind("127.0.0.1:40001").is_ok();
+        let p_api = std::net::TcpListener::bind("127.0.0.1:40080").is_ok();
+        p_dns && p_in && p_api
+    };
+    if default_ports_free {
+        let valid_cfg_str = cfg_guard.as_str();
+        let out_bg_ok = run_bin(
+            bin,
+            &[
+                "serve",
+                "--config",
+                &valid_cfg_str,
+                "--no-transparent",
+                "--background",
+            ],
+            &[
+                ("LOCALAPPDATA", &local_app_str),
+                ("FLOWX_API", "://poisoned-host-env"),
+            ],
+        )
+        .await;
+        assert!(
+            out_bg_ok.status.success(),
+            "happy-path --background launch failed: {}",
+            String::from_utf8_lossy(&out_bg_ok.stderr)
+        );
+
+        // 无论后续断言结果如何，先采集 status 再立即发送 stop，防止残留后台进程
+        let out_status = run_bin(bin, &["status", "--json"], &[]).await;
+        let out_stop = run_bin(bin, &["stop", "--json"], &[]).await;
+
+        // 等待后台进程释放 40080 端口与日志文件句柄，保证 TempDirGuard 零残留清理
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if std::net::TcpListener::bind("127.0.0.1:40080").is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert!(
+            out_status.status.success(),
+            "immediate `flowx status --json` after `--background` failed: {}",
+            String::from_utf8_lossy(&out_status.stderr)
+        );
+        let st_json: Value = serde_json::from_slice(&out_status.stdout).unwrap();
+        assert_eq!(st_json["mode"], "online");
+        assert_eq!(st_json["system"]["background"], Value::Bool(true));
+        assert!(
+            st_json["system"]["log_path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("flowx.log"))
+        );
+
+        assert!(
+            out_stop.status.success(),
+            "`flowx stop --json` failed: {}",
+            String::from_utf8_lossy(&out_stop.stderr)
+        );
+        let stop_json: Value = serde_json::from_slice(&out_stop.stdout).unwrap();
+        assert_eq!(stop_json["ok"], Value::Bool(true));
+        assert_eq!(stop_json["stopping"], Value::Bool(true));
+
+        assert_eq!(
+            std::fs::read_to_string(&prev_log).unwrap(),
+            sentinel_content,
+            "successful --background startup must rotate prior sentinel log into flowx.log.prev"
+        );
+        let new_log_content = std::fs::read_to_string(&sentinel_log).unwrap();
+        assert!(
+            new_log_content.contains("Running in silent background mode"),
+            "new flowx.log should record background startup banner: {new_log_content}"
+        );
+    }
 }

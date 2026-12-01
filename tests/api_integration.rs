@@ -2207,6 +2207,37 @@ async fn test_api_autostart_endpoints_security_and_graceful_shutdown() {
     assert!(bad_shutdown_ct.starts_with("HTTP/1.1 415 Unsupported Media Type"));
     assert!(!*shutdown_rx.borrow());
 
+    let bad_shutdown_json = raw_http(
+        addr,
+        &format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{{bad"
+        ),
+    )
+    .await;
+    assert!(
+        bad_shutdown_json.starts_with("HTTP/1.1 400 Bad Request"),
+        "{bad_shutdown_json}"
+    );
+    assert!(!*shutdown_rx.borrow());
+
+    // Non-UTF-8 shutdown body -> 400 Bad Request
+    {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(hdr.as_bytes()).await.unwrap();
+        s.write_all(&[0xff, 0xfe]).await.unwrap();
+        let mut raw_resp = Vec::new();
+        s.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&raw_resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400 Bad Request"),
+            "{resp_str}"
+        );
+        assert!(!*shutdown_rx.borrow());
+    }
+
     let ok_shutdown = raw_http(
         addr,
         &format!(
@@ -2233,4 +2264,49 @@ async fn test_api_autostart_endpoints_security_and_graceful_shutdown() {
         .expect("ApiServer::run must exit cleanly after shutdown")
         .unwrap()
         .unwrap();
+
+    // 8. POST /api/system/shutdown error matrix:
+    //    (a) 503 ERR_SHUTDOWN_UNAVAILABLE when server has no shutdown_tx attached
+    let (no_sd_addr, _, _, no_sd_stop_tx) = spawn_test_api().await;
+    let no_sd_port = no_sd_addr.port();
+    let no_sd_resp = raw_http(
+        no_sd_addr,
+        &format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{no_sd_port}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        no_sd_resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{no_sd_resp}"
+    );
+    assert!(no_sd_resp.contains("ERR_SHUTDOWN_UNAVAILABLE"));
+    let _ = no_sd_stop_tx.send(true);
+
+    //    (b) 503 ERR_SERVER_SHUTTING_DOWN when shutdown_tx is already signalled
+    let mgr2 = Arc::new(ConnectionManager::new());
+    let re2 = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+    let nodes2 = Arc::new(RwLock::new(HashMap::new()));
+    let (already_sd_tx, _already_sd_rx) = watch::channel(true);
+    let (srv2_stop_tx, srv2_stop_rx) = watch::channel(false);
+    let srv2 = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr2, re2, nodes2)
+        .with_shutdown_sender(already_sd_tx);
+    let listener2 = srv2.bind().await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let port2 = addr2.port();
+    let srv2_task = tokio::spawn(async move { srv2.run(listener2, srv2_stop_rx).await });
+    let dup_sd_resp = raw_http(
+        addr2,
+        &format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        dup_sd_resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+        "{dup_sd_resp}"
+    );
+    assert!(dup_sd_resp.contains("ERR_SERVER_SHUTTING_DOWN"));
+    let _ = srv2_stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv2_task).await;
 }

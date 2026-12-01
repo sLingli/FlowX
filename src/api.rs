@@ -1460,4 +1460,74 @@ mod tests {
         server_task.abort();
         let _ = server_task.await;
     }
+
+    #[tokio::test]
+    async fn test_shutdown_returns_409_while_uac_elevation_is_in_progress() {
+        let mgr = Arc::new(ConnectionManager::new());
+        let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+        let nodes = Arc::new(RwLock::new(HashMap::new()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let srv = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr, re, nodes)
+            .with_shutdown_sender(shutdown_tx)
+            .with_elevate_runner(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx.lock().unwrap().recv();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ERR_TRANSPARENT_UAC_CANCELLED: cancelled by user",
+                ))
+            }));
+        let listener = srv.bind().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let mut rx_srv = shutdown_rx.clone();
+        let server_task = tokio::spawn(async move {
+            tokio::select! {
+                res = srv.run(listener, rx_srv.clone()) => res,
+                _ = rx_srv.changed() => Ok(()),
+            }
+        });
+
+        let elev_task = tokio::spawn(async move {
+            raw_http(
+                addr,
+                &format!(
+                    "POST /api/transparent/elevate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+                ),
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let sd_resp = raw_http(
+            addr,
+            &format!(
+                "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            sd_resp.starts_with("HTTP/1.1 409 Conflict"),
+            "shutdown during active UAC elevation must return 409 Conflict: {sd_resp}"
+        );
+        assert!(sd_resp.contains("ERR_TRANSPARENT_ELEVATE_IN_PROGRESS"));
+        assert!(!*shutdown_rx.borrow());
+
+        release_tx.send(()).unwrap();
+        let elev_resp = elev_task.await.unwrap();
+        assert!(elev_resp.starts_with("HTTP/1.1 409 Conflict"));
+
+        server_task.abort();
+        let _ = server_task.await;
+    }
 }

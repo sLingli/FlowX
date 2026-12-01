@@ -9,8 +9,8 @@ use crate::transparent::quote_windows_arg;
 use crate::transparent::windivert_ffi::is_trusted_local_absolute_path;
 
 pub use windows::{
-    WindowsAutostartBackend, WindowsEndSessionMonitor, open_background_log_file,
-    spawn_background_worker,
+    BackgroundReadyNotifier, MAX_BACKGROUND_LOG_BYTES, RotatingLogFile, WindowsAutostartBackend,
+    WindowsEndSessionMonitor, open_background_log_file, spawn_background_worker,
 };
 
 pub const AUTOSTART_RUN_VALUE_NAME: &str = "FlowX";
@@ -595,15 +595,23 @@ pub fn apply_autostart_with_backend(
     }
 
     let has_task = raw.task_xml.is_some();
+    let task_state_uncertain = !has_task && raw.task_query_warning.is_some();
     let has_run = raw.run_command.is_some();
 
     if !enabled {
-        if has_task && !raw.is_elevated {
-            return Err(AutostartError::RequiresAdmin(
-                "Administrator privileges are required to remove the elevated Windows scheduled task (\\FlowX\\AutoStart).".to_string(),
-            ));
+        if (has_task || task_state_uncertain) && !raw.is_elevated {
+            let detail = if has_task {
+                "Administrator privileges are required to remove the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                    .to_string()
+            } else {
+                format!(
+                    "Unable to verify whether the elevated Windows scheduled task (\\FlowX\\AutoStart) exists without Administrator privileges ({}); run as Administrator to disable auto-start safely.",
+                    raw.task_query_warning.as_deref().unwrap_or("query failed")
+                )
+            };
+            return Err(AutostartError::RequiresAdmin(detail));
         }
-        if has_task {
+        if has_task || task_state_uncertain {
             backend.remove_elevated_task()?;
         }
         if has_run {
@@ -645,10 +653,21 @@ pub fn apply_autostart_with_backend(
             }
         }
         AutostartMode::Standard => {
-            if has_task && !raw.is_elevated {
-                return Err(AutostartError::RequiresAdmin(
-                    "An elevated auto-start task (\\FlowX\\AutoStart) is currently active; Administrator privileges are required to remove it before switching to standard mode.".to_string(),
-                ));
+            if (has_task || task_state_uncertain) && !raw.is_elevated {
+                let detail = if has_task {
+                    "An elevated auto-start task (\\FlowX\\AutoStart) is currently active; Administrator privileges are required to remove it before switching to standard mode."
+                        .to_string()
+                } else {
+                    format!(
+                        "Unable to confirm whether an elevated auto-start task (\\FlowX\\AutoStart) exists without Administrator privileges ({}); run as Administrator before switching to standard mode to prevent dual startup entries.",
+                        raw.task_query_warning.as_deref().unwrap_or("query failed")
+                    )
+                };
+                return Err(AutostartError::RequiresAdmin(detail));
+            }
+            if task_state_uncertain {
+                // 管理员身份下查询异常时先尝试清除（或向上暴露真实 Task Scheduler 故障），绝不盲目写注册表产生双项
+                backend.remove_elevated_task()?;
             }
             let cmd_line = build_run_command_line(&target);
             backend.set_run_entry(&cmd_line)?;
@@ -1019,5 +1038,44 @@ mod tests {
             ),
             Err(AutostartError::InvalidPath(_))
         ));
+
+        // 8. 非管理员查询计划任务因权限不足/异常返回 task_query_warning 时（task_xml=None），
+        //    disable 与切 standard 必须严格 fail-closed 返回 RequiresAdmin 且绝不写入注册表造成双启动项
+        let uncertain_backend = MockAutostartBackend::new(false, false);
+        uncertain_backend.state.lock().unwrap().task_query_warning = Some(
+            "Unable to inspect scheduled task \\FlowX\\AutoStart without Administrator privileges."
+                .to_string(),
+        );
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &uncertain_backend,
+                false,
+                AutostartModePreference::Auto,
+                true,
+                &exe,
+                &cfg,
+            ),
+            Err(AutostartError::RequiresAdmin(_))
+        ));
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &uncertain_backend,
+                true,
+                AutostartModePreference::Standard,
+                true,
+                &exe,
+                &cfg,
+            ),
+            Err(AutostartError::RequiresAdmin(_))
+        ));
+        assert!(
+            uncertain_backend
+                .state
+                .lock()
+                .unwrap()
+                .run_command
+                .is_none(),
+            "uncertain scheduled task state must not blindly add HKCU Run entry"
+        );
     }
 }

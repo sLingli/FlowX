@@ -117,45 +117,46 @@ mod entry {
             return Ok(());
         }
 
-        // 1. 初始化标准结构化日志（支持通过 FLOWX_LOG / RUST_LOG 调整日志级别，默认 INFO）
-        // 后台无控制台模式自动将日志轮转写入 `%LOCALAPPDATA%\FlowX\logs\flowx.log`
-        let mut background_log_path: Option<String> = None;
-        if background_worker {
-            match flowx::autostart::open_background_log_file() {
-                Ok((file, log_path)) => {
-                    background_log_path = Some(log_path.to_string_lossy().into_owned());
-                    let subscriber = FmtSubscriber::builder()
-                        .with_max_level(resolve_log_level())
-                        .with_ansi(false)
-                        .with_writer(std::sync::Mutex::new(file))
-                        .finish();
-                    tracing::subscriber::set_global_default(subscriber)?;
-                }
-                Err(_) => {
-                    let subscriber = FmtSubscriber::builder()
-                        .with_max_level(resolve_log_level())
-                        .with_ansi(false)
-                        .finish();
-                    tracing::subscriber::set_global_default(subscriber)?;
-                }
-            }
+        let mut bg_ready = if background_worker {
+            Some(flowx::autostart::BackgroundReadyNotifier::from_env())
         } else {
+            None
+        };
+        let res = run_serve(
+            config_path,
+            transparent_override,
+            replace_pid,
+            background_worker,
+            bg_ready.as_mut(),
+        )
+        .await;
+        if let Err(ref err) = res
+            && let Some(ref mut ready) = bg_ready
+        {
+            ready.mark_failed(&format!("{err:#}"));
+        }
+        res
+    }
+
+    async fn run_serve(
+        config_path: String,
+        transparent_override: Option<bool>,
+        replace_pid: Option<u32>,
+        background_worker: bool,
+        bg_ready: Option<&mut flowx::autostart::BackgroundReadyNotifier>,
+    ) -> anyhow::Result<()> {
+        // 1. 前台模式立即初始化控制台日志；后台无控制台模式延迟至 --replace-pid 交接结束且全部核心端口
+        //    绑定成功后再轮转打开 `%LOCALAPPDATA%\FlowX\logs\flowx.log`，避免重复执行 `flowx --background`
+        //    或端口冲突时破坏运行中实例的日志文件。
+        if !background_worker {
             let subscriber = FmtSubscriber::builder()
                 .with_max_level(resolve_log_level())
                 .finish();
             tracing::subscriber::set_global_default(subscriber)?;
-        }
 
-        info!("============================================================");
-        info!("     FlowX - Modern Transparent Proxy & Process Routing Engine      ");
-        info!("============================================================");
-
-        if background_worker {
-            if let Some(ref lp) = background_log_path {
-                info!("[Startup] Running in silent background mode (log: {})", lp);
-            } else {
-                info!("[Startup] Running in silent background mode");
-            }
+            info!("============================================================");
+            info!("     FlowX - Modern Transparent Proxy & Process Routing Engine      ");
+            info!("============================================================");
         }
 
         if let Some(old_pid) = replace_pid {
@@ -183,20 +184,9 @@ mod entry {
         let (runtime_profile, created_default) = config_store
             .load_or_init(&self_ports)
             .with_context(|| format!("Failed to load configuration file: {}", config_path))?;
-        if created_default {
-            info!(
-                "[Config] No configuration file found, generated default profile: {}",
-                config_path
-            );
-        } else {
-            info!(
-                "[Config] Loaded profile {} ({} proxy nodes, {} routing rules)",
-                config_path,
-                runtime_profile.proxy_nodes.len(),
-                runtime_profile.rules.len()
-            );
-        }
 
+        let nodes_loaded = runtime_profile.proxy_nodes.len();
+        let rules_loaded = runtime_profile.rules.len();
         let proxy_nodes = Arc::new(RwLock::new(runtime_profile.proxy_nodes));
         let proxy_chains = Arc::new(HashMap::new());
         let rule_engine = Arc::new(RuleEngine::new(
@@ -209,7 +199,7 @@ mod entry {
             effective_transparent.enabled = ov;
         }
 
-        // 4. Fail-Fast 端口绑定阶段（确保核心服务端口可用，若被占用立即明确报错）
+        // 4. Fail-Fast 端口绑定阶段（确保核心服务端口可用，若被占用立即明确报错且不碰现有实例日志）
         let in_flight = Arc::new(InFlightTracker::new());
 
         let dns_server = Arc::new(
@@ -247,8 +237,64 @@ mod entry {
         );
         let mut transparent_stop_guard = TransparentStopGuard::new(Arc::clone(&transparent_mgr));
 
-        // 5. 初始化全局优雅停机广播通知通道
+        // 5. 初始化全局优雅停机广播通知通道与 API 监听器（先独占绑定 40080，再为后台模式打开轮转日志）
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let api_server = ApiServer::new(
+            api_bind,
+            Arc::clone(&connection_manager),
+            Arc::clone(&rule_engine),
+            Arc::clone(&proxy_nodes),
+        )
+        .with_self_ports(self_ports)
+        .with_config_store(Arc::clone(&config_store))
+        .with_in_flight(Arc::clone(&in_flight))
+        .with_transparent_manager(Arc::clone(&transparent_mgr))
+        .with_shutdown_sender(shutdown_tx.clone());
+        let api_listener = api_server.bind().await?;
+
+        let mut background_log_path: Option<String> = None;
+        if background_worker {
+            match flowx::autostart::open_background_log_file() {
+                Ok((rotating_file, log_path)) => {
+                    background_log_path = Some(log_path.to_string_lossy().into_owned());
+                    let subscriber = FmtSubscriber::builder()
+                        .with_max_level(resolve_log_level())
+                        .with_ansi(false)
+                        .with_writer(std::sync::Mutex::new(rotating_file))
+                        .finish();
+                    tracing::subscriber::set_global_default(subscriber)?;
+                }
+                Err(_) => {
+                    let subscriber = FmtSubscriber::builder()
+                        .with_max_level(resolve_log_level())
+                        .with_ansi(false)
+                        .finish();
+                    tracing::subscriber::set_global_default(subscriber)?;
+                }
+            }
+
+            info!("============================================================");
+            info!("     FlowX - Modern Transparent Proxy & Process Routing Engine      ");
+            info!("============================================================");
+            if let Some(ref lp) = background_log_path {
+                info!("[Startup] Running in silent background mode (log: {})", lp);
+            } else {
+                info!("[Startup] Running in silent background mode");
+            }
+        }
+
+        if created_default {
+            info!(
+                "[Config] No configuration file found, generated default profile: {}",
+                config_path
+            );
+        } else {
+            info!(
+                "[Config] Loaded profile {} ({} proxy nodes, {} routing rules)",
+                config_path, nodes_loaded, rules_loaded
+            );
+        }
 
         let runtime_context = Arc::new(SystemRuntimeContext {
             inbound_addr: dispatcher_bind,
@@ -261,20 +307,7 @@ mod entry {
             background: background_worker,
             log_path: background_log_path,
         });
-
-        let api_server = ApiServer::new(
-            api_bind,
-            Arc::clone(&connection_manager),
-            Arc::clone(&rule_engine),
-            Arc::clone(&proxy_nodes),
-        )
-        .with_self_ports(self_ports)
-        .with_config_store(Arc::clone(&config_store))
-        .with_runtime_context(runtime_context)
-        .with_in_flight(Arc::clone(&in_flight))
-        .with_transparent_manager(Arc::clone(&transparent_mgr))
-        .with_shutdown_sender(shutdown_tx.clone());
-        let api_listener = api_server.bind().await?;
+        let api_server = api_server.with_runtime_context(runtime_context);
 
         // 5.5 在启动透明代理前提前注册 Windows 5 路控制台停机信号与后台 WM_ENDSESSION 顶层窗口监听，
         // 并持续保活至停机排空全部完成，避免启动期或无控制台后台模式下关机/注销绕过 WinDivert 停止与 DNS 缓存清理。
@@ -385,6 +418,12 @@ mod entry {
             }
             ("gc", Ok(()))
         });
+
+        // 核心任务均已派入运行队列且 API 监听已就绪，通知 `--background` 父启动器成功退出
+        tokio::task::yield_now().await;
+        if let Some(ready) = bg_ready {
+            ready.mark_ready();
+        }
 
         info!("[Ready] Web console ready at: http://127.0.0.1:40080");
         if background_worker {
