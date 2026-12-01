@@ -1,9 +1,12 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use tokio::sync::watch;
 
-use crate::api::{ElevateRunner, JSON_CONTENT_TYPE, control_error_to_http, serde_json_to_string};
+use crate::api::{
+    ElevateRunner, JSON_CONTENT_TYPE, LIFECYCLE_ELEVATING, LIFECYCLE_IDLE, control_error_to_http,
+    serde_json_to_string,
+};
 use crate::config::ConfigStore;
 use crate::control::transparent::{
     apply_transparent_config_fields, classify_transparent_apply_error,
@@ -224,32 +227,37 @@ pub(super) async fn handle_transparent_config(
 }
 
 struct ElevateFlagResetGuard {
-    flag: Arc<AtomicBool>,
+    lifecycle_state: Arc<AtomicU8>,
     armed: bool,
 }
 
 impl Drop for ElevateFlagResetGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.flag.store(false, Ordering::Release);
+            let _ = self.lifecycle_state.compare_exchange(
+                LIFECYCLE_ELEVATING,
+                LIFECYCLE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 }
 
 pub(super) async fn handle_transparent_elevate_after_gate(
     locale: Locale,
-    elevating: Arc<AtomicBool>,
+    lifecycle_state: Arc<AtomicU8>,
     shutdown_tx: Option<watch::Sender<bool>>,
     elevate_runner: Option<ElevateRunner>,
     trigger_elevated_shutdown: &mut bool,
 ) -> (&'static str, &'static str, String) {
     // 将 ElevateFlagResetGuard 与 shutdown_tx 同步迁入 spawn_blocking 内部：
-    // 1) 若客户端在 UAC 弹窗期间断开或取消异步 future，elevating 绝不会提前复位（杜绝弹第二个 UAC），
+    // 1) 若客户端在 UAC 弹窗期间断开或取消异步 future，lifecycle_state 绝不会提前复位（杜绝弹第二个 UAC），
     //    且用户最终点允许后阻塞线程仍会立即发送 shutdown_tx(true) 平滑交接端口；
     // 2) ShellExecuteW 返回 Ok(()) 的同一阻塞线程内立刻广播 shutdown_tx(true)，彻底消除返回到主协程间的竞态窗口。
     let launch_fut = tokio::task::spawn_blocking(move || {
         let mut reset_guard = ElevateFlagResetGuard {
-            flag: elevating,
+            lifecycle_state,
             armed: true,
         };
         #[cfg(test)]

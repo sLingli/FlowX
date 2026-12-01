@@ -8,7 +8,7 @@ mod transparent;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,10 @@ const MAX_API_CONCURRENCY: usize = 128;
 const MAX_MUTATION_CONCURRENCY: usize = 16;
 const MAX_PING_CONCURRENCY: usize = 16;
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
+/// API 服务器生命周期原子状态机：`Idle` -> `Elevating`（UAC 提权中，取消可回退至 `Idle`）或 `ShuttingDown`（单向停机）
+pub(crate) const LIFECYCLE_IDLE: u8 = 0;
+pub(crate) const LIFECYCLE_ELEVATING: u8 = 1;
+pub(crate) const LIFECYCLE_SHUTTING_DOWN: u8 = 2;
 
 #[cfg(test)]
 pub(crate) type ElevateRunner = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
@@ -77,8 +81,7 @@ pub struct ApiServer {
     ping_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
-    elevating: Arc<AtomicBool>,
-    shutting_down: Arc<AtomicBool>,
+    lifecycle_state: Arc<AtomicU8>,
     autostart_backend: Option<Arc<dyn AutostartBackend>>,
     #[cfg(test)]
     elevate_runner: Option<ElevateRunner>,
@@ -108,8 +111,7 @@ impl ApiServer {
             ping_semaphore: Arc::new(Semaphore::new(MAX_PING_CONCURRENCY)),
             mutation_semaphore: Arc::new(Semaphore::new(MAX_MUTATION_CONCURRENCY)),
             mutation_lock: Arc::new(Mutex::new(())),
-            elevating: Arc::new(AtomicBool::new(false)),
-            shutting_down: Arc::new(AtomicBool::new(false)),
+            lifecycle_state: Arc::new(AtomicU8::new(LIFECYCLE_IDLE)),
             autostart_backend: None,
             #[cfg(test)]
             elevate_runner: None,
@@ -257,8 +259,7 @@ impl ApiServer {
             let ping_semaphore = Arc::clone(&self.ping_semaphore);
             let mutation_semaphore = Arc::clone(&self.mutation_semaphore);
             let mutation_lock = Arc::clone(&self.mutation_lock);
-            let elevating = Arc::clone(&self.elevating);
-            let shutting_down = Arc::clone(&self.shutting_down);
+            let lifecycle_state = Arc::clone(&self.lifecycle_state);
             let autostart_backend = self.autostart_backend.clone();
             #[cfg(test)]
             let elevate_runner = self.elevate_runner.clone();
@@ -287,8 +288,7 @@ impl ApiServer {
                     ping_semaphore,
                     mutation_semaphore,
                     mutation_lock,
-                    elevating,
-                    shutting_down,
+                    lifecycle_state,
                     autostart_backend,
                     elevate_runner,
                     persist_timeout,
@@ -1051,13 +1051,14 @@ mod tests {
         let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
         let nodes = Arc::new(RwLock::new(HashMap::new()));
         let srv = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr, re, nodes);
-        srv.elevating.store(true, Ordering::Release);
+        srv.lifecycle_state
+            .store(LIFECYCLE_ELEVATING, Ordering::Release);
 
         let listener = srv.bind().await.unwrap();
         let addr = listener.local_addr().unwrap();
         let port = addr.port();
         let (shutdown_tx, rx) = watch::channel(false);
-        let elevating_ref = Arc::clone(&srv.elevating);
+        let lifecycle_ref = Arc::clone(&srv.lifecycle_state);
         let server_task = tokio::spawn(async move { srv.run(listener, rx).await });
 
         let resp = raw_http(
@@ -1070,8 +1071,9 @@ mod tests {
         .await;
         assert!(resp.starts_with("HTTP/1.1 409 Conflict"), "resp: {resp}");
         assert!(resp.contains("ERR_TRANSPARENT_ELEVATE_IN_PROGRESS"));
-        assert!(
-            elevating_ref.load(Ordering::Acquire),
+        assert_eq!(
+            lifecycle_ref.load(Ordering::Acquire),
+            LIFECYCLE_ELEVATING,
             "concurrent rejection must not clear active elevating gate"
         );
 
@@ -1230,7 +1232,7 @@ mod tests {
         let mut_lock = Arc::new(Mutex::new(()));
         let mut_sem = Arc::new(Semaphore::new(4));
         let ping_sem = Arc::new(Semaphore::new(4));
-        let elev_flag = Arc::new(AtomicBool::new(false));
+        let lifecycle = Arc::new(AtomicU8::new(LIFECYCLE_IDLE));
         let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a2 = l2.local_addr().unwrap();
         let p2 = a2.port();
@@ -1250,8 +1252,7 @@ mod tests {
                 ping_sem,
                 mut_sem,
                 mut_lock,
-                elev_flag,
-                Arc::new(AtomicBool::new(false)),
+                lifecycle,
                 None,
                 None,
                 Duration::from_secs(1),
@@ -1288,16 +1289,16 @@ mod tests {
             }
             uac_out_rx.lock().unwrap().recv().unwrap()
         });
-        let elev_cancel_flag = Arc::new(AtomicBool::new(true));
+        let elev_cancel_state = Arc::new(AtomicU8::new(LIFECYCLE_ELEVATING));
         let (cancel_sd_tx, cancel_sd_rx) = watch::channel(false);
         let cancelled_task = tokio::spawn({
-            let flag = Arc::clone(&elev_cancel_flag);
+            let state = Arc::clone(&elev_cancel_state);
             let sd_tx = cancel_sd_tx.clone();
             async move {
                 let mut trig = false;
                 let _ = handle_transparent_elevate_after_gate(
                     Locale::En,
-                    flag,
+                    state,
                     Some(sd_tx),
                     Some(blocking_runner),
                     &mut trig,
@@ -1310,9 +1311,10 @@ mod tests {
             .unwrap();
         cancelled_task.abort();
         let _ = cancelled_task.await;
-        assert!(
-            elev_cancel_flag.load(Ordering::Acquire),
-            "elevating must remain true while blocking UAC thread is still open after async cancel"
+        assert_eq!(
+            elev_cancel_state.load(Ordering::Acquire),
+            LIFECYCLE_ELEVATING,
+            "lifecycle must remain Elevating while blocking UAC thread is still open after async cancel"
         );
         uac_out_tx.send(Ok(())).unwrap();
         let mut rx_wait = cancel_sd_rx.clone();
@@ -1321,7 +1323,10 @@ mod tests {
             .expect("blocking thread must still signal shutdown_tx when UAC succeeds after async cancel")
             .unwrap();
         assert!(*cancel_sd_rx.borrow());
-        assert!(elev_cancel_flag.load(Ordering::Acquire));
+        assert_eq!(
+            elev_cancel_state.load(Ordering::Acquire),
+            LIFECYCLE_ELEVATING
+        );
     }
 
     #[tokio::test]
@@ -1529,5 +1534,43 @@ mod tests {
 
         server_task.abort();
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_p2_api_concurrent_elevate_and_shutdown_tristate_gate() {
+        // 单一三态 AtomicU8 闸门：极端并发 POST /api/transparent/elevate 与 POST /api/system/shutdown 必有且仅有 1 笔成功，绝不同时双失败
+        let mgr2 = Arc::new(ConnectionManager::new());
+        let re2 = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+        let nodes2 = Arc::new(RwLock::new(HashMap::new()));
+        let (sd_tx2, sd_rx2) = watch::channel(false);
+        let srv2 = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr2, re2, nodes2)
+            .with_shutdown_sender(sd_tx2)
+            .with_elevate_runner(Arc::new(|| Ok(())));
+        let listener2 = srv2.bind().await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let port2 = addr2.port();
+        let mut srv2_rx = sd_rx2.clone();
+        let server_task2 = tokio::spawn(async move {
+            tokio::select! {
+                res = srv2.run(listener2, srv2_rx.clone()) => res,
+                _ = srv2_rx.changed() => Ok(()),
+            }
+        });
+
+        let req_elev = format!(
+            "POST /api/transparent/elevate HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let req_sd = format!(
+            "POST /api/system/shutdown HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (r_elev, r_sd) = tokio::join!(raw_http(addr2, &req_elev), raw_http(addr2, &req_sd));
+        let elev_ok = r_elev.starts_with("HTTP/1.1 200 OK");
+        let sd_ok = r_sd.starts_with("HTTP/1.1 200 OK");
+        assert!(
+            elev_ok ^ sd_ok,
+            "exactly one of concurrent elevate/shutdown must succeed (elev_ok={elev_ok}, sd_ok={sd_ok}, r_elev={r_elev:?}, r_sd={r_sd:?})"
+        );
+        assert!(*sd_rx2.borrow());
+        let _ = server_task2.await;
     }
 }

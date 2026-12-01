@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,10 @@ use crate::api::transparent::{
     TransparentRollbackState, finalize_elevate_response_and_log, handle_transparent_config,
     handle_transparent_elevate_after_gate, handle_transparent_status, handle_transparent_toggle,
 };
-use crate::api::{ElevateRunner, JSON_CONTENT_TYPE, nodes, rules, system};
+use crate::api::{
+    ElevateRunner, JSON_CONTENT_TYPE, LIFECYCLE_ELEVATING, LIFECYCLE_IDLE, LIFECYCLE_SHUTTING_DOWN,
+    nodes, rules, system,
+};
 use crate::autostart::AutostartBackend;
 use crate::config::ConfigStore;
 use crate::control::SystemRuntimeContext;
@@ -44,8 +47,7 @@ pub(super) async fn handle_api_request(
     ping_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
-    elevating: Arc<AtomicBool>,
-    shutting_down: Arc<AtomicBool>,
+    lifecycle_state: Arc<AtomicU8>,
     autostart_backend: Option<Arc<dyn AutostartBackend>>,
     elevate_runner: Option<ElevateRunner>,
     persist_timeout: Duration,
@@ -290,23 +292,7 @@ pub(super) async fn handle_api_request(
             return Ok(());
         }
 
-        if elevating.load(Ordering::Acquire) {
-            send_http_response(
-                &mut stream,
-                "409 Conflict",
-                JSON_CONTENT_TYPE,
-                &json_error(
-                    locale,
-                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
-                    "error.transparent_elevate_in_progress",
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-        if shutting_down.load(Ordering::Acquire)
-            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
-        {
+        if shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
             send_http_response(
                 &mut stream,
                 "503 Service Unavailable",
@@ -320,28 +306,43 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         }
-        if elevating
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            send_http_response(
-                &mut stream,
-                "409 Conflict",
-                JSON_CONTENT_TYPE,
-                &json_error(
-                    locale,
+        // 单一三态原子闸门（Idle -> Elevating），杜绝 elevate 与 shutdown 并发双败或瞬时误伤写接口
+        if let Err(cur) = lifecycle_state.compare_exchange(
+            LIFECYCLE_IDLE,
+            LIFECYCLE_ELEVATING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            let (st, code, key) = if cur == LIFECYCLE_ELEVATING {
+                (
+                    "409 Conflict",
                     "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
                     "error.transparent_elevate_in_progress",
-                ),
+                )
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                )
+            };
+            send_http_response(
+                &mut stream,
+                st,
+                JSON_CONTENT_TYPE,
+                &json_error(locale, code, key),
             )
             .await?;
             return Ok(());
         }
-        // Double-check 防止刚拿到闸门的同时收到停机信号
-        if shutting_down.load(Ordering::Acquire)
-            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
-        {
-            elevating.store(false, Ordering::Release);
+        // Double-check 防止刚拿到闸门的同时收到外部 Ctrl+C/关机信号
+        if shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
+            let _ = lifecycle_state.compare_exchange(
+                LIFECYCLE_ELEVATING,
+                LIFECYCLE_SHUTTING_DOWN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             send_http_response(
                 &mut stream,
                 "503 Service Unavailable",
@@ -359,7 +360,7 @@ pub(super) async fn handle_api_request(
         let mut trigger_elevated_shutdown = false;
         let (status, content_type, body) = handle_transparent_elevate_after_gate(
             locale,
-            Arc::clone(&elevating),
+            Arc::clone(&lifecycle_state),
             shutdown_tx.clone(),
             elevate_runner,
             &mut trigger_elevated_shutdown,
@@ -378,7 +379,7 @@ pub(super) async fn handle_api_request(
         return Ok(());
     }
 
-    // POST /api/system/shutdown：一次性原子闸门触发优雅停机（先完整回写 200 OK 并关闭写入半边，再通知主循环停机排空）
+    // POST /api/system/shutdown：单一三态原子闸门（Idle -> ShuttingDown），先完整回写 200 OK 并关闭写入半边再停机
     if method == "POST" && path == "/api/system/shutdown" {
         if !req_body.trim().is_empty()
             && serde_json::from_str::<serde_json::Value>(req_body).is_err()
@@ -411,25 +412,7 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         };
-        if elevating.load(Ordering::Acquire) {
-            send_http_response(
-                &mut stream,
-                "409 Conflict",
-                JSON_CONTENT_TYPE,
-                &json_error(
-                    locale,
-                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
-                    "error.transparent_elevate_in_progress",
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-        if *tx.borrow()
-            || shutting_down
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
+        if *tx.borrow() {
             send_http_response(
                 &mut stream,
                 "503 Service Unavailable",
@@ -443,17 +426,30 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         }
-        if elevating.load(Ordering::Acquire) {
-            shutting_down.store(false, Ordering::Release);
-            send_http_response(
-                &mut stream,
-                "409 Conflict",
-                JSON_CONTENT_TYPE,
-                &json_error(
-                    locale,
+        if let Err(cur) = lifecycle_state.compare_exchange(
+            LIFECYCLE_IDLE,
+            LIFECYCLE_SHUTTING_DOWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            let (st, code, key) = if cur == LIFECYCLE_ELEVATING {
+                (
+                    "409 Conflict",
                     "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
                     "error.transparent_elevate_in_progress",
-                ),
+                )
+            } else {
+                (
+                    "503 Service Unavailable",
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                )
+            };
+            send_http_response(
+                &mut stream,
+                st,
+                JSON_CONTENT_TYPE,
+                &json_error(locale, code, key),
             )
             .await?;
             return Ok(());
@@ -509,12 +505,11 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         };
-        if shutting_down.load(Ordering::Acquire)
-            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
-        {
+        let lc = lifecycle_state.load(Ordering::Acquire);
+        if lc == LIFECYCLE_SHUTTING_DOWN || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
             drop(lock_guard);
             drop(sem_permit);
-            let (st, code, key) = if elevating.load(Ordering::Acquire) {
+            let (st, code, key) = if lc == LIFECYCLE_ELEVATING {
                 (
                     "409 Conflict",
                     "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
