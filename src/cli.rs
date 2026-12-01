@@ -369,6 +369,34 @@ mod tests {
             .is_err()
         );
         assert!(
+            resolve_launch_mode(&[
+                "flowx".into(),
+                "serve".into(),
+                "--background".into(),
+                "--background-worker".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            resolve_launch_mode(&[
+                "flowx".into(),
+                "serve".into(),
+                "--background".into(),
+                "--no-background".into(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_global_opts(&["flowx".into(), "--no-background".into(), "status".into()])
+                .is_err()
+        );
+        let stop_nw = parse_cli_invocation_with_env(
+            &["flowx".into(), "stop".into(), "--no-wait".into()],
+            &CliEnv::clean(),
+        )
+        .unwrap();
+        assert_eq!(stop_nw.opts.rest, vec!["stop", "--no-wait"]);
+        assert!(
             resolve_launch_mode(&["flowx".into(), "--replace-pid".into(), "0".into(),]).is_err()
         );
         assert!(

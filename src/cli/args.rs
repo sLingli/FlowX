@@ -54,6 +54,7 @@ fn is_subcommand_bool_flag(name: &str) -> bool {
             | "clear-dll-path"
             | "background"
             | "no-background"
+            | "no-wait"
     )
 }
 
@@ -146,6 +147,7 @@ pub(super) fn parse_cli_invocation_with_env(
     let mut transparent_override: Option<bool> = None;
     let mut replace_pid: Option<u32> = None;
     let mut background = false;
+    let mut no_background = false;
     let mut background_worker = false;
     let mut rest: Vec<String> = Vec::new();
 
@@ -282,11 +284,34 @@ pub(super) fn parse_cli_invocation_with_env(
                 continue;
             }
             if arg == "--background" {
+                if no_background {
+                    bail!("Conflicting flags --background and --no-background");
+                }
+                if background_worker {
+                    bail!("Conflicting flags --background and --background-worker");
+                }
                 background = true;
                 i += 1;
                 continue;
             }
+            if arg == "--no-background" {
+                if background {
+                    bail!("Conflicting flags --background and --no-background");
+                }
+                if background_worker {
+                    bail!("Conflicting flags --no-background and --background-worker");
+                }
+                no_background = true;
+                i += 1;
+                continue;
+            }
             if arg == "--background-worker" {
+                if background {
+                    bail!("Conflicting flags --background and --background-worker");
+                }
+                if no_background {
+                    bail!("Conflicting flags --no-background and --background-worker");
+                }
                 background_worker = true;
                 i += 1;
                 continue;
@@ -418,8 +443,10 @@ pub(super) fn parse_cli_invocation_with_env(
         if replace_pid.is_some() {
             bail!("Flag --replace-pid can only be used with daemon mode (`flowx [serve]`)");
         }
-        if background || background_worker {
-            bail!("Flag --background can only be used with daemon mode (`flowx [serve]`)");
+        if background || no_background || background_worker {
+            bail!(
+                "Flag --background/--no-background can only be used with daemon mode (`flowx [serve]`)"
+            );
         }
     }
 
@@ -760,8 +787,8 @@ SUBCOMMANDS:
   status
       Show daemon online/offline status, endpoints, node/rule counts, and default fallback action.
 
-  stop
-      Gracefully stop the running FlowX daemon (flushes WinDivert and DNS cache; requires running daemon).
+  stop [--no-wait]
+      Gracefully stop the running FlowX daemon and wait until its API port closes (use --no-wait to return immediately).
 
   autostart [status]
   autostart enable [--mode <auto|standard|elevated>] [--background | --no-background]

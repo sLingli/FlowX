@@ -1629,16 +1629,20 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
             .await
             .is_err()
     );
+    let stop_extra_err = run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        "127.0.0.1:1".into(),
+        "stop".into(),
+        "extra".into(),
+    ])
+    .await
+    .unwrap_err();
     assert!(
-        run_cli(&[
-            "flowx".into(),
-            "--api".into(),
-            "127.0.0.1:40080".into(),
-            "stop".into(),
-            "extra".into(),
-        ])
-        .await
-        .is_err()
+        stop_extra_err
+            .to_string()
+            .contains("Unexpected positional argument"),
+        "unexpected error for `flowx stop extra`: {stop_extra_err}"
     );
 
     // 2. Online `flowx autostart` + `flowx stop` against an in-process mock-backed ApiServer
@@ -1737,6 +1741,11 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
     ])
     .await
     .unwrap();
+    // `flowx stop` 默认必须等到守护进程真正关闭监听端口后才退出，此时立刻重绑同一端口绝不应触发 WSAEADDRINUSE
+    let rebind = tokio::net::TcpListener::bind(&api_addr)
+        .await
+        .expect("API port must already be released when `flowx stop` returns");
+    drop(rebind);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !*shutdown_rx.borrow() {
             shutdown_rx.changed().await.unwrap();

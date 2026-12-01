@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -204,6 +205,47 @@ pub(super) async fn cmd_autostart(opts: &GlobalCliOpts) -> Result<()> {
     }
 }
 
+const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn wait_for_daemon_shutdown(api_addr: &str, timeout: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!(
+                "FlowX shutdown was requested at http://{}, but the daemon did not stop within {}s",
+                api_addr,
+                timeout.as_secs()
+            );
+        }
+        let attempt_timeout = Duration::from_secs(3).min(deadline.saturating_duration_since(now));
+        match tokio::time::timeout(attempt_timeout, tokio::net::TcpStream::connect(api_addr)).await
+        {
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                return Ok(());
+            }
+            Ok(Ok(stream)) => {
+                drop(stream);
+            }
+            Ok(Err(_)) | Err(_) => {}
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        tokio::time::sleep(STOP_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
 pub(super) async fn cmd_stop(opts: &GlobalCliOpts) -> Result<()> {
     if opts.offline {
         bail!("`flowx stop` requires a running FlowX daemon and cannot be used with --offline");
@@ -213,16 +255,17 @@ pub(super) async fn cmd_stop(opts: &GlobalCliOpts) -> Result<()> {
     } else {
         &[]
     };
-    let _ = parse_flags_with_spec(
+    let (_, flags) = parse_flags_with_spec(
         tail,
         ArgSpec {
             cmd_label: "flowx stop",
             value_flags: &[],
-            bool_flags: &[],
+            bool_flags: &["no-wait"],
             min_pos: 0,
             max_pos: 0,
         },
     )?;
+    let no_wait = flags.contains_key("no-wait");
 
     let (status, raw) = api_request_strict(
         &opts.api_addr,
@@ -233,10 +276,15 @@ pub(super) async fn cmd_stop(opts: &GlobalCliOpts) -> Result<()> {
     )
     .await?;
     let v = ensure_api_ok(status, raw)?;
+    if !no_wait {
+        wait_for_daemon_shutdown(&opts.api_addr, STOP_WAIT_TIMEOUT).await?;
+    }
     if opts.json_output {
         println!("{}", serde_json::to_string_pretty(&v)?);
-    } else {
+    } else if no_wait {
         println!("FlowX core shutdown requested (http://{}).", opts.api_addr);
+    } else {
+        println!("FlowX core stopped (http://{}).", opts.api_addr);
     }
     Ok(())
 }
