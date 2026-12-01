@@ -3647,7 +3647,8 @@
       tpElevating: false,
       tpDllDirty: false,
       autostart: null,
-      asSeq: 0,
+      asLoadSeq: 0,
+      asMutateSeq: 0,
       asBusy: false,
       asSelectedMode: null,
       asHiddenPref: true,
@@ -4149,11 +4150,16 @@
       const txt = document.getElementById('engine-health-text');
       if (!pill || !txt) return;
       if (online) {
+        const wasOffline = pill.classList.contains('offline');
+        const wasStopping = state.coreStopping;
         pill.classList.remove('offline');
         txt.textContent = t('health_online');
-        if (state.coreStopping) {
+        if (wasStopping) {
           state.coreStopping = false;
           renderAutostartCard();
+        }
+        if (wasOffline || wasStopping) {
+          void loadAutostart();
         }
       } else {
         pill.classList.add('offline');
@@ -4566,6 +4572,7 @@
       if (state.tpBusy || state.tpElevating) return;
       state.tpElevating = true;
       renderTransparentCard(state.system.transparent);
+      renderAutostartCard();
       showToast(t('toast_tp_elevating'), 'info');
       try {
         const res = await fetchWithTimeout('/api/transparent/elevate', {
@@ -4616,14 +4623,20 @@
       } finally {
         state.tpElevating = false;
         renderTransparentCard(state.system.transparent);
+        renderAutostartCard();
       }
     }
 
     /* Windows Auto-Start & Core Lifecycle (On-Demand — never polled in 1s loop) */
     function effectiveAutostartMode(d) {
-      if (d && d.mode) return d.mode;
+      if (d && d.enabled && (d.mode === 'standard' || d.mode === 'elevated')) {
+        return d.mode;
+      }
       if (state.asSelectedMode === 'standard' || state.asSelectedMode === 'elevated') {
         return state.asSelectedMode;
+      }
+      if (d && (d.mode === 'standard' || d.mode === 'elevated')) {
+        return d.mode;
       }
       return d && d.can_configure_elevated ? 'elevated' : 'standard';
     }
@@ -4666,7 +4679,7 @@
       if (!state.asBusy) {
         masterEl.checked = enabled;
         modeEl.value = effectiveMode;
-        hiddenEl.checked = (d.mode || enabled || blocked)
+        hiddenEl.checked = enabled
           ? Boolean(d.hidden_console)
           : state.asHiddenPref;
       }
@@ -4722,15 +4735,26 @@
       }
     }
 
-    async function loadAutostart() {
-      const mySeq = ++state.asSeq;
+    async function loadAutostart({ allowWhileBusy = false } = {}) {
+      if (!allowWhileBusy && state.asBusy) return;
+      const myLoadSeq = ++state.asLoadSeq;
+      const mutateSeqAtStart = state.asMutateSeq;
       try {
         const res = await fetchWithTimeout('/api/autostart/status', {}, 12000);
         const data = await res.json().catch(() => null);
-        if (mySeq !== state.asSeq) return;
+        if (
+          myLoadSeq !== state.asLoadSeq ||
+          mutateSeqAtStart !== state.asMutateSeq ||
+          (!allowWhileBusy && state.asBusy)
+        ) {
+          return;
+        }
         if (res.ok && data) {
           state.autostart = data;
-          if (data.mode) {
+          if (data.enabled) {
+            if (data.mode) state.asSelectedMode = data.mode;
+            state.asHiddenPref = Boolean(data.hidden_console);
+          } else if (state.asSelectedMode === null && data.mode) {
             state.asSelectedMode = data.mode;
             state.asHiddenPref = Boolean(data.hidden_console);
           }
@@ -4742,7 +4766,8 @@
     async function applyAutostartUpdate(payload, successToastKey) {
       if (state.asBusy || state.tpElevating || state.coreStopping) return;
       state.asBusy = true;
-      const mySeq = ++state.asSeq;
+      const myMutateSeq = ++state.asMutateSeq;
+      state.asLoadSeq += 1;
       renderAutostartCard();
       try {
         const res = await fetchWithTimeout('/api/autostart', {
@@ -4751,11 +4776,11 @@
           body: JSON.stringify(payload)
         }, 15000);
         const data = await res.json().catch(() => ({}));
-        if (mySeq !== state.asSeq) return;
+        if (myMutateSeq !== state.asMutateSeq) return;
         if (res.ok) {
           state.autostart = data;
-          if (data.mode) {
-            state.asSelectedMode = data.mode;
+          if (data.enabled) {
+            if (data.mode) state.asSelectedMode = data.mode;
             state.asHiddenPref = Boolean(data.hidden_console);
           }
           const toastKey = successToastKey || (data.enabled
@@ -4764,12 +4789,12 @@
           showToast(t(toastKey));
         } else {
           showToast(data.error || t('toast_as_fail'), 'error');
-          await loadAutostart();
+          await loadAutostart({ allowWhileBusy: true });
         }
       } catch (e) {
-        if (mySeq !== state.asSeq) return;
+        if (myMutateSeq !== state.asMutateSeq) return;
         showToast(t('toast_req_fail', { error: netErrText(e) }), 'error');
-        await loadAutostart();
+        await loadAutostart({ allowWhileBusy: true });
       } finally {
         state.asBusy = false;
         renderAutostartCard();
@@ -4838,6 +4863,8 @@
             }, 5000);
             const data = await res.json().catch(() => ({}));
             if (res.ok) {
+              state.pollSeq += 1;
+              state.pendingForcedPoll = false;
               setHealthStatus(false);
               showToast(t('toast_core_stopping'), 'info');
             } else {
@@ -6051,6 +6078,11 @@
         clearRuleFieldErrors();
       } else if (id === 'modal-confirm') {
         state.confirmContext = null;
+        const okBtn = document.getElementById('confirm-ok-btn');
+        if (okBtn) {
+          okBtn.disabled = false;
+          okBtn.onclick = null;
+        }
       }
     }
 
@@ -6123,9 +6155,18 @@
       document.getElementById('confirm-title').textContent = t(titleKey);
       document.getElementById('confirm-message').textContent = t(messageKey, params);
       const btn = document.getElementById('confirm-ok-btn');
+      let confirmed = false;
+      btn.disabled = false;
       btn.onclick = async () => {
-        await closeModal('modal-confirm');
-        await onConfirm();
+        if (confirmed) return;
+        confirmed = true;
+        btn.disabled = true;
+        try {
+          await closeModal('modal-confirm');
+          await onConfirm();
+        } finally {
+          btn.disabled = false;
+        }
       };
       openModal('modal-confirm');
     }
