@@ -40,6 +40,7 @@ const REG_EXPAND_SZ: u32 = 2;
 const REG_BINARY: u32 = 3;
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const MAX_REG_VALUE_BYTES: usize = 64 * 1024;
 
@@ -147,18 +148,18 @@ impl AdvapiReg {
         }
     }
 
-    fn query_string_value(
+    fn query_string_value_with_presence(
         &self,
         subkey: &str,
         value_name: &str,
-    ) -> Result<Option<String>, AutostartError> {
+    ) -> Result<(Option<String>, bool), AutostartError> {
         let sub_w = to_wide_null(subkey);
         let val_w = to_wide_null(value_name);
         let mut hkey: Hkey = std::ptr::null_mut();
         let rc =
             unsafe { (self.open_key)(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
-        if rc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+        if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+            return Ok((None, false));
         }
         if rc != ERROR_SUCCESS || hkey.is_null() {
             return Err(AutostartError::BackendFailed(format!(
@@ -187,8 +188,8 @@ impl AdvapiReg {
                 &mut byte_len,
             )
         };
-        if rc1 == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+        if rc1 == ERROR_FILE_NOT_FOUND || rc1 == ERROR_PATH_NOT_FOUND {
+            return Ok((None, false));
         }
         if rc1 != ERROR_SUCCESS {
             return Err(AutostartError::BackendFailed(format!(
@@ -196,11 +197,12 @@ impl AdvapiReg {
             )));
         }
         if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
-            return Ok(None);
+            // 值存在于注册表但并非字符串类型：标记 exists=true 以便查询告警且禁用/切换时彻底清理
+            return Ok((None, true));
         }
         let len_usize = byte_len as usize;
         if len_usize == 0 || len_usize > MAX_REG_VALUE_BYTES {
-            return Ok(None);
+            return Ok((None, true));
         }
         let mut wide_buf = vec![0u16; len_usize.div_ceil(2)];
         let mut actual_bytes = (wide_buf.len() * 2) as u32;
@@ -214,8 +216,8 @@ impl AdvapiReg {
                 &mut actual_bytes,
             )
         };
-        if rc2 == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+        if rc2 == ERROR_FILE_NOT_FOUND || rc2 == ERROR_PATH_NOT_FOUND {
+            return Ok((None, false));
         }
         if rc2 != ERROR_SUCCESS {
             return Err(AutostartError::BackendFailed(format!(
@@ -228,7 +230,21 @@ impl AdvapiReg {
             .position(|&c| c == 0)
             .unwrap_or(used_u16);
         let s = String::from_utf16_lossy(&wide_buf[..nul_pos]);
-        Ok(Some(s))
+        if s.trim().is_empty() {
+            Ok((None, true))
+        } else {
+            Ok((Some(s), true))
+        }
+    }
+
+    #[cfg(test)]
+    fn query_string_value(
+        &self,
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<Option<String>, AutostartError> {
+        self.query_string_value_with_presence(subkey, value_name)
+            .map(|(v, _)| v)
     }
 
     fn query_binary_value(
@@ -366,7 +382,7 @@ impl AdvapiReg {
                 &mut hkey,
             )
         };
-        if rc == ERROR_FILE_NOT_FOUND {
+        if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
             return Ok(());
         }
         if rc != ERROR_SUCCESS || hkey.is_null() {
@@ -927,7 +943,8 @@ impl AutostartBackend for WindowsAutostartBackend {
         let is_low_integrity = is_low_integrity_process();
 
         let reg = AdvapiReg::load()?;
-        let run_command = reg.query_string_value(RUN_SUBKEY, AUTOSTART_RUN_VALUE_NAME)?;
+        let (run_command, run_value_exists) =
+            reg.query_string_value_with_presence(RUN_SUBKEY, AUTOSTART_RUN_VALUE_NAME)?;
         let run_startup_approved =
             reg.query_binary_value(STARTUP_APPROVED_SUBKEY, AUTOSTART_RUN_VALUE_NAME)?;
 
@@ -999,6 +1016,7 @@ impl AutostartBackend for WindowsAutostartBackend {
 
         Ok(RawAutostartState {
             run_command,
+            run_value_exists,
             run_startup_approved,
             task_xml,
             task_query_warning,

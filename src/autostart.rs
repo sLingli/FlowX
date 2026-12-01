@@ -109,6 +109,8 @@ impl std::error::Error for AutostartError {}
 #[derive(Debug, Clone, Default)]
 pub struct RawAutostartState {
     pub run_command: Option<String>,
+    /// `HKCU\...\Run\FlowX` 值存在但不是有效非空字符串（例如空串或非 REG_SZ/REG_EXPAND_SZ 类型）
+    pub run_value_exists: bool,
     pub run_startup_approved: Option<Vec<u8>>,
     pub task_xml: Option<String>,
     pub task_query_warning: Option<String>,
@@ -154,6 +156,12 @@ fn normalize_trusted_local_path(raw: &Path, label: &str) -> Result<PathBuf, Auto
     if !is_trusted_local_absolute_path(&cleaned) {
         return Err(AutostartError::InvalidPath(format!(
             "Refusing to register untrusted {label} path '{}' (must be a local Windows disk path without UNC, traversal, or control characters)",
+            cleaned.display()
+        )));
+    }
+    if cleaned.to_string_lossy().contains('%') {
+        return Err(AutostartError::InvalidPath(format!(
+            "Refusing to register {label} path '{}' containing '%' because Windows Task Scheduler expands environment variable tokens",
             cleaned.display()
         )));
     }
@@ -391,8 +399,8 @@ pub fn parse_scheduled_task_xml(xml: &str) -> Option<ParsedAutostartEntry> {
     use quick_xml::events::Event;
 
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
+    let mut text_buf = String::new();
     let mut command: Option<String> = None;
     let mut arguments: Option<String> = None;
     let mut settings_enabled = true;
@@ -403,24 +411,33 @@ pub fn parse_scheduled_task_xml(xml: &str) -> Option<ParsedAutostartEntry> {
             Ok(Event::Start(e)) => {
                 let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 stack.push(local);
-            }
-            Ok(Event::End(_)) => {
-                stack.pop();
+                text_buf.clear();
             }
             Ok(Event::Text(t)) => {
-                let text = t.unescape().ok()?.into_owned();
-                let path: Vec<&str> = stack.iter().map(String::as_str).collect();
-                match path.as_slice() {
-                    [.., "Exec", "Command"] => command = Some(text),
-                    [.., "Exec", "Arguments"] => arguments = Some(text),
-                    [.., "Settings", "Enabled"] => {
-                        settings_enabled = !text.eq_ignore_ascii_case("false");
+                let chunk = t.unescape().ok()?;
+                text_buf.push_str(&chunk);
+            }
+            Ok(Event::CData(c)) => {
+                text_buf.push_str(&String::from_utf8_lossy(c.as_ref()));
+            }
+            Ok(Event::End(_)) => {
+                let trimmed = text_buf.trim();
+                if !trimmed.is_empty() {
+                    let path: Vec<&str> = stack.iter().map(String::as_str).collect();
+                    match path.as_slice() {
+                        [.., "Exec", "Command"] => command = Some(trimmed.to_string()),
+                        [.., "Exec", "Arguments"] => arguments = Some(trimmed.to_string()),
+                        [.., "Settings", "Enabled"] => {
+                            settings_enabled = !trimmed.eq_ignore_ascii_case("false");
+                        }
+                        [.., "LogonTrigger", "Enabled"] => {
+                            logon_trigger_enabled = !trimmed.eq_ignore_ascii_case("false");
+                        }
+                        _ => {}
                     }
-                    [.., "LogonTrigger", "Enabled"] => {
-                        logon_trigger_enabled = !text.eq_ignore_ascii_case("false");
-                    }
-                    _ => {}
                 }
+                text_buf.clear();
+                stack.pop();
             }
             Ok(Event::Eof) => break,
             Err(_) => return None,
@@ -502,7 +519,7 @@ pub fn query_status_with_backend(
     let run_entry = raw.run_command.as_deref().and_then(parse_run_command_line);
     let task_entry = raw.task_xml.as_deref().and_then(parse_scheduled_task_xml);
 
-    let has_run = run_entry.is_some();
+    let has_run = run_entry.is_some() || raw.run_value_exists;
     let has_task = task_entry.is_some();
     let conflict_dual_entries = has_run && has_task;
 
@@ -510,22 +527,64 @@ pub fn query_status_with_backend(
     if let Some(w) = raw.task_query_warning {
         warnings.push(w);
     }
+    if raw.run_value_exists && run_entry.is_none() {
+        warnings.push(
+            "Malformed or non-string HKCU\\...\\Run\\FlowX registry value detected; re-apply or disable auto-start to clean it up."
+                .to_string(),
+        );
+    }
     if let Some(w) = extra_warning {
         warnings.push(w);
     }
 
-    let (enabled, mode, blocked_by_windows, active_entry, command_line, task_name) =
-        if let Some(te) = task_entry {
-            let blocked = !te.enabled_in_task;
-            let cmd = format!(
+    let run_blocked = raw
+        .run_startup_approved
+        .as_deref()
+        .is_some_and(is_startup_approved_disabled);
+
+    let format_task_cmd = |te: &ParsedAutostartEntry| -> String {
+        match te.config_path.as_deref().filter(|s| !s.is_empty()) {
+            Some(cfg) => format!(
                 "{} {}",
                 quote_windows_arg(&te.executable_path),
                 build_task_arguments(&AutostartConfigTarget {
                     exe_path: PathBuf::from(&te.executable_path),
-                    config_path: PathBuf::from(te.config_path.as_deref().unwrap_or_default()),
+                    config_path: PathBuf::from(cfg),
                     hidden_console: te.hidden_console,
                 })
-            );
+            ),
+            None => {
+                let mut parts = vec![quote_windows_arg(&te.executable_path), "serve".to_string()];
+                if te.hidden_console {
+                    parts.push("--background".to_string());
+                }
+                parts.join(" ")
+            }
+        }
+    };
+
+    let (enabled, mode, blocked_by_windows, active_entry, command_line, task_name) = match (
+        task_entry, run_entry,
+    ) {
+        // 双项并存且提权计划任务被禁用、但 HKCU\Run 仍处于激活状态：
+        // 实际登录仍会以标准用户启动，绝不能误报为 enabled=false / blocked_by_windows=true。
+        (Some(te), Some(re)) if !te.enabled_in_task && !run_blocked => {
+            warnings.push(
+                    "Disabled elevated scheduled task (\\FlowX\\AutoStart) coexists with an active HKCU Run entry; run as Administrator to converge or remove the stale task."
+                        .to_string(),
+                );
+            (
+                true,
+                Some(AutostartMode::Standard),
+                false,
+                Some(re),
+                raw.run_command.clone(),
+                None,
+            )
+        }
+        (Some(te), _) => {
+            let blocked = !te.enabled_in_task;
+            let cmd = format_task_cmd(&te);
             (
                 !blocked,
                 Some(AutostartMode::Elevated),
@@ -534,22 +593,17 @@ pub fn query_status_with_backend(
                 Some(cmd),
                 Some(AUTOSTART_TASK_NAME.to_string()),
             )
-        } else if let Some(re) = run_entry {
-            let blocked = raw
-                .run_startup_approved
-                .as_deref()
-                .is_some_and(is_startup_approved_disabled);
-            (
-                !blocked,
-                Some(AutostartMode::Standard),
-                blocked,
-                Some(re),
-                raw.run_command.clone(),
-                None,
-            )
-        } else {
-            (false, None, false, None, None, None)
-        };
+        }
+        (None, Some(re)) => (
+            !run_blocked,
+            Some(AutostartMode::Standard),
+            run_blocked,
+            Some(re),
+            raw.run_command.clone(),
+            None,
+        ),
+        (None, None) => (false, None, false, None, None, None),
+    };
 
     let path_mismatch = active_entry
         .as_ref()
@@ -596,7 +650,7 @@ pub fn apply_autostart_with_backend(
 
     let has_task = raw.task_xml.is_some();
     let task_state_uncertain = !has_task && raw.task_query_warning.is_some();
-    let has_run = raw.run_command.is_some();
+    let has_run = raw.run_command.is_some() || raw.run_value_exists;
 
     if !enabled {
         if (has_task || task_state_uncertain) && !raw.is_elevated {
@@ -618,7 +672,7 @@ pub fn apply_autostart_with_backend(
             backend.remove_run_entry()?;
         }
         if raw.run_startup_approved.is_some() {
-            let _ = backend.clear_startup_approved();
+            backend.clear_startup_approved()?;
         }
         return query_status_with_backend(backend, Some(current_exe), Some(current_config), None);
     }
@@ -644,12 +698,15 @@ pub fn apply_autostart_with_backend(
                 ));
             }
             backend.install_elevated_task(&target)?;
-            // 清理可能残留的普通注册表启动项，防止登录后重复拉起双实例
-            if has_run {
-                let _ = backend.remove_run_entry();
+            // 严格清理残留的普通注册表启动项；若清理失败且计划任务为本次新建则回滚计划任务，杜绝静默留下双项
+            if has_run && let Err(err) = backend.remove_run_entry() {
+                if !has_task {
+                    let _ = backend.remove_elevated_task();
+                }
+                return Err(err);
             }
             if raw.run_startup_approved.is_some() {
-                let _ = backend.clear_startup_approved();
+                backend.clear_startup_approved()?;
             }
         }
         AutostartMode::Standard => {
@@ -665,15 +722,14 @@ pub fn apply_autostart_with_backend(
                 };
                 return Err(AutostartError::RequiresAdmin(detail));
             }
-            if task_state_uncertain {
-                // 管理员身份下查询异常时先尝试清除（或向上暴露真实 Task Scheduler 故障），绝不盲目写注册表产生双项
+            if has_task || task_state_uncertain {
+                // 先删除旧提权计划任务再写 HKCU\Run，防止删除失败时残留双启动项
                 backend.remove_elevated_task()?;
             }
             let cmd_line = build_run_command_line(&target);
             backend.set_run_entry(&cmd_line)?;
-            let _ = backend.clear_startup_approved();
-            if has_task {
-                backend.remove_elevated_task()?;
+            if raw.run_startup_approved.is_some() {
+                backend.clear_startup_approved()?;
             }
         }
     }
@@ -745,10 +801,22 @@ pub fn apply_autostart(
 pub(crate) mod test_support {
     use super::*;
     use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Debug, Default)]
+    pub struct MockAutostartFaults {
+        pub fail_set_run: Option<AutostartError>,
+        pub fail_remove_run: Option<AutostartError>,
+        pub fail_clear_approved: Option<AutostartError>,
+        pub fail_install_task: Option<AutostartError>,
+        pub fail_remove_task: Option<AutostartError>,
+        pub apply_delay: Option<Duration>,
+    }
 
     #[derive(Debug, Default)]
     pub struct MockAutostartBackend {
         pub state: Mutex<RawAutostartState>,
+        pub faults: Mutex<MockAutostartFaults>,
     }
 
     impl MockAutostartBackend {
@@ -759,6 +827,7 @@ pub(crate) mod test_support {
                     is_low_integrity,
                     ..Default::default()
                 }),
+                faults: Mutex::new(MockAutostartFaults::default()),
             }
         }
     }
@@ -769,16 +838,33 @@ pub(crate) mod test_support {
         }
 
         fn set_run_entry(&self, command_line: &str) -> Result<(), AutostartError> {
-            self.state.lock().unwrap().run_command = Some(command_line.to_string());
+            let delay = self.faults.lock().unwrap().apply_delay;
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+            if let Some(err) = self.faults.lock().unwrap().fail_set_run.clone() {
+                return Err(err);
+            }
+            let mut st = self.state.lock().unwrap();
+            st.run_command = Some(command_line.to_string());
+            st.run_value_exists = true;
             Ok(())
         }
 
         fn remove_run_entry(&self) -> Result<(), AutostartError> {
-            self.state.lock().unwrap().run_command = None;
+            if let Some(err) = self.faults.lock().unwrap().fail_remove_run.clone() {
+                return Err(err);
+            }
+            let mut st = self.state.lock().unwrap();
+            st.run_command = None;
+            st.run_value_exists = false;
             Ok(())
         }
 
         fn clear_startup_approved(&self) -> Result<(), AutostartError> {
+            if let Some(err) = self.faults.lock().unwrap().fail_clear_approved.clone() {
+                return Err(err);
+            }
             self.state.lock().unwrap().run_startup_approved = None;
             Ok(())
         }
@@ -787,12 +873,22 @@ pub(crate) mod test_support {
             &self,
             target: &AutostartConfigTarget,
         ) -> Result<(), AutostartError> {
+            let delay = self.faults.lock().unwrap().apply_delay;
+            if let Some(d) = delay {
+                std::thread::sleep(d);
+            }
+            if let Some(err) = self.faults.lock().unwrap().fail_install_task.clone() {
+                return Err(err);
+            }
             let xml = build_scheduled_task_xml(target, "S-1-5-21-1000-2000-3000-1001");
             self.state.lock().unwrap().task_xml = Some(xml);
             Ok(())
         }
 
         fn remove_elevated_task(&self) -> Result<(), AutostartError> {
+            if let Some(err) = self.faults.lock().unwrap().fail_remove_task.clone() {
+                return Err(err);
+            }
             self.state.lock().unwrap().task_xml = None;
             Ok(())
         }
@@ -1077,5 +1173,162 @@ mod tests {
                 .is_none(),
             "uncertain scheduled task state must not blindly add HKCU Run entry"
         );
+    }
+
+    #[test]
+    fn test_p2_p3_autostart_transitions_dual_entries_percent_and_xml_chunks() {
+        let exe = PathBuf::from(r"C:\FlowX\flowx.exe");
+        let cfg = PathBuf::from(r"C:\FlowX\flowx.xml");
+
+        // 1. 拒绝含 '%' 的可执行文件或配置路径（防 Windows Task Scheduler 环境变量展开）
+        let backend = MockAutostartBackend::new(true, false);
+        let pct_cfg = PathBuf::from(r"C:\Tools\%USERPROFILE%\flowx.xml");
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &backend,
+                true,
+                AutostartModePreference::Elevated,
+                true,
+                &exe,
+                &pct_cfg,
+            ),
+            Err(AutostartError::InvalidPath(_))
+        ));
+        let pct_exe = PathBuf::from(r"C:\FlowX\%TEMP%\flowx.exe");
+        assert!(matches!(
+            apply_autostart_with_backend(
+                &backend,
+                true,
+                AutostartModePreference::Standard,
+                true,
+                &pct_exe,
+                &cfg,
+            ),
+            Err(AutostartError::InvalidPath(_))
+        ));
+
+        // 2. 分段文本 / XML 注释 / CDATA 拼接在 parse_scheduled_task_xml 中不得互相覆盖或丢空格
+        let chunked_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+  <Settings><Enabled>true</Enabled></Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\Tools &amp; Dev<!-- split --><![CDATA[\FlowX\flowx.exe]]></Command>
+      <Arguments>serve --config "D:\Work &amp; Play<!-- split -->\flowx.xml" --background</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#;
+        let parsed = parse_scheduled_task_xml(chunked_xml).expect("chunked XML must parse");
+        assert_eq!(parsed.executable_path, r"C:\Tools & Dev\FlowX\flowx.exe");
+        assert_eq!(
+            parsed.config_path.as_deref(),
+            Some(r"D:\Work & Play\flowx.xml")
+        );
+        assert!(parsed.hidden_console);
+        assert!(parsed.enabled_in_task);
+
+        // 3. 禁用态计划任务 + 启用态 HKCU Run 共存时，必须如实报告 Standard 生效且 conflict_dual_entries=true
+        let dual_backend = MockAutostartBackend::new(false, false);
+        let disabled_task_xml = chunked_xml.replace(
+            "<Settings><Enabled>true</Enabled></Settings>",
+            "<Settings><Enabled>false</Enabled></Settings>",
+        );
+        {
+            let mut st = dual_backend.state.lock().unwrap();
+            st.task_xml = Some(disabled_task_xml);
+            st.run_command = Some(build_run_command_line(&AutostartConfigTarget {
+                exe_path: exe.clone(),
+                config_path: cfg.clone(),
+                hidden_console: true,
+            }));
+            st.run_value_exists = true;
+        }
+        let dual_st =
+            query_status_with_backend(&dual_backend, Some(&exe), Some(&cfg), None).unwrap();
+        assert!(dual_st.enabled, "active HKCU Run must report enabled=true");
+        assert_eq!(dual_st.mode, Some(AutostartMode::Standard));
+        assert!(!dual_st.blocked_by_windows);
+        assert!(dual_st.conflict_dual_entries);
+        assert!(dual_st.warning.is_some());
+
+        // 4. Standard -> Elevated 时若清理旧 HKCU Run 失败，必须回滚新建计划任务并向上暴露错误，绝不留下双项
+        let s2e = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &s2e,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        s2e.faults.lock().unwrap().fail_remove_run =
+            Some(AutostartError::BackendFailed("reg delete denied".into()));
+        let s2e_err = apply_autostart_with_backend(
+            &s2e,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(s2e_err, AutostartError::BackendFailed(_)));
+        assert!(
+            s2e.state.lock().unwrap().task_xml.is_none(),
+            "failed Standard->Elevated cleanup must roll back newly created task"
+        );
+        assert!(
+            s2e.state.lock().unwrap().run_command.is_some(),
+            "original Standard entry must stay intact after rollback"
+        );
+
+        // 5. Elevated -> Standard 时必须先删计划任务；若删任务失败绝不写入 HKCU Run 造成双项
+        let e2s = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &e2s,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        e2s.faults.lock().unwrap().fail_remove_task = Some(AutostartError::BackendFailed(
+            "schtasks delete denied".into(),
+        ));
+        let e2s_err = apply_autostart_with_backend(
+            &e2s,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(e2s_err, AutostartError::BackendFailed(_)));
+        assert!(
+            e2s.state.lock().unwrap().run_command.is_none(),
+            "failed Elevated->Standard task deletion must not write HKCU Run"
+        );
+        assert!(e2s.state.lock().unwrap().task_xml.is_some());
+
+        // 6. 非字符串/空串残留的 HKCU Run 值（run_value_exists=true, run_command=None）应产生告警并在禁用时被清理
+        let malformed = MockAutostartBackend::new(false, false);
+        malformed.state.lock().unwrap().run_value_exists = true;
+        let mal_st = query_status_with_backend(&malformed, Some(&exe), Some(&cfg), None).unwrap();
+        assert!(!mal_st.enabled);
+        assert!(mal_st.warning.is_some());
+        apply_autostart_with_backend(
+            &malformed,
+            false,
+            AutostartModePreference::Auto,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(!malformed.state.lock().unwrap().run_value_exists);
     }
 }
