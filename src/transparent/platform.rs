@@ -353,13 +353,14 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
-/// 基于现有命令行参数重建提权重启参数：剔除旧的 `--replace-pid`/`--no-transparent`/`--background-worker`，
-/// 若原实例为后台静默模式则保留 `--background`，并注入 `--transparent --replace-pid <pid>`
-pub fn build_elevated_relaunch_args(
+/// 基于现有命令行参数重建提权重启参数及窗口可见性：
+/// 剔除旧的 `--replace-pid`/`--no-transparent`/`--background-worker`，完整保留 `--config <VAL>` 等键值参数，
+/// 若原实例为后台静默模式则返回 `(params, true)` 以便 `ShellExecuteW` 使用 `SW_HIDE` 静默提权而不闪黑窗。
+pub(crate) fn build_elevated_relaunch_plan(
     raw_args: &[String],
     current_pid: u32,
     extra_args: &[String],
-) -> String {
+) -> (String, bool) {
     let mut preserved: Vec<String> = Vec::new();
     let mut was_background = false;
     let mut idx = 0usize;
@@ -370,6 +371,14 @@ pub fn build_elevated_relaunch_args(
 
     while idx < raw_args.len() {
         let arg = &raw_args[idx];
+        if arg == "--config" {
+            preserved.push(arg.clone());
+            if let Some(val) = raw_args.get(idx + 1) {
+                preserved.push(val.clone());
+            }
+            idx += 2;
+            continue;
+        }
         if arg == "--replace-pid" {
             idx += 2;
             continue;
@@ -381,6 +390,11 @@ pub fn build_elevated_relaunch_args(
         }
         if arg == "--background" || arg == "--background-worker" {
             was_background = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--no-background" {
+            was_background = false;
             idx += 1;
             continue;
         }
@@ -400,11 +414,22 @@ pub fn build_elevated_relaunch_args(
         }
     }
 
-    preserved
+    let params = preserved
         .into_iter()
         .map(|a| quote_windows_arg(&a))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    (params, was_background)
+}
+
+/// 基于现有命令行参数重建提权重启参数：剔除旧的 `--replace-pid`/`--no-transparent`/`--background-worker`，
+/// 若原实例为后台静默模式则保留 `--background`，并注入 `--transparent --replace-pid <pid>`
+pub fn build_elevated_relaunch_args(
+    raw_args: &[String],
+    current_pid: u32,
+    extra_args: &[String],
+) -> String {
+    build_elevated_relaunch_plan(raw_args, current_pid, extra_args).0
 }
 
 pub(super) struct StaComGuard {
@@ -470,7 +495,7 @@ impl Drop for StaComGuard {
 pub fn relaunch_elevated_with_replace_pid(extra_args: &[String]) -> io::Result<()> {
     use windows_sys::Win32::Foundation::{FreeLibrary, HINSTANCE, HWND};
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     if is_process_elevated() {
         return Err(io::Error::new(
@@ -524,7 +549,8 @@ pub fn relaunch_elevated_with_replace_pid(extra_args: &[String]) -> io::Result<(
     })?;
     let cwd = std::env::current_dir().ok();
     let raw_args: Vec<String> = std::env::args().collect();
-    let params = build_elevated_relaunch_args(&raw_args, std::process::id(), extra_args);
+    let (params, hide_window) =
+        build_elevated_relaunch_plan(&raw_args, std::process::id(), extra_args);
 
     let verb_w: Vec<u16> = "runas\0".encode_utf16().collect();
     let exe_w: Vec<u16> = exe_path
@@ -540,6 +566,7 @@ pub fn relaunch_elevated_with_replace_pid(extra_args: &[String]) -> io::Result<(
             .collect()
     });
 
+    let show_cmd = if hide_window { SW_HIDE } else { SW_SHOWNORMAL };
     let ret = unsafe {
         shell_execute_w(
             std::ptr::null_mut(),
@@ -547,7 +574,7 @@ pub fn relaunch_elevated_with_replace_pid(extra_args: &[String]) -> io::Result<(
             exe_w.as_ptr(),
             params_w.as_ptr(),
             cwd_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-            SW_SHOWNORMAL,
+            show_cmd,
         )
     };
     unsafe {
@@ -644,16 +671,31 @@ mod tests {
         assert!(!joined.contains("999"));
         assert!(!joined.contains("888"));
 
-        // 后台 worker 提权重启应归一化为 `--background` 而非透传内部 `--background-worker`
+        // 后台 worker 提权重启应归一化为 `--background` 并启用 SW_HIDE（不闪黑窗），且不透传内部 `--background-worker`
         let bg_raw = vec![
             r"C:\FlowX\flowx.exe".to_string(),
             "serve".to_string(),
             "--background-worker".to_string(),
         ];
-        let bg_joined = build_elevated_relaunch_args(&bg_raw, 5555, &[]);
+        let (bg_joined, hide_bg) = build_elevated_relaunch_plan(&bg_raw, 5555, &[]);
+        assert!(hide_bg, "background worker relaunch must use SW_HIDE");
         assert!(bg_joined.contains("--background"));
         assert!(!bg_joined.contains("--background-worker"));
         assert!(bg_joined.contains("--transparent --replace-pid 5555"));
+
+        // `--config --background` 的文件名值不得误触发后台模式或被吞掉
+        let tricky_raw = vec![
+            r"C:\FlowX\flowx.exe".to_string(),
+            "serve".to_string(),
+            "--config".to_string(),
+            "--background".to_string(),
+        ];
+        let (tricky_joined, hide_tricky) = build_elevated_relaunch_plan(&tricky_raw, 6666, &[]);
+        assert!(
+            !hide_tricky,
+            "--config value literally named --background must not activate hidden window"
+        );
+        assert!(tricky_joined.contains("--config --background --transparent --replace-pid 6666"));
 
         // 当前进程 SID 解析应返回标准 Windows S-1-... 格式
         let sid = current_user_sid_string().expect("current_user_sid_string should succeed");
