@@ -254,23 +254,29 @@ mod entry {
         let api_listener = api_server.bind().await?;
 
         let mut background_log_path: Option<String> = None;
+        let mut bg_log_flusher: Option<flowx::autostart::AsyncLogFlusher> = None;
         if background_worker {
-            match flowx::autostart::open_background_log_file() {
-                Ok((rotating_file, log_path)) => {
+            match flowx::autostart::open_background_log_writer() {
+                Ok((async_writer, flusher, log_path)) => {
                     background_log_path = Some(log_path.to_string_lossy().into_owned());
+                    bg_log_flusher = Some(flusher);
                     let subscriber = FmtSubscriber::builder()
                         .with_max_level(resolve_log_level())
                         .with_ansi(false)
-                        .with_writer(std::sync::Mutex::new(rotating_file))
+                        .with_writer(async_writer)
                         .finish();
                     tracing::subscriber::set_global_default(subscriber)?;
                 }
-                Err(_) => {
+                Err(err) => {
                     let subscriber = FmtSubscriber::builder()
                         .with_max_level(resolve_log_level())
                         .with_ansi(false)
                         .finish();
                     tracing::subscriber::set_global_default(subscriber)?;
+                    warn!(
+                        "[Startup] Failed to open background rotating log file ({}); continuing without persistent log file",
+                        err
+                    );
                 }
             }
 
@@ -524,9 +530,15 @@ mod entry {
         drop(os_signals);
 
         if let Some(err) = final_error {
+            if let Some(ref flusher) = bg_log_flusher {
+                let _ = flusher.flush(Duration::from_millis(250));
+            }
             return Err(err);
         }
         info!("[Shutdown] FlowX core stopped cleanly");
+        if let Some(ref flusher) = bg_log_flusher {
+            let _ = flusher.flush(Duration::from_millis(250));
+        }
 
         Ok(())
     }

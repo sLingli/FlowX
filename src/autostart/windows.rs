@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -42,6 +43,7 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const MAX_REG_VALUE_BYTES: usize = 64 * 1024;
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -925,14 +927,66 @@ fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     bytes
 }
 
-fn user_flowx_data_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("FlowX");
+fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to access Windows reparse point / symlink '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(())
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
-    std::env::temp_dir().join("FlowX")
+}
+
+fn ensure_safe_dir(dir: &Path) -> io::Result<()> {
+    ensure_not_reparse_point(dir)?;
+    if let Some(parent) = dir.parent()
+        && dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("logs"))
+    {
+        ensure_not_reparse_point(parent)?;
+    }
+    std::fs::create_dir_all(dir)?;
+    ensure_not_reparse_point(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Expected directory at '{}'", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn user_flowx_data_dir() -> io::Result<PathBuf> {
+    let base = if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        PathBuf::from(local.trim()).join("FlowX")
+    } else if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        PathBuf::from(profile.trim())
+            .join("AppData")
+            .join("Local")
+            .join("FlowX")
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Neither LOCALAPPDATA nor USERPROFILE is set; refusing to fall back to shared TEMP directory",
+        ));
+    };
+    ensure_not_reparse_point(&base)?;
+    Ok(base)
 }
 
 pub struct WindowsAutostartBackend;
@@ -1047,17 +1101,58 @@ impl AutostartBackend for WindowsAutostartBackend {
         let xml = build_scheduled_task_xml(target, &user_sid);
         let xml_bytes = encode_utf16le_with_bom(&xml);
 
-        let dir = user_flowx_data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_xml = dir.join(format!(
-            ".autostart-task-{}-{}.xml",
-            std::process::id(),
-            nonce
-        ));
+        let dir = user_flowx_data_dir().map_err(|e| {
+            AutostartError::BackendFailed(format!("Failed to resolve FlowX data directory: {e}"))
+        })?;
+        ensure_safe_dir(&dir).map_err(|e| {
+            AutostartError::BackendFailed(format!(
+                "Unsafe FlowX data directory '{}': {e}",
+                dir.display()
+            ))
+        })?;
+
+        let mut created: Option<(PathBuf, std::fs::File)> = None;
+        let mut last_err: Option<io::Error> = None;
+        for _ in 0..8 {
+            let seq = BG_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = dir.join(format!(
+                ".autostart-task-{}-{}-{}.xml",
+                std::process::id(),
+                nonce,
+                seq
+            ));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let (tmp_xml, mut tmp_file) = created.ok_or_else(|| {
+            AutostartError::BackendFailed(format!(
+                "Failed to create exclusive temporary scheduled task XML in '{}': {}",
+                dir.display(),
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "file collision".to_string())
+            ))
+        })?;
         struct TempFileGuard(PathBuf);
         impl Drop for TempFileGuard {
             fn drop(&mut self) {
@@ -1066,12 +1161,16 @@ impl AutostartBackend for WindowsAutostartBackend {
         }
         let _guard = TempFileGuard(tmp_xml.clone());
 
-        std::fs::write(&tmp_xml, &xml_bytes).map_err(|e| {
-            AutostartError::BackendFailed(format!(
-                "Failed to write temporary scheduled task XML '{}': {e}",
-                tmp_xml.display()
-            ))
-        })?;
+        tmp_file
+            .write_all(&xml_bytes)
+            .and_then(|()| tmp_file.flush())
+            .map_err(|e| {
+                AutostartError::BackendFailed(format!(
+                    "Failed to write temporary scheduled task XML '{}': {e}",
+                    tmp_xml.display()
+                ))
+            })?;
+        drop(tmp_file);
 
         let tmp_str = tmp_xml.to_string_lossy().to_string();
         let out = run_schtasks_bounded(&[
@@ -1384,33 +1483,64 @@ fn wait_for_background_handshake(
     }
 }
 
-/// 引导进程调用：以 `CreateProcessW(bInheritHandles = FALSE, CREATE_NO_WINDOW)` 派生内部 `--background-worker`
-/// 守护进程，彻底避免子进程继承调用方 stdout/stderr 管道句柄导致脚本/CI 捕获输出永久卡死，
-/// 并等待子进程完成端口绑定与服务就绪（或快速传回启动失败原因与非零退出码）。
-pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
-    let exe_path = std::env::current_exe()?;
+pub(crate) fn build_background_worker_args(raw_args: &[String]) -> (Vec<String>, bool) {
     let mut child_args: Vec<String> = Vec::with_capacity(raw_args.len() + 1);
     let mut saw_background = false;
     let mut has_replace_pid = false;
-    for arg in raw_args.iter().skip(1) {
+    let mut idx = if raw_args.is_empty() { 0 } else { 1 };
+
+    while idx < raw_args.len() {
+        let arg = &raw_args[idx];
+        if arg == "--config" {
+            child_args.push(arg.clone());
+            if let Some(val) = raw_args.get(idx + 1) {
+                child_args.push(val.clone());
+            }
+            idx += 2;
+            continue;
+        }
+        if arg == "--replace-pid" {
+            has_replace_pid = true;
+            child_args.push(arg.clone());
+            if let Some(val) = raw_args.get(idx + 1) {
+                child_args.push(val.clone());
+            }
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--replace-pid=") {
+            has_replace_pid = true;
+            child_args.push(arg.clone());
+            idx += 1;
+            continue;
+        }
         if arg == "--background" {
             if !saw_background {
                 child_args.push("--background-worker".to_string());
                 saw_background = true;
             }
+            idx += 1;
             continue;
         }
-        if arg == "--background-worker" {
+        if arg == "--background-worker" || arg == "--no-background" {
+            idx += 1;
             continue;
-        }
-        if arg == "--replace-pid" || arg.starts_with("--replace-pid=") {
-            has_replace_pid = true;
         }
         child_args.push(arg.clone());
+        idx += 1;
     }
     if !saw_background {
         child_args.push("--background-worker".to_string());
     }
+    (child_args, has_replace_pid)
+}
+
+/// 引导进程调用：以 `CreateProcessW(bInheritHandles = FALSE, CREATE_NO_WINDOW)` 派生内部 `--background-worker`
+/// 守护进程，彻底避免子进程继承调用方 stdout/stderr 管道句柄导致脚本/CI 捕获输出永久卡死，
+/// 并等待子进程完成端口绑定与服务就绪（或快速传回启动失败原因与非零退出码）。
+pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
+    let exe_path = std::env::current_exe()?;
+    let (child_args, has_replace_pid) = build_background_worker_args(raw_args);
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
@@ -1473,7 +1603,53 @@ pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
     wait_for_background_handshake(&listener, pi.hProcess, &token, timeout)
 }
 
-/// 运行期有界大小轮转日志文件写入器：单文件超过 `max_bytes` 时关闭句柄、滚动覆盖 `flowx.log.prev` 并重建 `flowx.log`，
+/// 两阶段安全轮转日志：先将 `flowx.log` 移至临时名，再安全替换 `flowx.log.prev`；
+/// 若外部日志查看器无 `FILE_SHARE_DELETE` 锁住 `flowx.log` 或 `flowx.log.prev`，绝不提前破坏已有 `.prev` 历史日志。
+fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> {
+    ensure_not_reparse_point(log_path)?;
+    ensure_not_reparse_point(prev_path)?;
+    if !log_path.exists() {
+        return Ok(false);
+    }
+
+    let staged_path = log_path.with_file_name("flowx.log.rotating");
+    let bak_path = log_path.with_file_name("flowx.log.prev.bak");
+    ensure_not_reparse_point(&staged_path)?;
+    ensure_not_reparse_point(&bak_path)?;
+    let _ = std::fs::remove_file(&staged_path);
+    let _ = std::fs::remove_file(&bak_path);
+
+    // 阶段 1：先独占移走当前 flowx.log；若因查看器占用失败则直接返回，完全不碰 .prev
+    if std::fs::rename(log_path, &staged_path).is_err() {
+        return Ok(false);
+    }
+
+    // 阶段 2：将已有 .prev 移到 .prev.bak，再把 staged 升级为 .prev；任何一步失败均无损回滚
+    let moved_prev = if prev_path.exists() {
+        if std::fs::rename(prev_path, &bak_path).is_err() {
+            let _ = std::fs::rename(&staged_path, log_path);
+            return Ok(false);
+        }
+        true
+    } else {
+        false
+    };
+
+    if std::fs::rename(&staged_path, prev_path).is_err() {
+        if moved_prev {
+            let _ = std::fs::rename(&bak_path, prev_path);
+        }
+        let _ = std::fs::rename(&staged_path, log_path);
+        return Ok(false);
+    }
+
+    if moved_prev {
+        let _ = std::fs::remove_file(&bak_path);
+    }
+    Ok(true)
+}
+
+/// 运行期有界大小轮转日志文件写入器：单文件超过 `max_bytes` 时关闭句柄、安全滚动 `flowx.log.prev` 并重建 `flowx.log`，
 /// 防止后台常驻进程长期运行撑爆系统盘。
 pub struct RotatingLogFile {
     log_path: PathBuf,
@@ -1485,28 +1661,44 @@ pub struct RotatingLogFile {
 
 impl RotatingLogFile {
     pub fn open_in_dir(log_dir: &Path, max_bytes: u64) -> io::Result<(Self, PathBuf)> {
-        std::fs::create_dir_all(log_dir)?;
+        ensure_safe_dir(log_dir)?;
         let log_path = log_dir.join("flowx.log");
         let prev_path = log_dir.join("flowx.log.prev");
-        if log_path.exists() {
-            let _ = std::fs::remove_file(&prev_path);
-            let _ = std::fs::rename(&log_path, &prev_path);
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)?;
+        ensure_not_reparse_point(&log_path)?;
+        ensure_not_reparse_point(&prev_path)?;
+        let _ = safe_rotate_log_files(&log_path, &prev_path)?;
+        let (file, current_bytes) = Self::open_active_file(&log_path)?;
         Ok((
             Self {
                 log_path: log_path.clone(),
                 prev_path,
                 file: Some(file),
-                current_bytes: 0,
+                current_bytes,
                 max_bytes: max_bytes.max(1),
             },
             log_path,
         ))
+    }
+
+    fn open_active_file(log_path: &Path) -> io::Result<(std::fs::File, u64)> {
+        ensure_not_reparse_point(log_path)?;
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(log_path)
+        {
+            Ok(f) => Ok((f, 0)),
+            Err(_) => {
+                // 若外部查看器不允许截断但允许追加，则降级为追加模式并沿用实际长度
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log_path)?;
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                Ok((f, len))
+            }
+        }
     }
 
     fn rotate_now(&mut self) -> io::Result<()> {
@@ -1514,15 +1706,10 @@ impl RotatingLogFile {
             let _ = f.flush();
             drop(f);
         }
-        let _ = std::fs::remove_file(&self.prev_path);
-        let _ = std::fs::rename(&self.log_path, &self.prev_path);
-        let fresh = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.log_path)?;
+        let _ = safe_rotate_log_files(&self.log_path, &self.prev_path)?;
+        let (fresh, bytes) = Self::open_active_file(&self.log_path)?;
         self.file = Some(fresh);
-        self.current_bytes = 0;
+        self.current_bytes = bytes;
         Ok(())
     }
 }
@@ -1538,6 +1725,7 @@ impl Write for RotatingLogFile {
             let _ = self.rotate_now();
         }
         if self.file.is_none() {
+            ensure_not_reparse_point(&self.log_path)?;
             let reopened = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1562,10 +1750,167 @@ impl Write for RotatingLogFile {
     }
 }
 
-/// 为后台静默模式打开有界轮转日志文件（`%LOCALAPPDATA%\FlowX\logs\flowx.log`，单文件上限 16 MiB 并保留一份 `flowx.log.prev`）
+/// 异步非阻塞日志通道容量（条数）：热路径仅做无锁 `try_send`，满载时丢弃并计数而不阻塞 Tokio/WinDivert
+pub const ASYNC_LOG_CHANNEL_CAPACITY: usize = 2048;
+const MAX_SINGLE_LOG_EVENT_BYTES: usize = 256 * 1024;
+
+enum AsyncLogMessage {
+    Chunk(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// 轻量级异步日志刷盘句柄：用于优雅停机前等待后台写线程排空缓冲
+#[derive(Clone)]
+pub struct AsyncLogFlusher {
+    tx: mpsc::SyncSender<AsyncLogMessage>,
+}
+
+impl AsyncLogFlusher {
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let deadline = Instant::now() + timeout;
+        let mut msg = AsyncLogMessage::Flush(ack_tx);
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    msg = returned;
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ack_rx.recv_timeout(remaining).is_ok()
+    }
+}
+
+/// 单条日志事件写入缓冲器：整条日志格式化完毕 Drop 时原子投递给后台日志线程，杜绝多线程交错乱码与热路径磁盘阻塞
+pub struct AsyncLogEventWriter {
+    tx: Option<mpsc::SyncSender<AsyncLogMessage>>,
+    dropped: Arc<AtomicU64>,
+    buf: Vec<u8>,
+}
+
+impl Write for AsyncLogEventWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = MAX_SINGLE_LOG_EVENT_BYTES.saturating_sub(self.buf.len());
+        if remaining > 0 {
+            let take = data.len().min(remaining);
+            self.buf.extend_from_slice(&data[..take]);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for AsyncLogEventWriter {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        let chunk = std::mem::take(&mut self.buf);
+        if tx.try_send(AsyncLogMessage::Chunk(chunk)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 有界异步非阻塞轮转日志写入器（实现 `tracing_subscriber::fmt::MakeWriter`）
+pub struct AsyncRotatingLogWriter {
+    tx: Option<mpsc::SyncSender<AsyncLogMessage>>,
+    dropped: Arc<AtomicU64>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncRotatingLogWriter {
+    pub fn from_rotating_file(
+        mut rotating: RotatingLogFile,
+        capacity: usize,
+    ) -> io::Result<(Self, AsyncLogFlusher)> {
+        let (tx, rx) = mpsc::sync_channel::<AsyncLogMessage>(capacity.max(1));
+        let flusher = AsyncLogFlusher { tx: tx.clone() };
+        let handle = std::thread::Builder::new()
+            .name("flowx-bg-logger".to_string())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        AsyncLogMessage::Chunk(bytes) => {
+                            let _ = rotating.write_all(&bytes);
+                        }
+                        AsyncLogMessage::Flush(ack) => {
+                            let _ = rotating.flush();
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+                let _ = rotating.flush();
+            })?;
+        Ok((
+            Self {
+                tx: Some(tx),
+                dropped: Arc::new(AtomicU64::new(0)),
+                thread: Mutex::new(Some(handle)),
+            },
+            flusher,
+        ))
+    }
+
+    pub fn open_in_dir(
+        log_dir: &Path,
+        max_bytes: u64,
+    ) -> io::Result<(Self, AsyncLogFlusher, PathBuf)> {
+        let (rotating, log_path) = RotatingLogFile::open_in_dir(log_dir, max_bytes)?;
+        let (writer, flusher) = Self::from_rotating_file(rotating, ASYNC_LOG_CHANNEL_CAPACITY)?;
+        Ok((writer, flusher, log_path))
+    }
+
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncRotatingLogWriter {
+    type Writer = AsyncLogEventWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        AsyncLogEventWriter {
+            tx: self.tx.clone(),
+            dropped: Arc::clone(&self.dropped),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+impl Drop for AsyncRotatingLogWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 为后台静默模式打开同步有界轮转日志文件（`%LOCALAPPDATA%\FlowX\logs\flowx.log`，单文件上限 16 MiB 并保留一份 `flowx.log.prev`）
 pub fn open_background_log_file() -> io::Result<(RotatingLogFile, PathBuf)> {
-    let log_dir = user_flowx_data_dir().join("logs");
+    let log_dir = user_flowx_data_dir()?.join("logs");
     RotatingLogFile::open_in_dir(&log_dir, MAX_BACKGROUND_LOG_BYTES)
+}
+
+/// 为后台静默模式打开异步非阻塞有界轮转日志写入器（独立写线程 + 有界通道，不阻塞 Tokio / WinDivert）
+pub fn open_background_log_writer() -> io::Result<(AsyncRotatingLogWriter, AsyncLogFlusher, PathBuf)>
+{
+    let log_dir = user_flowx_data_dir()?.join("logs");
+    AsyncRotatingLogWriter::open_in_dir(&log_dir, MAX_BACKGROUND_LOG_BYTES)
 }
 
 // =============================================================================
@@ -1713,8 +2058,14 @@ fn load_user32_api() -> Option<&'static User32Api> {
                 #[cfg(test)]
                 send_message: sym!(c"SendMessageW", SendMessageWFn),
                 post_quit: sym!(c"PostQuitMessage", PostQuitMessageFn),
+                #[cfg(target_pointer_width = "64")]
                 set_long_ptr: sym!(c"SetWindowLongPtrW", SetWindowLongPtrWFn),
+                #[cfg(target_pointer_width = "32")]
+                set_long_ptr: sym!(c"SetWindowLongW", SetWindowLongPtrWFn),
+                #[cfg(target_pointer_width = "64")]
                 get_long_ptr: sym!(c"GetWindowLongPtrW", GetWindowLongPtrWFn),
+                #[cfg(target_pointer_width = "32")]
+                get_long_ptr: sym!(c"GetWindowLongW", GetWindowLongPtrWFn),
                 is_window: sym!(c"IsWindow", IsWindowFn),
             })
         })
@@ -1779,9 +2130,9 @@ unsafe extern "system" fn end_session_wnd_proc(
                     if let Some(tx) = notify_tx {
                         let _ = tx.send(());
                     }
-                    // 在 Windows 注销/关机窗口内最多等待 2.5s，确保 WinDivert 停止与 DNS 刷新完成
+                    // 在 Windows 5s 强制关机阈值内最多等待 4.5s，确保生命周期锁释放、WinDivert 停止与 DNS 刷新完成
                     if let Some(rx) = cleanup_rx {
-                        let _ = rx.recv_timeout(Duration::from_millis(2500));
+                        let _ = rx.recv_timeout(Duration::from_millis(4500));
                     }
                 }
                 0
@@ -2246,5 +2597,111 @@ mod tests {
             HandshakePoll::Failed(msg) => assert!(msg.contains("port 40080 already in use")),
             _ => panic!("expected HandshakePoll::Failed"),
         }
+    }
+
+    #[test]
+    fn test_p2_p3_async_logger_locked_rotation_and_bg_args() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // 1. build_background_worker_args 不得把 `--config --background` 的路径值误改写为 `--background-worker`
+        let raw = vec![
+            r"C:\FlowX\flowx.exe".to_string(),
+            "serve".to_string(),
+            "--config".to_string(),
+            "--background".to_string(),
+            "--background".to_string(),
+            "--replace-pid".to_string(),
+            "1234".to_string(),
+        ];
+        let (child_args, has_replace) = build_background_worker_args(&raw);
+        assert!(has_replace);
+        assert_eq!(
+            child_args,
+            vec![
+                "serve",
+                "--config",
+                "--background",
+                "--background-worker",
+                "--replace-pid",
+                "1234"
+            ]
+        );
+
+        // 2. 外部查看器不带 FILE_SHARE_DELETE 锁住 flowx.log 时，轮转必须跳过且完整保留 flowx.log.prev
+        let lock_dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "flowx_rotlock_test_{}_{}",
+                std::process::id(),
+                next_background_ready_token()
+            ));
+        let _lock_guard = TempDirGuard(lock_dir.clone());
+        ensure_safe_dir(&lock_dir).unwrap();
+        let log_path = lock_dir.join("flowx.log");
+        let prev_path = lock_dir.join("flowx.log.prev");
+        std::fs::write(&prev_path, b"PREVIOUS_HISTORY_MUST_SURVIVE\n").unwrap();
+        std::fs::write(&log_path, b"CURRENT_LOG_LINE_0123456789\n").unwrap();
+
+        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2)，显式不含 FILE_SHARE_DELETE (4)
+        let viewer_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&log_path)
+            .unwrap();
+        let rotated = safe_rotate_log_files(&log_path, &prev_path).unwrap();
+        assert!(
+            !rotated,
+            "rotation must gracefully skip when viewer holds flowx.log without FILE_SHARE_DELETE"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&prev_path).unwrap(),
+            "PREVIOUS_HISTORY_MUST_SURVIVE\n",
+            "existing flowx.log.prev must NOT be deleted when flowx.log cannot be renamed"
+        );
+        drop(viewer_handle);
+
+        // 释放查看器句柄后再轮转应正常成功并滚存
+        assert!(safe_rotate_log_files(&log_path, &prev_path).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&prev_path).unwrap(),
+            "CURRENT_LOG_LINE_0123456789\n"
+        );
+
+        // 3. 异步非阻塞日志写入器：多线程并发写、有界轮转、显式刷盘与 Drop 排空
+        let async_dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "flowx_asynclog_test_{}_{}",
+                std::process::id(),
+                next_background_ready_token()
+            ));
+        let _async_guard = TempDirGuard(async_dir.clone());
+        let (writer, flusher, async_log_path) =
+            AsyncRotatingLogWriter::open_in_dir(&async_dir, 160).unwrap();
+        for i in 0..10 {
+            let mut evt = writer.make_writer();
+            writeln!(evt, "async-event-{i:02}-0123456789abcdef0123456789abcdef").unwrap();
+        }
+        assert!(flusher.flush(Duration::from_secs(2)));
+        assert_eq!(writer.dropped_events(), 0);
+        drop(flusher);
+        drop(writer);
+
+        let cur_len = std::fs::metadata(&async_log_path).unwrap().len();
+        let prev_len = std::fs::metadata(async_dir.join("flowx.log.prev"))
+            .unwrap()
+            .len();
+        assert!(cur_len > 0 && cur_len <= 160, "cur_len={cur_len}");
+        assert!(prev_len > 0 && prev_len <= 160, "prev_len={prev_len}");
     }
 }
