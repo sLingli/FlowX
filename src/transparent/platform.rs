@@ -362,6 +362,7 @@ pub(crate) fn build_elevated_relaunch_plan(
     extra_args: &[String],
 ) -> (String, bool) {
     let mut preserved: Vec<String> = Vec::new();
+    let mut trailing_after_dd: Vec<String> = Vec::new();
     let mut was_background = false;
     let mut idx = 0usize;
     // 跳过 argv[0] 若它看上去像可执行路径
@@ -371,6 +372,11 @@ pub(crate) fn build_elevated_relaunch_plan(
 
     while idx < raw_args.len() {
         let arg = &raw_args[idx];
+        if arg == "--" {
+            // `--` 之后均为位置参数：自动注入的选项必须插在 `--` 之前，若尾部为空则直接剥离冗余 `--`
+            trailing_after_dd.extend(raw_args[idx + 1..].iter().cloned());
+            break;
+        }
         if arg == "--config" {
             preserved.push(arg.clone());
             if let Some(val) = raw_args.get(idx + 1) {
@@ -412,6 +418,10 @@ pub(crate) fn build_elevated_relaunch_plan(
         if !extra.is_empty() {
             preserved.push(extra.clone());
         }
+    }
+    if !trailing_after_dd.is_empty() {
+        preserved.push("--".to_string());
+        preserved.extend(trailing_after_dd);
     }
 
     let params = preserved
@@ -696,6 +706,63 @@ mod tests {
             "--config value literally named --background must not activate hidden window"
         );
         assert!(tricky_joined.contains("--config --background --transparent --replace-pid 6666"));
+
+        // `--` 选项终止符：自动注入的 `--background`/`--transparent`/`--replace-pid` 必须位于 `--` 之前，
+        // 裸尾部 `--` 应被剥离，确保提权子进程能通过 CLI 解析器校验
+        let dd_empty = vec![
+            r"C:\FlowX\flowx.exe".to_string(),
+            "--background".to_string(),
+            "--".to_string(),
+        ];
+        let (dd_empty_joined, dd_empty_hide) = build_elevated_relaunch_plan(&dd_empty, 7777, &[]);
+        assert!(dd_empty_hide);
+        assert_eq!(
+            dd_empty_joined,
+            "--background --transparent --replace-pid 7777"
+        );
+        let mut dd_empty_argv = vec!["flowx".to_string()];
+        dd_empty_argv.extend(crate::autostart::parse_windows_command_line(
+            &dd_empty_joined,
+        ));
+        assert_eq!(
+            crate::cli::resolve_launch_mode_with_env(&dd_empty_argv, &crate::cli::CliEnv::clean())
+                .unwrap(),
+            crate::cli::LaunchMode::Serve {
+                config_path: "flowx.xml".into(),
+                transparent_override: Some(true),
+                replace_pid: Some(7777),
+                background: true,
+                background_worker: false,
+            }
+        );
+
+        let dd_serve = vec![
+            r"C:\FlowX\flowx.exe".to_string(),
+            "--background".to_string(),
+            "--".to_string(),
+            "serve".to_string(),
+        ];
+        let (dd_serve_joined, dd_serve_hide) = build_elevated_relaunch_plan(&dd_serve, 8888, &[]);
+        assert!(dd_serve_hide);
+        assert_eq!(
+            dd_serve_joined,
+            "--background --transparent --replace-pid 8888 -- serve"
+        );
+        let mut dd_serve_argv = vec!["flowx".to_string()];
+        dd_serve_argv.extend(crate::autostart::parse_windows_command_line(
+            &dd_serve_joined,
+        ));
+        assert_eq!(
+            crate::cli::resolve_launch_mode_with_env(&dd_serve_argv, &crate::cli::CliEnv::clean())
+                .unwrap(),
+            crate::cli::LaunchMode::Serve {
+                config_path: "flowx.xml".into(),
+                transparent_override: Some(true),
+                replace_pid: Some(8888),
+                background: true,
+                background_worker: false,
+            }
+        );
 
         // 当前进程 SID 解析应返回标准 Windows S-1-... 格式
         let sid = current_user_sid_string().expect("current_user_sid_string should succeed");

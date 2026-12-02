@@ -1894,12 +1894,17 @@ fn wait_for_background_handshake(
 
 pub(crate) fn build_background_worker_args(raw_args: &[String]) -> (Vec<String>, bool) {
     let mut child_args: Vec<String> = Vec::with_capacity(raw_args.len() + 1);
+    let mut trailing_after_dd: Vec<String> = Vec::new();
     let mut saw_background = false;
     let mut has_replace_pid = false;
     let mut idx = if raw_args.is_empty() { 0 } else { 1 };
 
     while idx < raw_args.len() {
         let arg = &raw_args[idx];
+        if arg == "--" {
+            trailing_after_dd.extend(raw_args[idx + 1..].iter().cloned());
+            break;
+        }
         if arg == "--config" {
             child_args.push(arg.clone());
             if let Some(val) = raw_args.get(idx + 1) {
@@ -1940,6 +1945,10 @@ pub(crate) fn build_background_worker_args(raw_args: &[String]) -> (Vec<String>,
     }
     if !saw_background {
         child_args.push("--background-worker".to_string());
+    }
+    if !trailing_after_dd.is_empty() {
+        child_args.push("--".to_string());
+        child_args.extend(trailing_after_dd);
     }
     (child_args, has_replace_pid)
 }
@@ -3107,6 +3116,19 @@ mod tests {
                 "1234"
             ]
         );
+        // 含 `--` 选项终止符时，--background-worker 必须位于 `--` 之前且空尾部 `--` 应剥离
+        let (dd_args, _) = build_background_worker_args(&[
+            r"C:\FlowX\flowx.exe".to_string(),
+            "--".to_string(),
+            "serve".to_string(),
+        ]);
+        assert_eq!(dd_args, vec!["--background-worker", "--", "serve"]);
+        let (dd_bare, _) = build_background_worker_args(&[
+            r"C:\FlowX\flowx.exe".to_string(),
+            "--background".to_string(),
+            "--".to_string(),
+        ]);
+        assert_eq!(dd_bare, vec!["--background-worker"]);
 
         // 2. 外部查看器不带 FILE_SHARE_DELETE 锁住 flowx.log 时，轮转必须跳过且完整保留 flowx.log.prev
         let lock_dir = std::env::current_dir()
