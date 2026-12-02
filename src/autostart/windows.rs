@@ -2,7 +2,8 @@ use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -43,7 +44,13 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const VOLUME_NAME_DOS: u32 = 0;
 const MAX_REG_VALUE_BYTES: usize = 64 * 1024;
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -927,6 +934,222 @@ fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     bytes
 }
 
+const FOLDERID_LOCAL_APP_DATA: Guid = Guid {
+    data1: 0xf1b3_2785,
+    data2: 0x6fba,
+    data3: 0x4fcf,
+    data4: [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
+};
+
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+
+type GetFileInformationByHandleFn =
+    unsafe extern "system" fn(HANDLE, *mut ByHandleFileInformation) -> i32;
+type GetFinalPathNameByHandleWFn = unsafe extern "system" fn(HANDLE, *mut u16, u32, u32) -> u32;
+type ShGetKnownFolderPathFn =
+    unsafe extern "system" fn(*const Guid, u32, HANDLE, *mut *mut u16) -> i32;
+type CoTaskMemFreeFn = unsafe extern "system" fn(*mut c_void);
+
+struct Kernel32FileApi {
+    _module: usize,
+    get_file_info: GetFileInformationByHandleFn,
+    get_final_path: GetFinalPathNameByHandleWFn,
+}
+
+static KERNEL32_FILE_API: OnceLock<Option<Kernel32FileApi>> = OnceLock::new();
+
+fn load_kernel32_file_api() -> Option<&'static Kernel32FileApi> {
+    KERNEL32_FILE_API
+        .get_or_init(|| unsafe {
+            let Ok(k32) = load_system32_library("kernel32.dll") else {
+                return None;
+            };
+            let Some(p_info) =
+                GetProcAddress(k32, c"GetFileInformationByHandle".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(k32);
+                return None;
+            };
+            let Some(p_final) =
+                GetProcAddress(k32, c"GetFinalPathNameByHandleW".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(k32);
+                return None;
+            };
+            Some(Kernel32FileApi {
+                _module: k32 as usize,
+                get_file_info: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetFileInformationByHandleFn,
+                >(p_info),
+                get_final_path: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetFinalPathNameByHandleWFn,
+                >(p_final),
+            })
+        })
+        .as_ref()
+}
+
+fn query_handle_file_info(handle: HANDLE) -> io::Result<ByHandleFileInformation> {
+    let api = load_kernel32_file_api()
+        .ok_or_else(|| io::Error::other("kernel32.dll GetFileInformationByHandle unavailable"))?;
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { (api.get_file_info)(handle, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+fn query_handle_final_path(handle: HANDLE) -> io::Result<String> {
+    let api = load_kernel32_file_api()
+        .ok_or_else(|| io::Error::other("kernel32.dll GetFinalPathNameByHandleW unavailable"))?;
+    let mut buf = vec![0u16; 512];
+    let len = unsafe {
+        (api.get_final_path)(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+    };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let final_len = if (len as usize) >= buf.len() {
+        buf.resize(len as usize + 1, 0);
+        let len2 = unsafe {
+            (api.get_final_path)(handle, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        };
+        if len2 == 0 || (len2 as usize) >= buf.len() {
+            return Err(io::Error::last_os_error());
+        }
+        len2 as usize
+    } else {
+        len as usize
+    };
+    Ok(String::from_utf16_lossy(&buf[..final_len]))
+}
+
+const SHELL_FOLDERS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
+
+/// 通过 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 获取系统权威的 LocalAppData 路径；
+/// 若在无头/低完整性会话中 `shell32.dll` 无法初始化（如 `ERROR_DLL_INIT_FAILED`），
+/// 则回退读取 `HKCU\...\Explorer\Shell Folders\Local AppData` 注册表键，全程不信任可被跨 UAC 篡改的进程环境变量。
+fn query_known_local_app_data() -> io::Result<PathBuf> {
+    let sh_res: io::Result<PathBuf> = unsafe {
+        let shell32 = load_system32_library("shell32.dll");
+        match shell32 {
+            Ok(shell32) => {
+                let ole32 = match load_system32_library("ole32.dll") {
+                    Ok(m) => m,
+                    Err(e) => {
+                        FreeLibrary(shell32);
+                        return query_local_app_data_from_registry().map_err(|_| e);
+                    }
+                };
+                struct ModGuard(HMODULE);
+                impl Drop for ModGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            FreeLibrary(self.0);
+                        }
+                    }
+                }
+                let _g_shell = ModGuard(shell32);
+                let _g_ole = ModGuard(ole32);
+
+                let p_known =
+                    GetProcAddress(shell32, c"SHGetKnownFolderPath".as_ptr().cast::<u8>())
+                        .ok_or_else(|| {
+                            io::Error::other("shell32.dll missing SHGetKnownFolderPath")
+                        });
+                let p_free = GetProcAddress(ole32, c"CoTaskMemFree".as_ptr().cast::<u8>())
+                    .ok_or_else(|| io::Error::other("ole32.dll missing CoTaskMemFree"));
+                match (p_known, p_free) {
+                    (Ok(pk), Ok(pf)) => {
+                        let sh_known: ShGetKnownFolderPathFn = std::mem::transmute(pk);
+                        let co_free: CoTaskMemFreeFn = std::mem::transmute(pf);
+
+                        let mut wide_ptr: *mut u16 = std::ptr::null_mut();
+                        let hr = sh_known(
+                            &FOLDERID_LOCAL_APP_DATA,
+                            0,
+                            std::ptr::null_mut(),
+                            &mut wide_ptr,
+                        );
+                        if hr < 0 || wide_ptr.is_null() {
+                            Err(io::Error::other(format!(
+                                "SHGetKnownFolderPath(FOLDERID_LocalAppData) failed (HRESULT 0x{:08X})",
+                                hr as u32
+                            )))
+                        } else {
+                            let mut len = 0usize;
+                            while len < 32768 && *wide_ptr.add(len) != 0 {
+                                len += 1;
+                            }
+                            let path_str =
+                                String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, len));
+                            co_free(wide_ptr.cast::<c_void>());
+                            let trimmed = path_str.trim();
+                            if trimmed.is_empty() {
+                                Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "SHGetKnownFolderPath(FOLDERID_LocalAppData) returned empty path",
+                                ))
+                            } else {
+                                Ok(PathBuf::from(trimmed))
+                            }
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match sh_res {
+        Ok(p) => Ok(p),
+        Err(sh_err) => query_local_app_data_from_registry().map_err(|_| sh_err),
+    }
+}
+
+fn query_local_app_data_from_registry() -> io::Result<PathBuf> {
+    let reg = AdvapiReg::load().map_err(|e| io::Error::other(e.to_string()))?;
+    let (val, _) = reg
+        .query_string_value_with_presence(SHELL_FOLDERS_SUBKEY, "Local AppData")
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let raw = val
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "HKCU Shell Folders\\Local AppData is missing or empty",
+            )
+        })?;
+    let p = PathBuf::from(&raw);
+    if !crate::transparent::windivert_ffi::is_trusted_local_absolute_path(&p) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Untrusted Shell Folders\\Local AppData path '{}'", raw),
+        ));
+    }
+    Ok(p)
+}
+
 fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -946,46 +1169,236 @@ fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
     }
 }
 
-fn ensure_safe_dir(dir: &Path) -> io::Result<()> {
-    ensure_not_reparse_point(dir)?;
-    if let Some(parent) = dir.parent()
-        && dir
-            .file_name()
-            .is_some_and(|name| name.eq_ignore_ascii_case("logs"))
-    {
-        ensure_not_reparse_point(parent)?;
+/// 逐级校验 `path` 从卷根之下的每一个既有祖先目录与末级路径均不是 Windows 重解析点（目录联接/符号链接）
+fn ensure_no_reparse_ancestors(path: &Path) -> io::Result<()> {
+    use std::path::Component;
+
+    let abs = std::path::absolute(path)?;
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Refusing to traverse Windows reparse point / symlink ancestor '{}'",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
     }
-    std::fs::create_dir_all(dir)?;
-    ensure_not_reparse_point(dir)?;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.is_dir() {
+    Ok(())
+}
+
+/// 以 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` 打开目录句柄，
+/// 原子验证其属性非重解析点且确为目录，并返回内核解析后的规范最终路径（兼容 8.3 短路径与 SUBST）。
+fn verify_dir_handle_final_path(dir: &Path) -> io::Result<String> {
+    let dir_file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let handle = dir_file.as_raw_handle() as HANDLE;
+    let info = query_handle_file_info(handle)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Directory handle '{}' resolved to a Windows reparse point",
+                dir.display()
+            ),
+        ));
+    }
+    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Expected directory at '{}'", dir.display()),
         ));
     }
-    Ok(())
+    query_handle_final_path(handle)
 }
 
-fn user_flowx_data_dir() -> io::Result<PathBuf> {
-    let base = if let Ok(local) = std::env::var("LOCALAPPDATA")
-        && !local.trim().is_empty()
-    {
-        PathBuf::from(local.trim()).join("FlowX")
-    } else if let Ok(profile) = std::env::var("USERPROFILE")
-        && !profile.trim().is_empty()
-    {
-        PathBuf::from(profile.trim())
-            .join("AppData")
-            .join("Local")
-            .join("FlowX")
-    } else {
+fn ensure_safe_dir(dir: &Path) -> io::Result<String> {
+    use std::path::Component;
+
+    let abs = std::path::absolute(dir)?;
+    ensure_no_reparse_ancestors(&abs)?;
+
+    // 逐级建目录并即时复检，杜绝 create_dir_all 跨越中间重解析点或新建后出现竞态
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "Refusing to traverse Windows reparse point / symlink '{}'",
+                                    cur.display()
+                                ),
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(ce) => return Err(ce),
+                        }
+                        ensure_not_reparse_point(&cur)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+
+    ensure_no_reparse_ancestors(&abs)?;
+    verify_dir_handle_final_path(&abs)
+}
+
+#[derive(Clone, Copy)]
+enum OpenSafeFileMode {
+    CreateNew,
+    FreshTruncate,
+    Append,
+}
+
+/// 抗 TOCTOU 安全打开文件：
+/// 1) 逐级校验父目录祖先非重解析点并获取父目录规范最终路径；
+/// 2) 以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开目标句柄（绝不在校验前执行 `truncate(true)`）；
+/// 3) 通过 `GetFileInformationByHandle` + `GetFinalPathNameByHandleW` 原子核验目标句柄既非重解析点/目录，
+///    且实际内核最终路径严格落在已验父目录之下；
+/// 4) 仅在全部句柄校验通过后才按需执行 `set_len(0)` 截断。
+fn open_safe_file(path: &Path, mode: OpenSafeFileMode) -> io::Result<std::fs::File> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("File path '{}' has no parent directory", path.display()),
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid UTF-8 file name in '{}'", path.display()),
+            )
+        })?;
+
+    let parent_final = ensure_safe_dir(parent)?;
+    ensure_not_reparse_point(path)?;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    match mode {
+        OpenSafeFileMode::CreateNew => {
+            opts.write(true).create_new(true);
+        }
+        OpenSafeFileMode::FreshTruncate => {
+            opts.write(true).create(true);
+        }
+        OpenSafeFileMode::Append => {
+            opts.append(true).create(true);
+        }
+    }
+
+    let file = opts.open(path)?;
+    let handle = file.as_raw_handle() as HANDLE;
+    let info = query_handle_file_info(handle)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "Neither LOCALAPPDATA nor USERPROFILE is set; refusing to fall back to shared TEMP directory",
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Opened file handle '{}' is a Windows reparse point",
+                path.display()
+            ),
         ));
+    }
+    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Opened file handle '{}' resolved to a directory",
+                path.display()
+            ),
+        ));
+    }
+
+    let actual_final = query_handle_final_path(handle)?;
+    let expected_final = format!("{}\\{}", parent_final.trim_end_matches('\\'), file_name);
+    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Opened file final path '{}' escaped expected directory '{}'",
+                actual_final, expected_final
+            ),
+        ));
+    }
+
+    if matches!(mode, OpenSafeFileMode::FreshTruncate) {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+/// 高权限路径（计划任务临时 XML）：始终走 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)`，绝不信任进程环境变量
+fn trusted_flowx_data_dir() -> io::Result<PathBuf> {
+    let base = query_known_local_app_data()?.join("FlowX");
+    ensure_no_reparse_ancestors(&base)?;
+    Ok(base)
+}
+
+/// 后台日志数据目录：生产/Release 版本始终通过 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 解析；
+/// 仅在 debug 构建且测试显式注入 `FLOWX_TEST_DATA_DIR` 时允许隔离重定向，防止测试污染宿主真实日志目录。
+fn user_flowx_data_dir() -> io::Result<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Ok(test_dir) = std::env::var("FLOWX_TEST_DATA_DIR")
+        && !test_dir.trim().is_empty()
+    {
+        let base = PathBuf::from(test_dir.trim()).join("FlowX");
+        ensure_no_reparse_ancestors(&base)?;
+        return Ok(base);
+    }
+
+    let local_root = match query_known_local_app_data() {
+        Ok(p) => p,
+        Err(known_err) => {
+            if let Ok(profile) = std::env::var("USERPROFILE")
+                && !profile.trim().is_empty()
+            {
+                PathBuf::from(profile.trim()).join("AppData").join("Local")
+            } else {
+                return Err(known_err);
+            }
+        }
     };
-    ensure_not_reparse_point(&base)?;
+    let base = local_root.join("FlowX");
+    ensure_no_reparse_ancestors(&base)?;
     Ok(base)
 }
 
@@ -1101,10 +1514,10 @@ impl AutostartBackend for WindowsAutostartBackend {
         let xml = build_scheduled_task_xml(target, &user_sid);
         let xml_bytes = encode_utf16le_with_bom(&xml);
 
-        let dir = user_flowx_data_dir().map_err(|e| {
+        let dir = trusted_flowx_data_dir().map_err(|e| {
             AutostartError::BackendFailed(format!("Failed to resolve FlowX data directory: {e}"))
         })?;
-        ensure_safe_dir(&dir).map_err(|e| {
+        let _ = ensure_safe_dir(&dir).map_err(|e| {
             AutostartError::BackendFailed(format!(
                 "Unsafe FlowX data directory '{}': {e}",
                 dir.display()
@@ -1125,11 +1538,7 @@ impl AutostartBackend for WindowsAutostartBackend {
                 nonce,
                 seq
             ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
+            match open_safe_file(&candidate, OpenSafeFileMode::CreateNew) {
                 Ok(f) => {
                     created = Some((candidate, f));
                     break;
@@ -1606,8 +2015,11 @@ pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
 /// 两阶段安全轮转日志：先将 `flowx.log` 移至临时名，再安全替换 `flowx.log.prev`；
 /// 若外部日志查看器无 `FILE_SHARE_DELETE` 锁住 `flowx.log` 或 `flowx.log.prev`，绝不提前破坏已有 `.prev` 历史日志。
 fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> {
-    ensure_not_reparse_point(log_path)?;
-    ensure_not_reparse_point(prev_path)?;
+    ensure_no_reparse_ancestors(log_path)?;
+    ensure_no_reparse_ancestors(prev_path)?;
+    if let Some(parent) = log_path.parent() {
+        let _ = verify_dir_handle_final_path(parent)?;
+    }
     if !log_path.exists() {
         return Ok(false);
     }
@@ -1703,21 +2115,12 @@ impl RotatingLogFile {
     }
 
     fn open_fresh_file(log_path: &Path) -> io::Result<(std::fs::File, u64)> {
-        ensure_not_reparse_point(log_path)?;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(log_path)?;
+        let f = open_safe_file(log_path, OpenSafeFileMode::FreshTruncate)?;
         Ok((f, 0))
     }
 
     fn open_append_file(log_path: &Path) -> io::Result<(std::fs::File, u64)> {
-        ensure_not_reparse_point(log_path)?;
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)?;
+        let f = open_safe_file(log_path, OpenSafeFileMode::Append)?;
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         Ok((f, len))
     }
@@ -2869,6 +3272,79 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&nt_log_path).unwrap(),
             "THIRD_AFTER_UNLOCK\n"
+        );
+    }
+
+    #[test]
+    fn test_p2_3_known_folder_and_reparse_point_junction_rejection() {
+        // 1. SHGetKnownFolderPath(FOLDERID_LocalAppData) 应返回可信本地路径，不依赖环境变量
+        let known_local =
+            query_known_local_app_data().expect("SHGetKnownFolderPath(LocalAppData) must succeed");
+        assert!(
+            known_local.is_absolute(),
+            "known LocalAppData must be absolute: {}",
+            known_local.display()
+        );
+
+        // 2. 真实 Windows 目录联接（mklink /J，无需管理员权限）：
+        //    无论是直接目标目录还是祖先目录存在重解析点，均必须拒绝并返回 PermissionDenied 且绝不写入真实目标
+        struct JunctionTestGuard {
+            junction: PathBuf,
+            root: PathBuf,
+        }
+        impl Drop for JunctionTestGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.junction);
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "flowx_reparse_test_{}_{}",
+                std::process::id(),
+                next_background_ready_token()
+            ));
+        let real_target = root.join("real_target");
+        let junction = root.join("evil_junction");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let _guard = JunctionTestGuard {
+            junction: junction.clone(),
+            root: root.clone(),
+        };
+
+        let cmd_exe = resolve_system32_executable("cmd.exe").expect("cmd.exe in System32");
+        let status = Command::new(cmd_exe)
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &real_target.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J should succeed on NTFS");
+
+        // 直接打开联接目录必须拒绝
+        let direct_err = ensure_safe_dir(&junction).unwrap_err();
+        assert_eq!(direct_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // 祖先链含联接目录（evil_junction\nested\logs）必须逐级拦截且不得在 real_target 下建出任何文件
+        let nested_logs = junction.join("nested").join("logs");
+        let ancestor_err = RotatingLogFile::open_in_dir(&nested_logs, 1024)
+            .err()
+            .expect("opening rotating log through junction ancestor must fail");
+        assert_eq!(ancestor_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            !real_target.join("nested").exists(),
+            "reparse-point rejection must occur before creating subdirectories inside target"
         );
     }
 }

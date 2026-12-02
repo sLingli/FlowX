@@ -1831,7 +1831,7 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         bin,
         &["serve", "--config", &bad_cfg_str, "--background"],
         &[
-            ("LOCALAPPDATA", &local_app_str),
+            ("FLOWX_TEST_DATA_DIR", &local_app_str),
             ("FLOWX_API", "://poisoned-host-env"),
         ],
     )
@@ -1870,7 +1870,7 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
                 "--background",
             ],
             &[
-                ("LOCALAPPDATA", &local_app_str),
+                ("FLOWX_TEST_DATA_DIR", &local_app_str),
                 ("FLOWX_API", "://poisoned-host-env"),
             ],
         )
@@ -1910,7 +1910,7 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
                 "--background",
             ],
             &[
-                ("LOCALAPPDATA", &local_app_str),
+                ("FLOWX_TEST_DATA_DIR", &local_app_str),
                 ("FLOWX_API", "://poisoned-host-env"),
             ],
         )
