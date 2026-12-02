@@ -1757,20 +1757,28 @@ const MAX_SINGLE_LOG_EVENT_BYTES: usize = 256 * 1024;
 enum AsyncLogMessage {
     Chunk(Vec<u8>),
     Flush(mpsc::SyncSender<()>),
+    Shutdown,
 }
 
 /// 轻量级异步日志刷盘句柄：用于优雅停机前等待后台写线程排空缓冲
 #[derive(Clone)]
 pub struct AsyncLogFlusher {
     tx: mpsc::SyncSender<AsyncLogMessage>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl AsyncLogFlusher {
     pub fn flush(&self, timeout: Duration) -> bool {
+        if self.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
         let deadline = Instant::now() + timeout;
         let mut msg = AsyncLogMessage::Flush(ack_tx);
         loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                return false;
+            }
             match self.tx.try_send(msg) {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(returned)) => {
@@ -1791,6 +1799,7 @@ impl AsyncLogFlusher {
 /// 单条日志事件写入缓冲器：整条日志格式化完毕 Drop 时原子投递给后台日志线程，杜绝多线程交错乱码与热路径磁盘阻塞
 pub struct AsyncLogEventWriter {
     tx: Option<mpsc::SyncSender<AsyncLogMessage>>,
+    shutdown: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     buf: Vec<u8>,
 }
@@ -1812,7 +1821,7 @@ impl Write for AsyncLogEventWriter {
 
 impl Drop for AsyncLogEventWriter {
     fn drop(&mut self) {
-        if self.buf.is_empty() {
+        if self.buf.is_empty() || self.shutdown.load(Ordering::Acquire) {
             return;
         }
         let Some(ref tx) = self.tx else {
@@ -1828,6 +1837,7 @@ impl Drop for AsyncLogEventWriter {
 /// 有界异步非阻塞轮转日志写入器（实现 `tracing_subscriber::fmt::MakeWriter`）
 pub struct AsyncRotatingLogWriter {
     tx: Option<mpsc::SyncSender<AsyncLogMessage>>,
+    shutdown: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -1838,7 +1848,11 @@ impl AsyncRotatingLogWriter {
         capacity: usize,
     ) -> io::Result<(Self, AsyncLogFlusher)> {
         let (tx, rx) = mpsc::sync_channel::<AsyncLogMessage>(capacity.max(1));
-        let flusher = AsyncLogFlusher { tx: tx.clone() };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flusher = AsyncLogFlusher {
+            tx: tx.clone(),
+            shutdown: Arc::clone(&shutdown),
+        };
         let handle = std::thread::Builder::new()
             .name("flowx-bg-logger".to_string())
             .spawn(move || {
@@ -1851,6 +1865,25 @@ impl AsyncRotatingLogWriter {
                             let _ = rotating.flush();
                             let _ = ack.send(());
                         }
+                        AsyncLogMessage::Shutdown => {
+                            // 排空关停指令到达前已在队列中的有界日志块，再刷新落盘退出
+                            let mut drained = 0usize;
+                            while drained < ASYNC_LOG_CHANNEL_CAPACITY {
+                                match rx.try_recv() {
+                                    Ok(AsyncLogMessage::Chunk(bytes)) => {
+                                        let _ = rotating.write_all(&bytes);
+                                    }
+                                    Ok(AsyncLogMessage::Flush(ack)) => {
+                                        let _ = rotating.flush();
+                                        let _ = ack.send(());
+                                    }
+                                    Ok(AsyncLogMessage::Shutdown) => {}
+                                    Err(_) => break,
+                                }
+                                drained += 1;
+                            }
+                            break;
+                        }
                     }
                 }
                 let _ = rotating.flush();
@@ -1858,6 +1891,7 @@ impl AsyncRotatingLogWriter {
         Ok((
             Self {
                 tx: Some(tx),
+                shutdown,
                 dropped: Arc::new(AtomicU64::new(0)),
                 thread: Mutex::new(Some(handle)),
             },
@@ -1885,6 +1919,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncRotatingLogWriter {
     fn make_writer(&'a self) -> Self::Writer {
         AsyncLogEventWriter {
             tx: self.tx.clone(),
+            shutdown: Arc::clone(&self.shutdown),
             dropped: Arc::clone(&self.dropped),
             buf: Vec::with_capacity(256),
         }
@@ -1893,7 +1928,11 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncRotatingLogWriter {
 
 impl Drop for AsyncRotatingLogWriter {
     fn drop(&mut self) {
-        self.tx.take();
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(tx) = self.tx.take() {
+            // 显式通知后台线程排空退出，即使调用方仍持有 AsyncLogFlusher 克隆也绝不死锁
+            let _ = tx.send(AsyncLogMessage::Shutdown);
+        }
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
@@ -2703,5 +2742,38 @@ mod tests {
             .len();
         assert!(cur_len > 0 && cur_len <= 160, "cur_len={cur_len}");
         assert!(prev_len > 0 && prev_len <= 160, "prev_len={prev_len}");
+
+        // 4. 逆序 Drop：当 AsyncLogFlusher 晚于 AsyncRotatingLogWriter 释放时，Drop 必须立刻排空并退出而绝不死锁
+        let rev_dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "flowx_asynclog_revdrop_{}_{}",
+                std::process::id(),
+                next_background_ready_token()
+            ));
+        let _rev_guard = TempDirGuard(rev_dir.clone());
+        let (rev_writer, rev_flusher, rev_log_path) =
+            AsyncRotatingLogWriter::open_in_dir(&rev_dir, 4096).unwrap();
+        {
+            let mut evt = rev_writer.make_writer();
+            writeln!(evt, "reverse-drop-sentinel-line").unwrap();
+        }
+        let drop_start = Instant::now();
+        drop(rev_writer); // 刻意先于 rev_flusher 销毁
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "dropping AsyncRotatingLogWriter before AsyncLogFlusher must not deadlock"
+        );
+        assert!(
+            !rev_flusher.flush(Duration::from_millis(200)),
+            "flusher after writer shutdown must return false promptly"
+        );
+        drop(rev_flusher);
+        let rev_content = std::fs::read_to_string(&rev_log_path).unwrap();
+        assert!(
+            rev_content.contains("reverse-drop-sentinel-line"),
+            "queued chunks must be drained before thread exit: {rev_content}"
+        );
     }
 }
