@@ -1649,25 +1649,45 @@ fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> 
     Ok(true)
 }
 
+const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
 /// 运行期有界大小轮转日志文件写入器：单文件超过 `max_bytes` 时关闭句柄、安全滚动 `flowx.log.prev` 并重建 `flowx.log`，
-/// 防止后台常驻进程长期运行撑爆系统盘。
+/// 防止后台常驻进程长期运行撑爆系统盘；外部查看器占锁导致无法归档时绝不截断未备份的当前日志，而是降级追加并退避重试轮转。
 pub struct RotatingLogFile {
     log_path: PathBuf,
     prev_path: PathBuf,
     file: Option<std::fs::File>,
     current_bytes: u64,
     max_bytes: u64,
+    rotate_retry_backoff: Duration,
+    next_rotate_retry_at: Option<Instant>,
 }
 
 impl RotatingLogFile {
     pub fn open_in_dir(log_dir: &Path, max_bytes: u64) -> io::Result<(Self, PathBuf)> {
+        Self::open_in_dir_with_backoff(log_dir, max_bytes, ROTATE_RETRY_BACKOFF)
+    }
+
+    fn open_in_dir_with_backoff(
+        log_dir: &Path,
+        max_bytes: u64,
+        rotate_retry_backoff: Duration,
+    ) -> io::Result<(Self, PathBuf)> {
         ensure_safe_dir(log_dir)?;
         let log_path = log_dir.join("flowx.log");
         let prev_path = log_dir.join("flowx.log.prev");
         ensure_not_reparse_point(&log_path)?;
         ensure_not_reparse_point(&prev_path)?;
-        let _ = safe_rotate_log_files(&log_path, &prev_path)?;
-        let (file, current_bytes) = Self::open_active_file(&log_path)?;
+        let existed_before = log_path.exists();
+        let rotated = safe_rotate_log_files(&log_path, &prev_path)?;
+        let (file, current_bytes, next_rotate_retry_at) = if rotated || !existed_before {
+            let (f, bytes) = Self::open_fresh_file(&log_path)?;
+            (f, bytes, None)
+        } else {
+            // 既有 flowx.log 因外部查看器占锁未能归档到 .prev：严禁截断丢失未归档内容，降级追加并退避重试轮转
+            let (f, bytes) = Self::open_append_file(&log_path)?;
+            (f, bytes, Some(Instant::now() + rotate_retry_backoff))
+        };
         Ok((
             Self {
                 log_path: log_path.clone(),
@@ -1675,30 +1695,31 @@ impl RotatingLogFile {
                 file: Some(file),
                 current_bytes,
                 max_bytes: max_bytes.max(1),
+                rotate_retry_backoff,
+                next_rotate_retry_at,
             },
             log_path,
         ))
     }
 
-    fn open_active_file(log_path: &Path) -> io::Result<(std::fs::File, u64)> {
+    fn open_fresh_file(log_path: &Path) -> io::Result<(std::fs::File, u64)> {
         ensure_not_reparse_point(log_path)?;
-        match std::fs::OpenOptions::new()
+        let f = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(log_path)
-        {
-            Ok(f) => Ok((f, 0)),
-            Err(_) => {
-                // 若外部查看器不允许截断但允许追加，则降级为追加模式并沿用实际长度
-                let f = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(log_path)?;
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                Ok((f, len))
-            }
-        }
+            .open(log_path)?;
+        Ok((f, 0))
+    }
+
+    fn open_append_file(log_path: &Path) -> io::Result<(std::fs::File, u64)> {
+        ensure_not_reparse_point(log_path)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)?;
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok((f, len))
     }
 
     fn rotate_now(&mut self) -> io::Result<()> {
@@ -1706,10 +1727,19 @@ impl RotatingLogFile {
             let _ = f.flush();
             drop(f);
         }
-        let _ = safe_rotate_log_files(&self.log_path, &self.prev_path)?;
-        let (fresh, bytes) = Self::open_active_file(&self.log_path)?;
-        self.file = Some(fresh);
-        self.current_bytes = bytes;
+        let rotated = safe_rotate_log_files(&self.log_path, &self.prev_path)?;
+        if rotated || !self.log_path.exists() {
+            let (fresh, bytes) = Self::open_fresh_file(&self.log_path)?;
+            self.file = Some(fresh);
+            self.current_bytes = bytes;
+            self.next_rotate_retry_at = None;
+        } else {
+            // 未成功归档到 .prev：绝不 truncate(true) 清空当前 16MiB 活跃日志，改为追加重开并设置退避冷却期
+            self.next_rotate_retry_at = Some(Instant::now() + self.rotate_retry_backoff);
+            let (appended, bytes) = Self::open_append_file(&self.log_path)?;
+            self.file = Some(appended);
+            self.current_bytes = bytes;
+        }
         Ok(())
     }
 }
@@ -1719,18 +1749,19 @@ impl Write for RotatingLogFile {
         if buf.is_empty() {
             return Ok(0);
         }
+        let backoff_elapsed = self
+            .next_rotate_retry_at
+            .is_none_or(|retry_at| Instant::now() >= retry_at);
         if self.current_bytes > 0
             && self.current_bytes.saturating_add(buf.len() as u64) > self.max_bytes
+            && backoff_elapsed
+            && self.rotate_now().is_err()
         {
-            let _ = self.rotate_now();
+            self.next_rotate_retry_at = Some(Instant::now() + self.rotate_retry_backoff);
         }
         if self.file.is_none() {
-            ensure_not_reparse_point(&self.log_path)?;
-            let reopened = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log_path)?;
-            self.current_bytes = reopened.metadata().map(|m| m.len()).unwrap_or(0);
+            let (reopened, bytes) = Self::open_append_file(&self.log_path)?;
+            self.current_bytes = bytes;
             self.file = Some(reopened);
         }
         let f = self
@@ -2774,6 +2805,70 @@ mod tests {
         assert!(
             rev_content.contains("reverse-drop-sentinel-line"),
             "queued chunks must be drained before thread exit: {rev_content}"
+        );
+
+        // 5. 运行期轮转遇外部查看器占锁（允许读/写共享但不允许删除共享）：
+        //    严禁 truncate(true) 清零未归档的当前 flowx.log，应降级追加并在解锁且冷却期满后正常归档至 .prev
+        let nt_dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "flowx_rot_notrunc_{}_{}",
+                std::process::id(),
+                next_background_ready_token()
+            ));
+        let _nt_guard = TempDirGuard(nt_dir.clone());
+        let (mut rot_file, nt_log_path) =
+            RotatingLogFile::open_in_dir_with_backoff(&nt_dir, 64, Duration::from_millis(20))
+                .unwrap();
+        let nt_prev_path = nt_dir.join("flowx.log.prev");
+        std::fs::write(&nt_prev_path, b"OLD_PREV_KEEP\n").unwrap();
+
+        rot_file
+            .write_all(b"FIRST_UNROTATED_PAYLOAD_0123456789ABCDEF\n")
+            .unwrap();
+        rot_file.flush().unwrap();
+
+        // 查看器占用 flowx.log（无 FILE_SHARE_DELETE）
+        let lock_holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&nt_log_path)
+            .unwrap();
+
+        // 超过 max_bytes=64 触发轮转：必须保留 FIRST_UNROTATED_PAYLOAD 与 OLD_PREV_KEEP，并追加第二条
+        rot_file
+            .write_all(b"SECOND_APPENDED_WHILE_LOCKED_0123456789\n")
+            .unwrap();
+        rot_file.flush().unwrap();
+
+        let during_lock_log = std::fs::read_to_string(&nt_log_path).unwrap();
+        assert!(
+            during_lock_log.contains("FIRST_UNROTATED_PAYLOAD_0123456789ABCDEF"),
+            "locked rotate_now must NEVER truncate unarchived current log: {during_lock_log}"
+        );
+        assert!(
+            during_lock_log.contains("SECOND_APPENDED_WHILE_LOCKED_0123456789"),
+            "writes during viewer lock must append cleanly: {during_lock_log}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&nt_prev_path).unwrap(),
+            "OLD_PREV_KEEP\n"
+        );
+
+        // 释放查看器句柄并等待退避期过后再写入，应将完整的未归档日志滚动进 flowx.log.prev，并创建新的有界 flowx.log
+        drop(lock_holder);
+        std::thread::sleep(Duration::from_millis(35));
+        rot_file.write_all(b"THIRD_AFTER_UNLOCK\n").unwrap();
+        rot_file.flush().unwrap();
+        drop(rot_file);
+
+        let archived_prev = std::fs::read_to_string(&nt_prev_path).unwrap();
+        assert!(archived_prev.contains("FIRST_UNROTATED_PAYLOAD_0123456789ABCDEF"));
+        assert!(archived_prev.contains("SECOND_APPENDED_WHILE_LOCKED_0123456789"));
+        assert_eq!(
+            std::fs::read_to_string(&nt_log_path).unwrap(),
+            "THIRD_AFTER_UNLOCK\n"
         );
     }
 }
