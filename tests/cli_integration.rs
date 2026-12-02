@@ -1152,13 +1152,28 @@ async fn test_cli_online_clear_user_clear_apps_and_rule_move_id_flag() {
 }
 
 async fn run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
+    run_bin_with_job(bin, args, extra_env, None).await
+}
+
+async fn run_bin_with_job(
+    bin: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    job_handle: Option<usize>,
+) -> std::process::Output {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
     for k in [
         "FLOWX_API",
         "FLOWX_CONFIG",
         "FLOWX_LANG",
+        "FLOWX_LOG",
+        "RUST_LOG",
+        "FLOWX_WINDIVERT_DLL",
+        "FLOWX_TEST_DATA_DIR",
         "LC_ALL",
         "LC_MESSAGES",
         "LANG",
@@ -1168,10 +1183,155 @@ async fn run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> std::p
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    tokio::time::timeout(std::time::Duration::from_secs(15), cmd.args(args).output())
+    let child = cmd.args(args).spawn().expect("spawn flowx binary");
+    if let (Some(job), Some(raw_proc)) = (job_handle, child.raw_handle()) {
+        assign_process_to_job(job, raw_proc);
+    }
+    // 外层超时设为 25s，与后台内部 BG_READY_TIMEOUT (15s) 留足 10s 裕量，避免临界超时误杀父进程导致孙进程失控
+    tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
         .await
         .expect("flowx subprocess timed out")
-        .expect("spawn flowx binary")
+        .expect("wait for flowx binary output")
+}
+
+#[repr(C)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 112);
+
+unsafe extern "system" {
+    fn CreateJobObjectW(
+        lp_job_attributes: *const std::ffi::c_void,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        h_job: *mut std::ffi::c_void,
+        job_object_information_class: u32,
+        lp_job_object_information: *const std::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(
+        h_job: *mut std::ffi::c_void,
+        h_process: *mut std::ffi::c_void,
+    ) -> i32;
+    fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+}
+
+fn assign_process_to_job(job: usize, process_handle: *mut std::ffi::c_void) {
+    if job != 0 && !process_handle.is_null() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job as *mut std::ffi::c_void, process_handle);
+        }
+    }
+}
+
+/// RAII 后台守护进程树清理守卫：
+/// 1) 绑定 Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)，即便测试 panic 或超时，
+///    内核也会自动回收独立派生的 `--background-worker` 孙进程；
+/// 2) Drop 时若尚未正常 stop，先发同步 `POST /api/system/shutdown` 再强制 `TerminateJobObject` + `CloseHandle`。
+struct BackgroundDaemonCleanupGuard {
+    job: usize,
+    api_addr: String,
+    stopped_cleanly: bool,
+}
+
+impl BackgroundDaemonCleanupGuard {
+    fn new(api_addr: impl Into<String>) -> Self {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if !job.is_null() {
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return Self {
+                    job: 0,
+                    api_addr: api_addr.into(),
+                    stopped_cleanly: false,
+                };
+            }
+        }
+        Self {
+            job: job as usize,
+            api_addr: api_addr.into(),
+            stopped_cleanly: false,
+        }
+    }
+
+    fn job_handle(&self) -> Option<usize> {
+        (self.job != 0).then_some(self.job)
+    }
+
+    fn mark_stopped_cleanly(&mut self) {
+        self.stopped_cleanly = true;
+    }
+}
+
+impl Drop for BackgroundDaemonCleanupGuard {
+    fn drop(&mut self) {
+        if !self.stopped_cleanly
+            && let Ok(addr) = self.api_addr.parse::<std::net::SocketAddr>()
+            && let Ok(mut s) =
+                std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+        {
+            use std::io::Write;
+            let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+            let req = format!(
+                "POST /api/system/shutdown HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                self.api_addr
+            );
+            let _ = s.write_all(req.as_bytes());
+            let _ = s.flush();
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        if self.job != 0 {
+            let h = self.job as *mut std::ffi::c_void;
+            unsafe {
+                if !self.stopped_cleanly {
+                    let _ = TerminateJobObject(h, 1);
+                }
+                let _ = CloseHandle(h);
+            }
+            self.job = 0;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1759,6 +1919,50 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         .unwrap()
         .unwrap();
 
+    // 2b. Verify `flowx stop --no-wait` returns immediately without waiting for the API port to close
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let delayed_addr = delayed_listener.local_addr().unwrap().to_string();
+        let delayed_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = delayed_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let body = format!(
+                    r#"{{"ok":true,"stopping":true,"pid":{}}}"#,
+                    std::process::id()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+            // 故意保活监听器 600ms，验证 `--no-wait` 绝不阻塞等待端口释放
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            drop(delayed_listener);
+        });
+        let nw_start = std::time::Instant::now();
+        run_cli(&[
+            "flowx".into(),
+            "--api".into(),
+            delayed_addr,
+            "--json".into(),
+            "stop".into(),
+            "--no-wait".into(),
+        ])
+        .await
+        .unwrap();
+        assert!(
+            nw_start.elapsed() < std::time::Duration::from_millis(400),
+            "`flowx stop --no-wait` must return before delayed listener closes (elapsed={:?})",
+            nw_start.elapsed()
+        );
+        delayed_srv.await.unwrap();
+    }
+
     // 3. Real `flowx.exe` subprocess checks via isolated `run_bin` (cleaned env, Stdio::null, kill_on_drop, timeout)
     let bin = env!("CARGO_BIN_EXE_flowx");
 
@@ -1879,6 +2083,17 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
             !out_bg_conflict.status.success(),
             "port-occupied --background launch must fail non-zero"
         );
+        let conflict_stderr = String::from_utf8_lossy(&out_bg_conflict.stderr).to_lowercase();
+        assert!(
+            conflict_stderr.contains("40080")
+                || conflict_stderr.contains("bind")
+                || conflict_stderr.contains("address")
+                || conflict_stderr.contains("10048")
+                || conflict_stderr.contains("in use")
+                || conflict_stderr.contains("端口"),
+            "port-conflict --background launch must report port bind failure, got stderr: {}",
+            String::from_utf8_lossy(&out_bg_conflict.stderr)
+        );
         assert_eq!(
             std::fs::read_to_string(&sentinel_log).unwrap(),
             sentinel_content,
@@ -1891,7 +2106,7 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
     }
 
     // 4c. Happy-path end-to-end `flowx serve --no-transparent --background` -> immediate `flowx status --json` -> `flowx stop --json`
-    //     (only when all 3 default daemon ports are currently free on this host).
+    //     (only when all 3 default daemon ports are currently free on this host; protected by Windows Job Object RAII guard).
     let default_ports_free = {
         let p_dns = std::net::UdpSocket::bind("127.0.0.1:1053").is_ok();
         let p_in = std::net::TcpListener::bind("127.0.0.1:40001").is_ok();
@@ -1900,7 +2115,8 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
     };
     if default_ports_free {
         let valid_cfg_str = cfg_guard.as_str();
-        let out_bg_ok = run_bin(
+        let mut daemon_guard = BackgroundDaemonCleanupGuard::new("127.0.0.1:40080");
+        let out_bg_ok = run_bin_with_job(
             bin,
             &[
                 "serve",
@@ -1913,6 +2129,7 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
                 ("FLOWX_TEST_DATA_DIR", &local_app_str),
                 ("FLOWX_API", "://poisoned-host-env"),
             ],
+            daemon_guard.job_handle(),
         )
         .await;
         assert!(
@@ -1921,19 +2138,11 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
             String::from_utf8_lossy(&out_bg_ok.stderr)
         );
 
-        // 无论后续断言结果如何，先采集 status 再立即发送 stop，防止残留后台进程
         let out_status = run_bin(bin, &["status", "--json"], &[]).await;
         let out_stop = run_bin(bin, &["stop", "--json"], &[]).await;
-
-        // 等待后台进程释放 40080 端口与日志文件句柄，保证 TempDirGuard 零残留清理
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
-            if std::net::TcpListener::bind("127.0.0.1:40080").is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if out_stop.status.success() {
+            daemon_guard.mark_stopped_cleanly();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         assert!(
             out_status.status.success(),
@@ -1957,6 +2166,24 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         let stop_json: Value = serde_json::from_slice(&out_stop.stdout).unwrap();
         assert_eq!(stop_json["ok"], Value::Bool(true));
         assert_eq!(stop_json["stopping"], Value::Bool(true));
+        assert!(
+            stop_json["pid"].as_u64().is_some_and(|p| p > 0),
+            "shutdown response must include daemon pid: {stop_json}"
+        );
+
+        // `flowx stop` 等待守护进程实际退出后才返回：无需任何额外 sleep，3 个默认端口必须立即可重绑，且日志已刷盘
+        drop(
+            std::net::UdpSocket::bind("127.0.0.1:1053")
+                .expect("DNS port 1053 must be released when `flowx stop` returns"),
+        );
+        drop(
+            std::net::TcpListener::bind("127.0.0.1:40001")
+                .expect("Inbound port 40001 must be released when `flowx stop` returns"),
+        );
+        drop(
+            std::net::TcpListener::bind("127.0.0.1:40080")
+                .expect("API port 40080 must be released when `flowx stop` returns"),
+        );
 
         assert_eq!(
             std::fs::read_to_string(&prev_log).unwrap(),
@@ -1968,5 +2195,10 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
             new_log_content.contains("Running in silent background mode"),
             "new flowx.log should record background startup banner: {new_log_content}"
         );
+        assert!(
+            new_log_content.contains("FlowX core stopped cleanly"),
+            "new flowx.log should flush clean shutdown marker before `flowx stop` exits: {new_log_content}"
+        );
+        drop(daemon_guard);
     }
 }

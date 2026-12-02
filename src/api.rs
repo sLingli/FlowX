@@ -1614,27 +1614,65 @@ mod tests {
         let as_resp = as_task.await.unwrap();
         assert!(as_resp.starts_with("HTTP/1.1 200 OK"), "as_resp: {as_resp}");
 
+        // 1c. GET /api/autostart/status 透传 task_query_warning 至 AutostartStatus.warning，
+        //     后端查询失败时严格返回 500 ERR_AUTOSTART_STATUS_FAILED
+        mock_backend.state.lock().unwrap().task_query_warning =
+            Some("Task Scheduler COM query denied (0x80070005)".to_string());
+        let warn_resp = raw_http(
+            addr,
+            &format!("GET /api/autostart/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            warn_resp.starts_with("HTTP/1.1 200 OK"),
+            "warn_resp: {warn_resp}"
+        );
+        assert!(
+            warn_resp.contains("0x80070005"),
+            "task_query_warning must propagate to HTTP status payload: {warn_resp}"
+        );
+
+        mock_backend.faults.lock().unwrap().fail_query_state = Some(
+            crate::autostart::AutostartError::BackendFailed("mock registry query failure".into()),
+        );
+        let status_fail_resp = raw_http(
+            addr,
+            &format!("GET /api/autostart/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            status_fail_resp.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "status query error must return 500: {status_fail_resp}"
+        );
+        assert!(status_fail_resp.contains("ERR_AUTOSTART_STATUS_FAILED"));
+        assert!(
+            status_fail_resp.contains("Failed to query Windows auto-start status")
+                || status_fail_resp.contains("查询 Windows 开机自启动状态失败"),
+            "unexpected localized error message: {status_fail_resp}"
+        );
+        assert!(status_fail_resp.contains("mock registry query failure"));
+        mock_backend.faults.lock().unwrap().fail_query_state = None;
+
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
 
-        // 2. 单一三态 AtomicU8 闸门：极端并发 POST /api/transparent/elevate 与 POST /api/system/shutdown 必有且仅有 1 笔成功，绝不同时双失败
+        // 2. 单一三态 AtomicU8 闸门：极端并发 POST /api/transparent/elevate 与 POST /api/system/shutdown
+        //    必有且仅有 1 笔成功，败方必须精确返回 409 Conflict 或 503 Service Unavailable
         let mgr2 = Arc::new(ConnectionManager::new());
         let re2 = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
         let nodes2 = Arc::new(RwLock::new(HashMap::new()));
         let (sd_tx2, sd_rx2) = watch::channel(false);
         let srv2 = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr2, re2, nodes2)
             .with_shutdown_sender(sd_tx2)
-            .with_elevate_runner(Arc::new(|| Ok(())));
+            .with_elevate_runner(Arc::new(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                Ok(())
+            }));
         let listener2 = srv2.bind().await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
         let port2 = addr2.port();
-        let mut srv2_rx = sd_rx2.clone();
-        let server_task2 = tokio::spawn(async move {
-            tokio::select! {
-                res = srv2.run(listener2, srv2_rx.clone()) => res,
-                _ = srv2_rx.changed() => Ok(()),
-            }
-        });
+        let srv2_rx = sd_rx2.clone();
+        let server_task2 = tokio::spawn(async move { srv2.run(listener2, srv2_rx).await });
 
         let req_elev = format!(
             "POST /api/transparent/elevate HTTP/1.1\r\nHost: 127.0.0.1:{port2}\r\nContent-Length: 0\r\n\r\n"
@@ -1649,6 +1687,22 @@ mod tests {
             elev_ok ^ sd_ok,
             "exactly one of concurrent elevate/shutdown must succeed (elev_ok={elev_ok}, sd_ok={sd_ok}, r_elev={r_elev:?}, r_sd={r_sd:?})"
         );
+        if elev_ok {
+            let valid_loser = (r_sd.starts_with("HTTP/1.1 409 Conflict")
+                && r_sd.contains("ERR_TRANSPARENT_ELEVATE_IN_PROGRESS"))
+                || (r_sd.starts_with("HTTP/1.1 503 Service Unavailable")
+                    && r_sd.contains("ERR_SERVER_SHUTTING_DOWN"));
+            assert!(
+                valid_loser,
+                "losing shutdown request must return 409/503 with exact error code, got: {r_sd}"
+            );
+        } else {
+            assert!(
+                r_elev.starts_with("HTTP/1.1 503 Service Unavailable")
+                    && r_elev.contains("ERR_SERVER_SHUTTING_DOWN"),
+                "losing elevate request must return 503 ERR_SERVER_SHUTTING_DOWN, got: {r_elev}"
+            );
+        }
         assert!(*sd_rx2.borrow());
         let _ = server_task2.await;
     }
