@@ -470,11 +470,15 @@ pub(super) async fn handle_api_request(
             return Ok(());
         }
 
+        let shutdown_body = format!(
+            r#"{{"ok":true,"stopping":true,"pid":{}}}"#,
+            std::process::id()
+        );
         finish_api_response_and_maybe_shutdown(
             &mut stream,
             "200 OK",
             JSON_CONTENT_TYPE,
-            r#"{"ok":true,"stopping":true}"#,
+            &shutdown_body,
             true,
             Some(tx),
         )
