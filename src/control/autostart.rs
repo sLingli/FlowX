@@ -205,5 +205,36 @@ mod tests {
         assert_eq!(unc_err.kind, ControlErrorKind::BadRequest);
         assert_eq!(unc_err.code, "ERR_AUTOSTART_INVALID_PATH");
         assert!(unc_err.detail.is_some());
+
+        // 6. Status query backend error maps to ERR_AUTOSTART_STATUS_FAILED (not APPLY_FAILED),
+        //    and task_query_warning propagates cleanly into AutostartStatus.warning
+        let warn_backend = MockAutostartBackend::new(false, false);
+        warn_backend.state.lock().unwrap().task_query_warning =
+            Some("COM task inspection denied (0x80070005)".to_string());
+        let warn_st =
+            get_autostart_status_with_backend(&warn_backend, Some(&exe), Some(&cfg)).unwrap();
+        assert!(
+            warn_st
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("0x80070005")),
+            "task_query_warning must propagate to AutostartStatus.warning: {:?}",
+            warn_st.warning
+        );
+
+        warn_backend.faults.lock().unwrap().fail_query_state = Some(
+            crate::autostart::AutostartError::BackendFailed("advapi32 registry failure".into()),
+        );
+        let status_err =
+            get_autostart_status_with_backend(&warn_backend, Some(&exe), Some(&cfg)).unwrap_err();
+        assert_eq!(status_err.kind, ControlErrorKind::Internal);
+        assert_eq!(status_err.code, "ERR_AUTOSTART_STATUS_FAILED");
+        assert_eq!(status_err.message_key, "error.autostart_status_failed");
+        assert!(
+            status_err
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("advapi32 registry failure"))
+        );
     }
 }

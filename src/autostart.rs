@@ -652,6 +652,21 @@ pub fn apply_autostart_with_backend(
     let has_task = raw.task_xml.is_some();
     let task_state_uncertain = !has_task && raw.task_query_warning.is_some();
     let has_run = raw.run_command.is_some() || raw.run_value_exists;
+    // 保存原提权计划任务解析结果，供 Elevated -> Standard 中途写注册表/清禁用标志失败时回滚恢复
+    let prev_task_target = raw
+        .task_xml
+        .as_deref()
+        .and_then(parse_scheduled_task_xml)
+        .and_then(|te| {
+            let cfg = te.config_path?;
+            resolve_autostart_target_with_exe(
+                Path::new(&te.executable_path),
+                Path::new(&cfg),
+                te.hidden_console,
+            )
+            .ok()
+        });
+    let mut extra_warning: Option<String> = None;
 
     if !enabled {
         if (has_task || task_state_uncertain) && !raw.is_elevated {
@@ -672,10 +687,19 @@ pub fn apply_autostart_with_backend(
         if has_run {
             backend.remove_run_entry()?;
         }
-        if raw.run_startup_approved.is_some() {
-            backend.clear_startup_approved()?;
+        if raw.run_startup_approved.is_some()
+            && let Err(e) = backend.clear_startup_approved()
+        {
+            extra_warning = Some(format!(
+                "Auto-start disabled, but failed to clear stale StartupApproved metadata: {e}"
+            ));
         }
-        return query_status_with_backend(backend, Some(current_exe), Some(current_config), None);
+        return query_status_with_backend(
+            backend,
+            Some(current_exe),
+            Some(current_config),
+            extra_warning,
+        );
     }
 
     let target = resolve_autostart_target_with_exe(current_exe, current_config, hidden_console)?;
@@ -706,8 +730,13 @@ pub fn apply_autostart_with_backend(
                 }
                 return Err(err);
             }
-            if raw.run_startup_approved.is_some() {
-                backend.clear_startup_approved()?;
+            // Run 项已移除后 StartupApproved\Run 对提权计划任务无影响；清理失败降级为非致命告警而非在删除 Run 后报错
+            if raw.run_startup_approved.is_some()
+                && let Err(e) = backend.clear_startup_approved()
+            {
+                extra_warning = Some(format!(
+                    "Elevated auto-start enabled, but failed to clear stale StartupApproved metadata: {e}"
+                ));
             }
         }
         AutostartMode::Standard => {
@@ -728,14 +757,40 @@ pub fn apply_autostart_with_backend(
                 backend.remove_elevated_task()?;
             }
             let cmd_line = build_run_command_line(&target);
-            backend.set_run_entry(&cmd_line)?;
-            if raw.run_startup_approved.is_some() {
-                backend.clear_startup_approved()?;
+            if let Err(err) = backend.set_run_entry(&cmd_line) {
+                if let Some(ref prev_task) = prev_task_target {
+                    let _ = backend.install_elevated_task(prev_task);
+                }
+                return Err(err);
+            }
+            if let Some(ref approved_bytes) = raw.run_startup_approved
+                && let Err(err) = backend.clear_startup_approved()
+            {
+                if is_startup_approved_disabled(approved_bytes) {
+                    // 任务管理器禁用标记未清除会导致标准自启实际无法生效：回滚 Run 与原计划任务并上报错误
+                    if let Some(ref prev_cmd) = raw.run_command {
+                        let _ = backend.set_run_entry(prev_cmd);
+                    } else {
+                        let _ = backend.remove_run_entry();
+                    }
+                    if let Some(ref prev_task) = prev_task_target {
+                        let _ = backend.install_elevated_task(prev_task);
+                    }
+                    return Err(err);
+                }
+                extra_warning = Some(format!(
+                    "Standard auto-start enabled, but failed to clear non-blocking StartupApproved metadata: {err}"
+                ));
             }
         }
     }
 
-    query_status_with_backend(backend, Some(current_exe), Some(current_config), None)
+    query_status_with_backend(
+        backend,
+        Some(current_exe),
+        Some(current_config),
+        extra_warning,
+    )
 }
 
 fn env_windivert_override_warning(config_path: &Path) -> Option<String> {
@@ -806,6 +861,7 @@ pub(crate) mod test_support {
 
     #[derive(Debug, Default)]
     pub struct MockAutostartFaults {
+        pub fail_query_state: Option<AutostartError>,
         pub fail_set_run: Option<AutostartError>,
         pub fail_remove_run: Option<AutostartError>,
         pub fail_clear_approved: Option<AutostartError>,
@@ -835,6 +891,9 @@ pub(crate) mod test_support {
 
     impl AutostartBackend for MockAutostartBackend {
         fn query_state(&self) -> Result<RawAutostartState, AutostartError> {
+            if let Some(err) = self.faults.lock().unwrap().fail_query_state.clone() {
+                return Err(err);
+            }
             Ok(self.state.lock().unwrap().clone())
         }
 
@@ -1331,5 +1390,91 @@ mod tests {
         )
         .unwrap();
         assert!(!malformed.state.lock().unwrap().run_value_exists);
+
+        // 7. Elevated -> Standard 时若写 HKCU\Run 失败，必须回滚恢复原提权计划任务，不能把用户自启清空为 Off
+        let e2s_rb = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &e2s_rb,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        e2s_rb.faults.lock().unwrap().fail_set_run =
+            Some(AutostartError::BackendFailed("reg set denied".into()));
+        let e2s_rb_err = apply_autostart_with_backend(
+            &e2s_rb,
+            true,
+            AutostartModePreference::Standard,
+            false,
+            &exe,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(e2s_rb_err, AutostartError::BackendFailed(_)));
+        assert!(
+            e2s_rb.state.lock().unwrap().task_xml.is_some(),
+            "failed Elevated->Standard set_run_entry must restore previous elevated task"
+        );
+        assert!(e2s_rb.state.lock().unwrap().run_command.is_none());
+
+        // 8. Elevated -> Standard 时若存在阻塞型 StartupApproved(0x03) 且清理失败，回滚 Run 与原计划任务并返回 Err
+        e2s_rb.faults.lock().unwrap().fail_set_run = None;
+        e2s_rb.state.lock().unwrap().run_startup_approved =
+            Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        e2s_rb.faults.lock().unwrap().fail_clear_approved = Some(AutostartError::BackendFailed(
+            "StartupApproved delete denied".into(),
+        ));
+        let e2s_sa_err = apply_autostart_with_backend(
+            &e2s_rb,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(e2s_sa_err, AutostartError::BackendFailed(_)));
+        assert!(e2s_rb.state.lock().unwrap().task_xml.is_some());
+        assert!(e2s_rb.state.lock().unwrap().run_command.is_none());
+
+        // 9. Standard -> Elevated 收尾清理 StartupApproved 失败降级为非致命告警，已生效的提权任务不被报错掩盖
+        let s2e_warn = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &s2e_warn,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        s2e_warn.state.lock().unwrap().run_startup_approved =
+            Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        s2e_warn.faults.lock().unwrap().fail_clear_approved = Some(AutostartError::BackendFailed(
+            "StartupApproved locked by GPO".into(),
+        ));
+        let s2e_st = apply_autostart_with_backend(
+            &s2e_warn,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &exe,
+            &cfg,
+        )
+        .unwrap();
+        assert!(s2e_st.enabled);
+        assert_eq!(s2e_st.mode, Some(AutostartMode::Elevated));
+        assert!(s2e_warn.state.lock().unwrap().run_command.is_none());
+        assert!(
+            s2e_st
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("StartupApproved")),
+            "non-fatal StartupApproved cleanup failure should surface as warning: {:?}",
+            s2e_st.warning
+        );
     }
 }
