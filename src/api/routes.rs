@@ -612,6 +612,30 @@ pub(super) async fn handle_api_request(
     let mut rollback_transparent: Option<TransparentRollbackState> = None;
     let trigger_elevated_shutdown = false;
 
+    // 停机信号触发后，拒绝 backlog 中滞后的状态/健康只读轮询返回 200 OK，避免前端停机状态翻绿或提权误连旧实例
+    if matches!(
+        (method, path),
+        (
+            "GET",
+            "/api/health" | "/api/system" | "/api/stats" | "/api/connections"
+        )
+    ) && (lifecycle_state.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
+        || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()))
+    {
+        send_http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            JSON_CONTENT_TYPE,
+            &json_error(
+                locale,
+                "ERR_SERVER_SHUTTING_DOWN",
+                "error.server_shutting_down",
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let (mut status, mut content_type, mut body) = match (method, path) {
         ("OPTIONS", _) => ("204 No Content", "text/plain", String::new()),
         ("GET", "/") | ("GET", "/dashboard") => system::handle_dashboard(),

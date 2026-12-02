@@ -3653,6 +3653,7 @@
       asSelectedMode: null,
       asHiddenPref: true,
       coreStopping: false,
+      coreStopPending: false,
       chartHoverIdx: null,
       historyDown: new Array(MAX_HISTORY).fill(0),
       historyUp: new Array(MAX_HISTORY).fill(0)
@@ -4150,6 +4151,7 @@
       const txt = document.getElementById('engine-health-text');
       if (!pill || !txt) return;
       if (online) {
+        if (state.coreStopPending) return;
         const wasOffline = pill.classList.contains('offline');
         const wasStopping = state.coreStopping;
         pill.classList.remove('offline');
@@ -4186,6 +4188,7 @@
     }
 
     async function pollRealtime({ force = false, recordHistory = false } = {}) {
+      if (state.coreStopPending) return;
       if (!force && state.paused) return;
       if (state.pollInFlight) {
         if (force) state.pendingForcedPoll = true;
@@ -4209,7 +4212,7 @@
           connsRes.json(),
           sysRes.ok ? sysRes.json().catch(() => null) : Promise.resolve(null)
         ]);
-        if (mySeq !== state.pollSeq || (!force && state.paused)) return;
+        if (mySeq !== state.pollSeq || state.coreStopPending || (!force && state.paused)) return;
 
         state.failStreak = 0;
         setHealthStatus(true);
@@ -4854,6 +4857,9 @@
         {},
         async () => {
           state.coreStopping = true;
+          state.coreStopPending = true;
+          state.pollSeq += 1;
+          state.pendingForcedPoll = false;
           renderAutostartCard();
           try {
             const res = await fetchWithTimeout('/api/system/shutdown', {
@@ -4863,16 +4869,19 @@
             }, 5000);
             const data = await res.json().catch(() => ({}));
             if (res.ok) {
+              state.coreStopPending = false;
               state.pollSeq += 1;
               state.pendingForcedPoll = false;
               setHealthStatus(false);
               showToast(t('toast_core_stopping'), 'info');
             } else {
+              state.coreStopPending = false;
               state.coreStopping = false;
               renderAutostartCard();
               showToast(data.error || t('toast_core_stop_fail'), 'error');
             }
           } catch (e) {
+            state.coreStopPending = false;
             state.coreStopping = false;
             renderAutostartCard();
             showToast(t('toast_req_fail', { error: netErrText(e) }), 'error');

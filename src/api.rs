@@ -1652,4 +1652,60 @@ mod tests {
         assert!(*sd_rx2.borrow());
         let _ = server_task2.await;
     }
+
+    #[tokio::test]
+    async fn test_p2_7_readonly_status_endpoints_return_503_after_shutdown() {
+        let (sd_tx, _sd_rx) = watch::channel(true);
+        for endpoint in [
+            "/api/health",
+            "/api/system",
+            "/api/stats",
+            "/api/connections",
+        ] {
+            let mgr = Arc::new(ConnectionManager::new());
+            let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+            let nodes = Arc::new(RwLock::new(HashMap::new()));
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            let p = a.port();
+            let tx_clone = sd_tx.clone();
+            let h = tokio::spawn(async move {
+                let (stream, _) = l.accept().await.unwrap();
+                handle_api_request(
+                    stream,
+                    p,
+                    Arc::new(vec![p]),
+                    mgr,
+                    re,
+                    nodes,
+                    None,
+                    None,
+                    None,
+                    Some(tx_clone),
+                    Arc::new(Semaphore::new(4)),
+                    Arc::new(Semaphore::new(4)),
+                    Arc::new(Mutex::new(())),
+                    Arc::new(Mutex::new(())),
+                    Arc::new(AtomicU8::new(LIFECYCLE_SHUTTING_DOWN)),
+                    None,
+                    None,
+                    Duration::from_secs(1),
+                    Instant::now(),
+                )
+                .await
+                .unwrap();
+            });
+            let resp = raw_http(
+                a,
+                &format!("GET {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
+            )
+            .await;
+            h.await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "GET {endpoint} after shutdown must return 503, got: {resp}"
+            );
+            assert!(resp.contains("ERR_SERVER_SHUTTING_DOWN"));
+        }
+    }
 }
