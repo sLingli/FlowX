@@ -2221,17 +2221,21 @@ fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> 
 }
 
 const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+const UNROTATED_CAP_MULTIPLIER: u64 = 4;
 
 /// 运行期有界大小轮转日志文件写入器：单文件超过 `max_bytes` 时关闭句柄、安全滚动 `flowx.log.prev` 并重建 `flowx.log`，
-/// 防止后台常驻进程长期运行撑爆系统盘；外部查看器占锁导致无法归档时绝不截断未备份的当前日志，而是降级追加并退避重试轮转。
+/// 防止后台常驻进程长期运行撑爆系统盘；外部查看器占锁导致无法归档时绝不截断未备份的当前日志，而是降级追加并退避重试轮转，
+/// 同时对只读独占锁执行重开退避、对长期无法轮转的文件施加 `4 * max_bytes` 硬上限。
 pub struct RotatingLogFile {
     log_path: PathBuf,
     prev_path: PathBuf,
     file: Option<std::fs::File>,
     current_bytes: u64,
     max_bytes: u64,
+    max_unrotated_bytes: u64,
     rotate_retry_backoff: Duration,
     next_rotate_retry_at: Option<Instant>,
+    next_reopen_retry_at: Option<Instant>,
 }
 
 impl RotatingLogFile {
@@ -2249,9 +2253,8 @@ impl RotatingLogFile {
         let prev_path = log_dir.join("flowx.log.prev");
         ensure_not_reparse_point(&log_path)?;
         ensure_not_reparse_point(&prev_path)?;
-        let existed_before = log_path.exists();
         let rotated = safe_rotate_log_files(&log_path, &prev_path)?;
-        let (file, current_bytes, next_rotate_retry_at) = if rotated || !existed_before {
+        let (file, current_bytes, next_rotate_retry_at) = if rotated || !log_path.exists() {
             let (f, bytes) = Self::open_fresh_file(&log_path)?;
             (f, bytes, None)
         } else {
@@ -2259,15 +2262,18 @@ impl RotatingLogFile {
             let (f, bytes) = Self::open_append_file(&log_path)?;
             (f, bytes, Some(Instant::now() + rotate_retry_backoff))
         };
+        let bounded_max = max_bytes.max(1);
         Ok((
             Self {
                 log_path: log_path.clone(),
                 prev_path,
                 file: Some(file),
                 current_bytes,
-                max_bytes: max_bytes.max(1),
+                max_bytes: bounded_max,
+                max_unrotated_bytes: bounded_max.saturating_mul(UNROTATED_CAP_MULTIPLIER),
                 rotate_retry_backoff,
                 next_rotate_retry_at,
+                next_reopen_retry_at: None,
             },
             log_path,
         ))
@@ -2295,12 +2301,22 @@ impl RotatingLogFile {
             self.file = Some(fresh);
             self.current_bytes = bytes;
             self.next_rotate_retry_at = None;
+            self.next_reopen_retry_at = None;
         } else {
             // 未成功归档到 .prev：绝不 truncate(true) 清空当前 16MiB 活跃日志，改为追加重开并设置退避冷却期
-            self.next_rotate_retry_at = Some(Instant::now() + self.rotate_retry_backoff);
-            let (appended, bytes) = Self::open_append_file(&self.log_path)?;
-            self.file = Some(appended);
-            self.current_bytes = bytes;
+            let retry_at = Instant::now() + self.rotate_retry_backoff;
+            self.next_rotate_retry_at = Some(retry_at);
+            match Self::open_append_file(&self.log_path) {
+                Ok((appended, bytes)) => {
+                    self.file = Some(appended);
+                    self.current_bytes = bytes;
+                    self.next_reopen_retry_at = None;
+                }
+                Err(err) => {
+                    self.next_reopen_retry_at = Some(retry_at);
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -2311,20 +2327,49 @@ impl Write for RotatingLogFile {
         if buf.is_empty() {
             return Ok(0);
         }
+        let now = Instant::now();
         let backoff_elapsed = self
             .next_rotate_retry_at
-            .is_none_or(|retry_at| Instant::now() >= retry_at);
+            .is_none_or(|retry_at| now >= retry_at);
         if self.current_bytes > 0
             && self.current_bytes.saturating_add(buf.len() as u64) > self.max_bytes
             && backoff_elapsed
             && self.rotate_now().is_err()
         {
-            self.next_rotate_retry_at = Some(Instant::now() + self.rotate_retry_backoff);
+            let retry_at = Instant::now() + self.rotate_retry_backoff;
+            self.next_rotate_retry_at = Some(retry_at);
+            if self.file.is_none() {
+                self.next_reopen_retry_at = Some(retry_at);
+            }
         }
         if self.file.is_none() {
-            let (reopened, bytes) = Self::open_append_file(&self.log_path)?;
-            self.current_bytes = bytes;
-            self.file = Some(reopened);
+            if let Some(reopen_at) = self.next_reopen_retry_at
+                && Instant::now() < reopen_at
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "background log file temporarily locked; waiting for reopen backoff",
+                ));
+            }
+            match Self::open_append_file(&self.log_path) {
+                Ok((reopened, bytes)) => {
+                    self.current_bytes = bytes;
+                    self.file = Some(reopened);
+                    self.next_reopen_retry_at = None;
+                }
+                Err(err) => {
+                    self.next_reopen_retry_at = Some(Instant::now() + self.rotate_retry_backoff);
+                    return Err(err);
+                }
+            }
+        }
+        if self.next_rotate_retry_at.is_some()
+            && self.current_bytes.saturating_add(buf.len() as u64) > self.max_unrotated_bytes
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "background log file reached unrotated size cap while locked by external viewer",
+            ));
         }
         let f = self
             .file
@@ -2442,6 +2487,8 @@ impl AsyncRotatingLogWriter {
     ) -> io::Result<(Self, AsyncLogFlusher)> {
         let (tx, rx) = mpsc::sync_channel::<AsyncLogMessage>(capacity.max(1));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped_bg = Arc::clone(&dropped);
         let flusher = AsyncLogFlusher {
             tx: tx.clone(),
             shutdown: Arc::clone(&shutdown),
@@ -2452,7 +2499,9 @@ impl AsyncRotatingLogWriter {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         AsyncLogMessage::Chunk(bytes) => {
-                            let _ = rotating.write_all(&bytes);
+                            if rotating.write_all(&bytes).is_err() {
+                                dropped_bg.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         AsyncLogMessage::Flush(ack) => {
                             let _ = rotating.flush();
@@ -2464,7 +2513,9 @@ impl AsyncRotatingLogWriter {
                             while drained < ASYNC_LOG_CHANNEL_CAPACITY {
                                 match rx.try_recv() {
                                     Ok(AsyncLogMessage::Chunk(bytes)) => {
-                                        let _ = rotating.write_all(&bytes);
+                                        if rotating.write_all(&bytes).is_err() {
+                                            dropped_bg.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                     Ok(AsyncLogMessage::Flush(ack)) => {
                                         let _ = rotating.flush();
@@ -2485,7 +2536,7 @@ impl AsyncRotatingLogWriter {
             Self {
                 tx: Some(tx),
                 shutdown,
-                dropped: Arc::new(AtomicU64::new(0)),
+                dropped,
                 thread: Mutex::new(Some(handle)),
             },
             flusher,
@@ -3455,6 +3506,123 @@ mod tests {
             std::fs::read_to_string(&nt_log_path).unwrap(),
             "THIRD_AFTER_UNLOCK\n"
         );
+    }
+
+    #[test]
+    fn test_p2_1_readonly_lock_backoff_dropped_accounting_and_unrotated_cap() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // 1. 只读独占查看器（仅 FILE_SHARE_READ，无 FILE_SHARE_WRITE/DELETE）：
+        //    rotate_now 重开失败后必须进入重开退避（WouldBlock）且 AsyncRotatingLogWriter 计入 dropped_events，
+        //    待查看器关闭并超过退避期后自动轮转并恢复写入。
+        let ro_dir = canonical_test_temp_dir("flowx_rot_rolock");
+        let _ro_guard = TempDirGuard(ro_dir.clone());
+        let (rot_ro, ro_log_path) =
+            RotatingLogFile::open_in_dir_with_backoff(&ro_dir, 48, Duration::from_millis(25))
+                .unwrap();
+        let (ro_writer, ro_flusher) =
+            AsyncRotatingLogWriter::from_rotating_file(rot_ro, 64).unwrap();
+        {
+            let mut evt = ro_writer.make_writer();
+            writeln!(evt, "RO_INITIAL_PAYLOAD_0123456789ABCDEF").unwrap();
+        }
+        assert!(ro_flusher.flush(Duration::from_secs(2)));
+        assert_eq!(ro_writer.dropped_events(), 0);
+
+        // 先触发一次只读共享占锁（注意：在写句柄尚未关闭前，仅允许 FILE_SHARE_READ 会与已有写句柄冲突；
+        // 因此先持有 FILE_SHARE_READ | FILE_SHARE_WRITE，或者在同步 RotatingLogFile 上直接验证只读独占锁）
+        let (mut sync_ro, sync_log_path) = RotatingLogFile::open_in_dir_with_backoff(
+            &ro_dir.join("sync_sub"),
+            48,
+            Duration::from_millis(40),
+        )
+        .unwrap();
+        sync_ro
+            .write_all(b"SYNC_INITIAL_LINE_0123456789ABCDEF\n")
+            .unwrap();
+        sync_ro.flush().unwrap();
+        // 关闭内部写句柄以模拟 rotate_now() 关闭后瞬间被只读独占查看器（仅 FILE_SHARE_READ）抢占
+        sync_ro.file.take();
+        let ro_exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1) // FILE_SHARE_READ only
+            .open(&sync_log_path)
+            .unwrap();
+        let first_err = sync_ro
+            .write_all(b"BLOCKED_BY_RO_VIEWER_0123456789\n")
+            .unwrap_err();
+        assert_eq!(first_err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            sync_ro.next_reopen_retry_at.is_some(),
+            "failed reopen must arm reopen backoff timer"
+        );
+        // 退避窗口内的后续写入必须直接快速返回 WouldBlock 而不反复做 Win32 重开
+        let fast_err = sync_ro.write_all(b"FAST_BACKOFF_DROP\n").unwrap_err();
+        assert_eq!(fast_err.kind(), io::ErrorKind::WouldBlock);
+        drop(ro_exclusive);
+        std::thread::sleep(Duration::from_millis(55));
+        sync_ro.write_all(b"RECOVERED_AFTER_RO_UNLOCK\n").unwrap();
+        sync_ro.flush().unwrap();
+        drop(sync_ro);
+        assert_eq!(
+            std::fs::read_to_string(&sync_log_path).unwrap(),
+            "RECOVERED_AFTER_RO_UNLOCK\n"
+        );
+        assert!(
+            std::fs::read_to_string(ro_dir.join("sync_sub").join("flowx.log.prev"))
+                .unwrap()
+                .contains("SYNC_INITIAL_LINE_0123456789ABCDEF")
+        );
+
+        // 2. 长期占锁（FILE_SHARE_READ | FILE_SHARE_WRITE，无 FILE_SHARE_DELETE）：
+        //    单文件硬上限为 4 * max_bytes（4 * 48 = 192 字节），超限时拒绝继续膨胀并由 AsyncRotatingLogWriter
+        //    真实累加 dropped_events()；解锁并度过退避期后自动轮转归档并恢复正常写入。
+        let rw_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&ro_log_path)
+            .unwrap();
+        for i in 0..12 {
+            let mut evt = ro_writer.make_writer();
+            writeln!(evt, "LOCKED_LINE_{i:02}_0123456789ABCDEF0123456789").unwrap();
+        }
+        assert!(ro_flusher.flush(Duration::from_secs(2)));
+        let capped_len = std::fs::metadata(&ro_log_path).unwrap().len();
+        assert!(
+            capped_len <= 48 * UNROTATED_CAP_MULTIPLIER,
+            "locked unrotated log must stay capped at <= {}, got {capped_len}",
+            48 * UNROTATED_CAP_MULTIPLIER
+        );
+        assert!(
+            ro_writer.dropped_events() > 0,
+            "capped writes under permanent lock must increment dropped_events()"
+        );
+
+        // 释放锁并等待退避期后，再次写入应自动将封顶日志滚存到 .prev 并恢复记录新事件
+        drop(rw_lock);
+        std::thread::sleep(Duration::from_millis(45));
+        {
+            let mut evt = ro_writer.make_writer();
+            writeln!(evt, "AFTER_CAP_UNLOCK_RECOVERY").unwrap();
+        }
+        assert!(ro_flusher.flush(Duration::from_secs(2)));
+        drop(ro_flusher);
+        drop(ro_writer);
+
+        assert_eq!(
+            std::fs::read_to_string(&ro_log_path).unwrap(),
+            "AFTER_CAP_UNLOCK_RECOVERY\n"
+        );
+        let prev_after_cap = std::fs::read_to_string(ro_dir.join("flowx.log.prev")).unwrap();
+        assert!(prev_after_cap.contains("RO_INITIAL_PAYLOAD_0123456789ABCDEF"));
     }
 
     #[test]
