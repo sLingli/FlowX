@@ -160,7 +160,11 @@ pub(super) fn parse_cli_invocation_with_env(
 
         if arg == "--" {
             if in_subcommand {
-                rest.extend(args[i..].iter().cloned());
+                if rest.first().map(String::as_str) == Some("serve") {
+                    rest.extend(args[i + 1..].iter().cloned());
+                } else {
+                    rest.extend(args[i..].iter().cloned());
+                }
             } else {
                 if let Some(first_after) = args.get(i + 1)
                     && first_after.starts_with('-')

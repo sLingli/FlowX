@@ -475,6 +475,71 @@ mod tests {
         .unwrap();
         assert!(!opts.json_output);
         assert!(opts.rest.ends_with(&["--pass".into(), "--json".into()]));
+
+        // `flowx serve [flags] --` accepts bare trailing `--` symmetrically with `flowx [flags] --`,
+        // while still rejecting any extra positional arguments after `--`.
+        assert_eq!(
+            resolve_launch_mode(&["flowx".into(), "--background".into(), "--".into()]).unwrap(),
+            LaunchMode::Serve {
+                config_path: "flowx.xml".into(),
+                data_dir: None,
+                transparent_override: None,
+                replace_pid: None,
+                background: true,
+                background_worker: false,
+            }
+        );
+        assert_eq!(
+            resolve_launch_mode(&[
+                "flowx".into(),
+                "serve".into(),
+                "--background".into(),
+                "--".into()
+            ])
+            .unwrap(),
+            LaunchMode::Serve {
+                config_path: "flowx.xml".into(),
+                data_dir: None,
+                transparent_override: None,
+                replace_pid: None,
+                background: true,
+                background_worker: false,
+            }
+        );
+        assert_eq!(
+            resolve_launch_mode(&["flowx".into(), "serve".into(), "--".into()]).unwrap(),
+            LaunchMode::Serve {
+                config_path: "flowx.xml".into(),
+                data_dir: None,
+                transparent_override: None,
+                replace_pid: None,
+                background: false,
+                background_worker: false,
+            }
+        );
+        let extra_err = resolve_launch_mode(&[
+            "flowx".into(),
+            "serve".into(),
+            "--background".into(),
+            "--".into(),
+            "extra".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            extra_err
+                .to_string()
+                .contains("Unexpected argument 'extra'"),
+            "unexpected error for serve -- extra: {extra_err}"
+        );
+        assert!(
+            resolve_launch_mode(&[
+                "flowx".into(),
+                "serve".into(),
+                "--".into(),
+                "--background".into(),
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]
