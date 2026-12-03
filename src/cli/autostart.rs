@@ -208,6 +208,89 @@ pub(super) async fn cmd_autostart(opts: &GlobalCliOpts) -> Result<()> {
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// 判断规范化后的 `--api` 地址是否指向本机回环（`127.0.0.0/8`、`::1` 或 `localhost`）。
+/// 仅对本机回环 API 允许用返回的 PID 辅助等待本机进程退出，避免远程/容器节点返回远端 PID 误撞本机无关进程。
+pub(crate) fn is_loopback_api_addr(api_addr: &str) -> bool {
+    let trimmed = api_addr.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return sock.ip().is_loopback();
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else {
+        match trimmed.rsplit_once(':') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn is_flowx_process_image_path(
+    image_path: &str,
+    current_exe_name: Option<&str>,
+) -> bool {
+    let file_name = image_path.rsplit(['\\', '/']).next().unwrap_or("").trim();
+    if file_name.is_empty() {
+        return false;
+    }
+    if file_name.eq_ignore_ascii_case("flowx.exe") {
+        return true;
+    }
+    current_exe_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .is_some_and(|cur| file_name.eq_ignore_ascii_case(cur))
+}
+
+fn query_process_image_path(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryFullProcessImageNameW(
+            hProcess: windows_sys::Win32::Foundation::HANDLE,
+            dwFlags: u32,
+            lpExeName: *mut u16,
+            lpdwSize: *mut u32,
+        ) -> i32;
+    }
+
+    let mut cap = 512usize;
+    while cap <= 32_768 {
+        let mut buf = vec![0u16; cap];
+        let mut size = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        if ok != 0 {
+            let used = (size as usize).min(buf.len());
+            return Some(String::from_utf16_lossy(&buf[..used]));
+        }
+        if unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
+            cap *= 2;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn verify_handle_is_flowx_process(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    let Some(img_path) = query_process_image_path(handle) else {
+        return false;
+    };
+    let cur_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    is_flowx_process_image_path(&img_path, cur_exe_name.as_deref())
+}
+
 enum PidWaitOutcome {
     ConfirmedExited,
     TimedOut,
@@ -239,11 +322,20 @@ async fn wait_for_daemon_pid_exit(pid: u32, timeout: Duration) -> PidWaitOutcome
             }
         }
 
-        // 优先使用 PROCESS_SYNCHRONIZE + WaitForSingleObject，内核在进程完整退出
-        // （释放 1053/40001/40080 端口、WinDivert 与 flowx.log 句柄）瞬间精准唤醒
-        let sync_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        // 优先同时申请 PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION，在同一句柄上校验镜像名为 FlowX
+        // （杜绝 SSH 端口转发或 PID 复用误等 svchost.exe 等无关进程），再由内核精准唤醒等待进程彻底退出。
+        let sync_handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
         if !sync_handle.is_null() {
             let _guard = HandleGuard(sync_handle);
+            if !verify_handle_is_flowx_process(sync_handle) {
+                return PidWaitOutcome::FallbackToPortPoll;
+            }
             let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
             let rc = unsafe { WaitForSingleObject(sync_handle, timeout_ms) };
             return if rc == WAIT_OBJECT_0 {
@@ -256,12 +348,15 @@ async fn wait_for_daemon_pid_exit(pid: u32, timeout: Duration) -> PidWaitOutcome
         }
 
         // 跨提权边界（标准用户 stop 管理员守护进程）时 OpenProcess(PROCESS_SYNCHRONIZE) 会返回拒绝访问，
-        // 降级尝试 PROCESS_QUERY_LIMITED_INFORMATION + GetExitCodeProcess 轮询目标进程退出码
+        // 降级尝试 PROCESS_QUERY_LIMITED_INFORMATION，先核验进程镜像名再轮询 GetExitCodeProcess
         let os_err = std::io::Error::last_os_error().raw_os_error();
         if os_err == Some(ERROR_ACCESS_DENIED) {
             let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if !query_handle.is_null() {
                 let _guard = HandleGuard(query_handle);
+                if !verify_handle_is_flowx_process(query_handle) {
+                    return PidWaitOutcome::FallbackToPortPoll;
+                }
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
                     let mut exit_code: u32 = STILL_ACTIVE;
@@ -288,6 +383,7 @@ async fn wait_for_daemon_pid_exit(pid: u32, timeout: Duration) -> PidWaitOutcome
 }
 
 async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant) -> Result<()> {
+    let is_loopback = is_loopback_api_addr(api_addr);
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -296,7 +392,14 @@ async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant
                 api_addr
             );
         }
-        let attempt_timeout = Duration::from_secs(3).min(deadline.saturating_duration_since(now));
+        let remaining = deadline.saturating_duration_since(now);
+        // 本机回环连接已关闭端口时 Windows 默认约 2s 返回 WSAECONNREFUSED，为最后一次探测保底 2.5s；
+        // 远端地址严格不超过剩余 deadline，避免黑洞主机拖长超时。
+        let attempt_timeout = if is_loopback {
+            Duration::from_secs(3).min(remaining.max(Duration::from_millis(2500)))
+        } else {
+            Duration::from_secs(3).min(remaining)
+        };
         match tokio::time::timeout(attempt_timeout, tokio::net::TcpStream::connect(api_addr)).await
         {
             Ok(Err(e))
@@ -329,9 +432,11 @@ async fn wait_for_daemon_shutdown(
     timeout: Duration,
 ) -> Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
-    if let Some(pid) = daemon_pid {
+    if is_loopback_api_addr(api_addr)
+        && let Some(pid) = daemon_pid
+    {
         match wait_for_daemon_pid_exit(pid, timeout).await {
-            PidWaitOutcome::ConfirmedExited => return Ok(()),
+            PidWaitOutcome::ConfirmedExited => {}
             PidWaitOutcome::TimedOut => {
                 bail!(
                     "FlowX shutdown was requested at http://{} (PID {}), but the daemon process did not exit within {}s",
@@ -343,6 +448,7 @@ async fn wait_for_daemon_shutdown(
             PidWaitOutcome::FallbackToPortPoll => {}
         }
     }
+    // 无论 PID 等待确认退出还是回退，最终一律通过 API 端口关闭做权威确认（防止 SSH 隧道或 PID 巧合提前返回）
     wait_for_api_port_closed(api_addr, deadline).await
 }
 
@@ -391,4 +497,120 @@ pub(super) async fn cmd_stop(opts: &GlobalCliOpts) -> Result<()> {
         println!("FlowX core stopped (http://{}).", opts.api_addr);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_loopback_api_addr_and_process_image_matching() {
+        for addr in [
+            "127.0.0.1:40080",
+            "127.0.0.2:40080",
+            "[::1]:40080",
+            "localhost:40080",
+            "LOCALHOST:40080",
+        ] {
+            assert!(is_loopback_api_addr(addr), "expected loopback for '{addr}'");
+        }
+        for addr in [
+            "0.0.0.0:40080",
+            "10.0.0.5:40080",
+            "192.168.1.10:40080",
+            "[fe80::1]:40080",
+            "proxy.internal:40080",
+            "not-an-addr",
+        ] {
+            assert!(
+                !is_loopback_api_addr(addr),
+                "expected non-loopback for '{addr}'"
+            );
+        }
+
+        assert!(is_flowx_process_image_path(
+            r"C:\Program Files\FlowX\flowx.exe",
+            None
+        ));
+        assert!(is_flowx_process_image_path(r"D:\bin\FLOWX.EXE", None));
+        assert!(is_flowx_process_image_path(
+            r"D:\custom\my-flowx.exe",
+            Some("my-flowx.exe")
+        ));
+        assert!(!is_flowx_process_image_path(
+            r"C:\Windows\System32\svchost.exe",
+            Some("flowx.exe")
+        ));
+        assert!(!is_flowx_process_image_path(
+            r"C:\Windows\System32\cmd.exe",
+            Some("flowx.exe")
+        ));
+        assert!(!is_flowx_process_image_path("", Some("flowx.exe")));
+
+        // QueryFullProcessImageNameW 对当前进程应返回非空镜像路径
+        let self_path = query_process_image_path(unsafe {
+            windows_sys::Win32::System::Threading::GetCurrentProcess()
+        })
+        .expect("QueryFullProcessImageNameW must succeed for current process");
+        assert!(
+            self_path.to_ascii_lowercase().ends_with(".exe"),
+            "unexpected current process image path: {self_path}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stop_wait_rejects_foreign_pid_image_and_requires_port_close() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        struct ChildKillGuard(std::process::Child);
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        // 1. 拉起一个非 FlowX 的本机无关进程（cmd.exe），验证 wait_for_daemon_pid_exit
+        //    会因镜像名不匹配立刻回退到 FallbackToPortPoll，绝不会苦等 5 秒
+        let cmd_exe = crate::transparent::resolve_system32_executable("cmd.exe")
+            .expect("cmd.exe in System32");
+        let child = Command::new(cmd_exe)
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn dummy cmd.exe");
+        let foreign_pid = child.id();
+        let _child_guard = ChildKillGuard(child);
+
+        let started = std::time::Instant::now();
+        let outcome = wait_for_daemon_pid_exit(foreign_pid, Duration::from_secs(5)).await;
+        assert!(
+            matches!(outcome, PidWaitOutcome::FallbackToPortPoll),
+            "non-FlowX process PID must immediately fall back to port polling"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "foreign PID image mismatch must return immediately, elapsed={:?}",
+            started.elapsed()
+        );
+
+        // 2. 即使传入已退出或无关 PID，只要 API 端口仍处于监听状态，wait_for_daemon_shutdown 也绝不得误判完成
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_addr = open_listener.local_addr().unwrap().to_string();
+        let err =
+            wait_for_daemon_shutdown(&open_addr, Some(foreign_pid), Duration::from_millis(250))
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("did not stop in time"),
+            "still-open port must fail wait_for_daemon_shutdown: {err}"
+        );
+        drop(open_listener);
+    }
 }
