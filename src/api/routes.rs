@@ -486,6 +486,27 @@ pub(super) async fn handle_api_request(
         return Ok(());
     }
 
+    // 停机信号一旦触发，所有剩余 /api/* 接口（含 /api/autostart/status、/api/transparent/status、
+    // /api/nodes、/api/rules、/api/nodes/ping、/api/rules/simulate、/api/connections/kill 及状态轮询等）
+    // 统一在获取锁或执行后台 I/O 前直接拒绝返回 503 ERR_SERVER_SHUTTING_DOWN。
+    if path.starts_with("/api/")
+        && (lifecycle_state.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
+            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()))
+    {
+        send_http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            JSON_CONTENT_TYPE,
+            &json_error(
+                locale,
+                "ERR_SERVER_SHUTTING_DOWN",
+                "error.server_shutting_down",
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+
     // POST|PUT /api/autostart：使用独立 `autostart_lock` 串行化外部 OS 注册表/计划任务写操作，
     // 既不无效克隆节点/规则表，也不会阻塞或饿死共享 `mutation_lock` 上的常规配置变更接口。
     if matches!(method, "POST" | "PUT") && path == "/api/autostart" {
@@ -501,26 +522,18 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         };
-        let lc = lifecycle_state.load(Ordering::Acquire);
-        if lc == LIFECYCLE_SHUTTING_DOWN || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
-            let (st, code, key) = if lc == LIFECYCLE_ELEVATING {
-                (
-                    "409 Conflict",
-                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
-                    "error.transparent_elevate_in_progress",
-                )
-            } else {
-                (
-                    "503 Service Unavailable",
-                    "ERR_SERVER_SHUTTING_DOWN",
-                    "error.server_shutting_down",
-                )
-            };
+        if lifecycle_state.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
+            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
+        {
             send_http_response(
                 &mut stream,
-                st,
+                "503 Service Unavailable",
                 JSON_CONTENT_TYPE,
-                &json_error(locale, code, key),
+                &json_error(
+                    locale,
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                ),
             )
             .await?;
             return Ok(());
@@ -561,28 +574,20 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         };
-        let lc = lifecycle_state.load(Ordering::Acquire);
-        if lc == LIFECYCLE_SHUTTING_DOWN || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()) {
+        if lifecycle_state.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
+            || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
+        {
             drop(lock_guard);
             drop(sem_permit);
-            let (st, code, key) = if lc == LIFECYCLE_ELEVATING {
-                (
-                    "409 Conflict",
-                    "ERR_TRANSPARENT_ELEVATE_IN_PROGRESS",
-                    "error.transparent_elevate_in_progress",
-                )
-            } else {
-                (
-                    "503 Service Unavailable",
-                    "ERR_SERVER_SHUTTING_DOWN",
-                    "error.server_shutting_down",
-                )
-            };
             send_http_response(
                 &mut stream,
-                st,
+                "503 Service Unavailable",
                 JSON_CONTENT_TYPE,
-                &json_error(locale, code, key),
+                &json_error(
+                    locale,
+                    "ERR_SERVER_SHUTTING_DOWN",
+                    "error.server_shutting_down",
+                ),
             )
             .await?;
             return Ok(());
@@ -611,30 +616,6 @@ pub(super) async fn handle_api_request(
     let mut should_persist = false;
     let mut rollback_transparent: Option<TransparentRollbackState> = None;
     let trigger_elevated_shutdown = false;
-
-    // 停机信号触发后，拒绝 backlog 中滞后的状态/健康只读轮询返回 200 OK，避免前端停机状态翻绿或提权误连旧实例
-    if matches!(
-        (method, path),
-        (
-            "GET",
-            "/api/health" | "/api/system" | "/api/stats" | "/api/connections"
-        )
-    ) && (lifecycle_state.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
-        || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow()))
-    {
-        send_http_response(
-            &mut stream,
-            "503 Service Unavailable",
-            JSON_CONTENT_TYPE,
-            &json_error(
-                locale,
-                "ERR_SERVER_SHUTTING_DOWN",
-                "error.server_shutting_down",
-            ),
-        )
-        .await?;
-        return Ok(());
-    }
 
     let (mut status, mut content_type, mut body) = match (method, path) {
         ("OPTIONS", _) => ("204 No Content", "text/plain", String::new()),

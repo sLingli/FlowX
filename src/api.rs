@@ -1710,12 +1710,25 @@ mod tests {
     #[tokio::test]
     async fn test_p2_7_readonly_status_endpoints_return_503_after_shutdown() {
         let (sd_tx, _sd_rx) = watch::channel(true);
-        for endpoint in [
-            "/api/health",
-            "/api/system",
-            "/api/stats",
-            "/api/connections",
-        ] {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            ("GET", "/api/health", None),
+            ("GET", "/api/system", None),
+            ("GET", "/api/stats", None),
+            ("GET", "/api/connections", None),
+            ("GET", "/api/autostart/status", None),
+            ("GET", "/api/transparent/status", None),
+            ("GET", "/api/nodes", None),
+            ("GET", "/api/rules", None),
+            ("POST", "/api/nodes/ping", Some(r#"{"id":101}"#)),
+            (
+                "POST",
+                "/api/rules/simulate",
+                Some(r#"{"target":"example.com:443"}"#),
+            ),
+            ("POST", "/api/connections/kill", Some(r#"{"id":1}"#)),
+            ("POST", "/api/autostart", Some(r#"{"enabled":false}"#)),
+        ];
+        for &(method, endpoint, body) in cases {
             let mgr = Arc::new(ConnectionManager::new());
             let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
             let nodes = Arc::new(RwLock::new(HashMap::new()));
@@ -1749,15 +1762,19 @@ mod tests {
                 .await
                 .unwrap();
             });
-            let resp = raw_http(
-                a,
-                &format!("GET {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n"),
-            )
-            .await;
+            let req = if let Some(b) = body {
+                format!(
+                    "{method} {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                    b.len()
+                )
+            } else {
+                format!("{method} {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n")
+            };
+            let resp = raw_http(a, &req).await;
             h.await.unwrap();
             assert!(
                 resp.starts_with("HTTP/1.1 503 Service Unavailable"),
-                "GET {endpoint} after shutdown must return 503, got: {resp}"
+                "{method} {endpoint} after shutdown must return 503, got: {resp}"
             );
             assert!(resp.contains("ERR_SERVER_SHUTTING_DOWN"));
         }
