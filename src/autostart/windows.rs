@@ -1169,11 +1169,42 @@ fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
     }
 }
 
+/// 校验路径不包含 `.` / `..` 目录遍历段（`std::path::absolute` 在 Windows 上不会消解 `..`，
+/// 若跳过 `Component::ParentDir` 将允许 `missing\..\evil_junction` 绕过前置祖先重解析点检查）。
+fn validate_clean_local_path(path: &Path) -> io::Result<PathBuf> {
+    use std::path::Component;
+
+    for comp in path.components() {
+        if matches!(comp, Component::CurDir | Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing path containing relative traversal segment ('.' or '..'): '{}'",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let abs = std::path::absolute(path)?;
+    for comp in abs.components() {
+        if matches!(comp, Component::CurDir | Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing normalized path containing relative traversal segment ('.' or '..'): '{}'",
+                    abs.display()
+                ),
+            ));
+        }
+    }
+    Ok(abs)
+}
+
 /// 逐级校验 `path` 从卷根之下的每一个既有祖先目录与末级路径均不是 Windows 重解析点（目录联接/符号链接）
 fn ensure_no_reparse_ancestors(path: &Path) -> io::Result<()> {
     use std::path::Component;
 
-    let abs = std::path::absolute(path)?;
+    let abs = validate_clean_local_path(path)?;
     let mut cur = PathBuf::new();
     for comp in abs.components() {
         match comp {
@@ -1198,7 +1229,15 @@ fn ensure_no_reparse_ancestors(path: &Path) -> io::Result<()> {
                     Err(e) => return Err(e),
                 }
             }
-            Component::CurDir | Component::ParentDir => {}
+            Component::CurDir | Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing path containing '.' or '..' segment: '{}'",
+                        abs.display()
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -1235,7 +1274,7 @@ fn verify_dir_handle_final_path(dir: &Path) -> io::Result<String> {
 fn ensure_safe_dir(dir: &Path) -> io::Result<String> {
     use std::path::Component;
 
-    let abs = std::path::absolute(dir)?;
+    let abs = validate_clean_local_path(dir)?;
     ensure_no_reparse_ancestors(&abs)?;
 
     // 逐级建目录并即时复检，杜绝 create_dir_all 跨越中间重解析点或新建后出现竞态
@@ -1270,7 +1309,15 @@ fn ensure_safe_dir(dir: &Path) -> io::Result<String> {
                     Err(e) => return Err(e),
                 }
             }
-            Component::CurDir | Component::ParentDir => {}
+            Component::CurDir | Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing directory path containing '.' or '..' segment: '{}'",
+                        abs.display()
+                    ),
+                ));
+            }
         }
     }
 
@@ -3367,6 +3414,27 @@ mod tests {
         assert!(
             !real_target.join("nested").exists(),
             "reparse-point rejection must occur before creating subdirectories inside target"
+        );
+
+        // 含 `..` 遍历（missing\..\evil_junction\logs）即使目标目录已存在，也必须直接以 InvalidInput 拒绝，绝不绕过重解析点检查
+        let victim_logs = real_target.join("logs");
+        std::fs::create_dir_all(&victim_logs).unwrap();
+        let traversal_bypass = root
+            .join("missing_segment")
+            .join("..")
+            .join("evil_junction")
+            .join("logs");
+        let trav_anc_err = ensure_no_reparse_ancestors(&traversal_bypass).unwrap_err();
+        assert_eq!(trav_anc_err.kind(), io::ErrorKind::InvalidInput);
+        let trav_dir_err = ensure_safe_dir(&traversal_bypass).unwrap_err();
+        assert_eq!(trav_dir_err.kind(), io::ErrorKind::InvalidInput);
+        let trav_log_err = RotatingLogFile::open_in_dir(&traversal_bypass, 1024)
+            .err()
+            .expect("traversal through '..' into junction must be rejected");
+        assert_eq!(trav_log_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !victim_logs.join("flowx.log").exists(),
+            "traversal bypass must never create flowx.log inside victim target"
         );
     }
 }
