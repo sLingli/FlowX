@@ -635,6 +635,25 @@ pub fn query_status_with_backend(
     })
 }
 
+fn attach_rollback_errors(
+    primary: AutostartError,
+    rollback_failures: Vec<String>,
+) -> AutostartError {
+    if rollback_failures.is_empty() {
+        return primary;
+    }
+    let suffix = format!(
+        " (rollback also failed: {}; autostart entries may require manual repair)",
+        rollback_failures.join("; ")
+    );
+    match primary {
+        AutostartError::RequiresAdmin(m) => AutostartError::RequiresAdmin(format!("{m}{suffix}")),
+        AutostartError::LowIntegrity(m) => AutostartError::LowIntegrity(format!("{m}{suffix}")),
+        AutostartError::InvalidPath(m) => AutostartError::InvalidPath(format!("{m}{suffix}")),
+        AutostartError::BackendFailed(m) => AutostartError::BackendFailed(format!("{m}{suffix}")),
+    }
+}
+
 pub fn apply_autostart_with_backend(
     backend: &dyn AutostartBackend,
     enabled: bool,
@@ -724,12 +743,29 @@ pub fn apply_autostart_with_backend(
                 ));
             }
             backend.install_elevated_task(&target)?;
-            // 严格清理残留的普通注册表启动项；若清理失败且计划任务为本次新建则回滚计划任务，杜绝静默留下双项
+            // 严格清理残留的普通注册表启动项；若清理失败：
+            // - 计划任务为本次新建（!has_task）则删除该新任务；
+            // - 原先已存在双项（has_task && has_run）则回滚恢复原计划任务定义（而非遗留被覆写后的新任务）；
+            // 任何回滚失败均显式合并进返回错误，绝不静默吞掉。
             if has_run && let Err(err) = backend.remove_run_entry() {
+                let mut rb_errors = Vec::new();
                 if !has_task {
-                    let _ = backend.remove_elevated_task();
+                    if let Err(rb_err) = backend.remove_elevated_task() {
+                        rb_errors.push(format!("failed to remove newly created task: {rb_err}"));
+                    }
+                } else if let Some(ref prev_task) = prev_task_target {
+                    if let Err(rb_err) = backend.install_elevated_task(prev_task) {
+                        rb_errors.push(format!(
+                            "failed to restore previous elevated task: {rb_err}"
+                        ));
+                    }
+                } else {
+                    rb_errors.push(
+                        "previous elevated task XML could not be parsed for restoration"
+                            .to_string(),
+                    );
                 }
-                return Err(err);
+                return Err(attach_rollback_errors(err, rb_errors));
             }
             // Run 项已移除后 StartupApproved\Run 对提权计划任务无影响；清理失败降级为非致命告警而非在删除 Run 后报错
             if raw.run_startup_approved.is_some()
@@ -759,25 +795,51 @@ pub fn apply_autostart_with_backend(
             }
             let cmd_line = build_run_command_line(&target);
             if let Err(err) = backend.set_run_entry(&cmd_line) {
+                let mut rb_errors = Vec::new();
                 if let Some(ref prev_task) = prev_task_target {
-                    let _ = backend.install_elevated_task(prev_task);
+                    if let Err(rb_err) = backend.install_elevated_task(prev_task) {
+                        rb_errors.push(format!(
+                            "failed to restore previous elevated task: {rb_err}"
+                        ));
+                    }
+                } else if has_task {
+                    rb_errors.push(
+                        "previous elevated task XML could not be parsed for restoration"
+                            .to_string(),
+                    );
                 }
-                return Err(err);
+                return Err(attach_rollback_errors(err, rb_errors));
             }
             if let Some(ref approved_bytes) = raw.run_startup_approved
                 && let Err(err) = backend.clear_startup_approved()
             {
                 if is_startup_approved_disabled(approved_bytes) {
-                    // 任务管理器禁用标记未清除会导致标准自启实际无法生效：回滚 Run 与原计划任务并上报错误
+                    // 任务管理器禁用标记未清除会导致标准自启实际无法生效：回滚 Run 与原计划任务并上报所有回滚故障
+                    let mut rb_errors = Vec::new();
                     if let Some(ref prev_cmd) = raw.run_command {
-                        let _ = backend.set_run_entry(prev_cmd);
-                    } else {
-                        let _ = backend.remove_run_entry();
+                        if let Err(rb_err) = backend.set_run_entry(prev_cmd) {
+                            rb_errors.push(format!(
+                                "failed to restore previous HKCU Run entry: {rb_err}"
+                            ));
+                        }
+                    } else if let Err(rb_err) = backend.remove_run_entry() {
+                        rb_errors.push(format!(
+                            "failed to remove newly written HKCU Run entry: {rb_err}"
+                        ));
                     }
                     if let Some(ref prev_task) = prev_task_target {
-                        let _ = backend.install_elevated_task(prev_task);
+                        if let Err(rb_err) = backend.install_elevated_task(prev_task) {
+                            rb_errors.push(format!(
+                                "failed to restore previous elevated task: {rb_err}"
+                            ));
+                        }
+                    } else if has_task {
+                        rb_errors.push(
+                            "previous elevated task XML could not be parsed for restoration"
+                                .to_string(),
+                        );
                     }
-                    return Err(err);
+                    return Err(attach_rollback_errors(err, rb_errors));
                 }
                 extra_warning = Some(format!(
                     "Standard auto-start enabled, but failed to clear non-blocking StartupApproved metadata: {err}"
@@ -1477,5 +1539,151 @@ mod tests {
             "non-fatal StartupApproved cleanup failure should surface as warning: {:?}",
             s2e_st.warning
         );
+    }
+
+    #[test]
+    fn test_p2_3_dual_entry_task_restore_and_rollback_error_surfacing() {
+        let old_exe = PathBuf::from(r"C:\OldFlowX\flowx.exe");
+        let old_cfg = PathBuf::from(r"C:\OldFlowX\old.xml");
+        let new_exe = PathBuf::from(r"C:\NewFlowX\flowx.exe");
+        let new_cfg = PathBuf::from(r"C:\NewFlowX\new.xml");
+
+        // 1. 原先已存在双项（has_task && has_run）：切 Elevated 时若删除旧 Run 失败，
+        //    必须把刚覆写的计划任务回滚恢复为旧计划任务（old.xml），绝不留下新任务+旧 Run 的畸形双态
+        let dual = MockAutostartBackend::new(true, false);
+        let old_target = AutostartConfigTarget {
+            exe_path: old_exe.clone(),
+            config_path: old_cfg.clone(),
+            hidden_console: false,
+        };
+        {
+            let mut st = dual.state.lock().unwrap();
+            st.task_xml = Some(build_scheduled_task_xml(
+                &old_target,
+                "S-1-5-21-1000-2000-3000-1001",
+            ));
+            st.run_command = Some(build_run_command_line(&old_target));
+            st.run_value_exists = true;
+        }
+        dual.faults.lock().unwrap().fail_remove_run =
+            Some(AutostartError::BackendFailed("reg delete locked".into()));
+
+        let err = apply_autostart_with_backend(
+            &dual,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("reg delete locked"));
+        assert!(
+            !err.to_string().contains("rollback also failed"),
+            "successful rollback must not claim rollback failure: {err}"
+        );
+        let restored_xml = dual.state.lock().unwrap().task_xml.clone().unwrap();
+        let restored_parsed = parse_scheduled_task_xml(&restored_xml).unwrap();
+        assert_eq!(restored_parsed.executable_path, r"C:\OldFlowX\flowx.exe");
+        assert_eq!(
+            restored_parsed.config_path.as_deref(),
+            Some(r"C:\OldFlowX\old.xml")
+        );
+        assert!(!restored_parsed.hidden_console);
+
+        // 2. 双故障回滚（Standard -> Elevated：删 Run 失败 + 回滚删新任务也失败）：
+        //    必须同时暴露主错误与回滚失败详情，绝不 let _ 静默吞错
+        let df_s2e = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &df_s2e,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &old_exe,
+            &old_cfg,
+        )
+        .unwrap();
+        {
+            let mut f = df_s2e.faults.lock().unwrap();
+            f.fail_remove_run = Some(AutostartError::BackendFailed("reg delete denied".into()));
+            f.fail_remove_task = Some(AutostartError::BackendFailed("task rollback denied".into()));
+        }
+        let df_s2e_err = apply_autostart_with_backend(
+            &df_s2e,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(df_s2e_err.contains("reg delete denied"), "{df_s2e_err}");
+        assert!(df_s2e_err.contains("rollback also failed"), "{df_s2e_err}");
+        assert!(df_s2e_err.contains("task rollback denied"), "{df_s2e_err}");
+
+        // 3. 双故障回滚（Elevated -> Standard：写 Run 失败 + 回滚重装原计划任务也失败）
+        let df_e2s = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &df_e2s,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &old_exe,
+            &old_cfg,
+        )
+        .unwrap();
+        {
+            let mut f = df_e2s.faults.lock().unwrap();
+            f.fail_set_run = Some(AutostartError::BackendFailed("reg write denied".into()));
+            f.fail_install_task = Some(AutostartError::BackendFailed("task restore denied".into()));
+        }
+        let df_e2s_err = apply_autostart_with_backend(
+            &df_e2s,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(df_e2s_err.contains("reg write denied"), "{df_e2s_err}");
+        assert!(df_e2s_err.contains("rollback also failed"), "{df_e2s_err}");
+        assert!(df_e2s_err.contains("task restore denied"), "{df_e2s_err}");
+
+        // 4. 双故障回滚（Elevated -> Standard：清阻塞型 StartupApproved 失败 + 回滚 Run 与原任务均失败）
+        let df_sa = MockAutostartBackend::new(true, false);
+        apply_autostart_with_backend(
+            &df_sa,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &old_exe,
+            &old_cfg,
+        )
+        .unwrap();
+        df_sa.state.lock().unwrap().run_startup_approved =
+            Some(vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        {
+            let mut f = df_sa.faults.lock().unwrap();
+            f.fail_clear_approved = Some(AutostartError::BackendFailed("sa clear denied".into()));
+            f.fail_remove_run = Some(AutostartError::BackendFailed("run cleanup failed".into()));
+            f.fail_install_task = Some(AutostartError::BackendFailed("task restore failed".into()));
+        }
+        let df_sa_err = apply_autostart_with_backend(
+            &df_sa,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(df_sa_err.contains("sa clear denied"), "{df_sa_err}");
+        assert!(df_sa_err.contains("rollback also failed"), "{df_sa_err}");
+        assert!(df_sa_err.contains("run cleanup failed"), "{df_sa_err}");
+        assert!(df_sa_err.contains("task restore failed"), "{df_sa_err}");
     }
 }
