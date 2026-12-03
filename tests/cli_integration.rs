@@ -1151,6 +1151,18 @@ async fn test_cli_online_clear_user_clear_apps_and_rule_move_id_flag() {
     let _ = srv_handle.await;
 }
 
+const TEST_STRIPPED_ENV_KEYS: &[&str] = &[
+    "FLOWX_API",
+    "FLOWX_CONFIG",
+    "FLOWX_LANG",
+    "FLOWX_LOG",
+    "RUST_LOG",
+    "FLOWX_WINDIVERT_DLL",
+    "LC_ALL",
+    "LC_MESSAGES",
+    "LANG",
+];
+
 async fn run_bin(bin: &str, args: &[&str], extra_env: &[(&str, &str)]) -> std::process::Output {
     run_bin_with_job(bin, args, extra_env, None).await
 }
@@ -1161,36 +1173,45 @@ async fn run_bin_with_job(
     extra_env: &[(&str, &str)],
     job_handle: Option<usize>,
 ) -> std::process::Output {
+    // 外层超时设为 25s，与后台内部 BG_READY_TIMEOUT (15s) 留足 10s 裕量，避免临界超时误杀父进程导致孙进程失控
+    let timeout = std::time::Duration::from_secs(25);
+    if let Some(job) = job_handle {
+        let bin_owned = bin.to_string();
+        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let env_owned: Vec<(String, String)> = extra_env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        return tokio::task::spawn_blocking(move || {
+            spawn_suspended_in_job_and_collect(&bin_owned, &args_owned, &env_owned, job, timeout)
+        })
+        .await
+        .expect("suspended job-object runner panicked");
+    }
+
     let mut cmd = tokio::process::Command::new(bin);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.kill_on_drop(true);
-    for k in [
-        "FLOWX_API",
-        "FLOWX_CONFIG",
-        "FLOWX_LANG",
-        "FLOWX_LOG",
-        "RUST_LOG",
-        "FLOWX_WINDIVERT_DLL",
-        "LC_ALL",
-        "LC_MESSAGES",
-        "LANG",
-    ] {
+    for k in TEST_STRIPPED_ENV_KEYS {
         cmd.env_remove(k);
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
     let child = cmd.args(args).spawn().expect("spawn flowx binary");
-    if let (Some(job), Some(raw_proc)) = (job_handle, child.raw_handle()) {
-        assign_process_to_job(job, raw_proc);
-    }
-    // 外层超时设为 25s，与后台内部 BG_READY_TIMEOUT (15s) 留足 10s 裕量，避免临界超时误杀父进程导致孙进程失控
-    tokio::time::timeout(std::time::Duration::from_secs(25), child.wait_with_output())
+    tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .expect("flowx subprocess timed out")
         .expect("wait for flowx binary output")
+}
+
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut std::ffi::c_void,
+    b_inherit_handle: i32,
 }
 
 #[repr(C)]
@@ -1237,20 +1258,271 @@ unsafe extern "system" {
         h_process: *mut std::ffi::c_void,
     ) -> i32;
     fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+    fn CreatePipe(
+        h_read_pipe: *mut *mut std::ffi::c_void,
+        h_write_pipe: *mut *mut std::ffi::c_void,
+        lp_pipe_attributes: *const SecurityAttributes,
+        n_size: u32,
+    ) -> i32;
+    fn SetHandleInformation(h_object: *mut std::ffi::c_void, dw_mask: u32, dw_flags: u32) -> i32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *const SecurityAttributes,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn ResumeThread(h_thread: *mut std::ffi::c_void) -> u32;
+    fn TerminateProcess(h_process: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
 }
 
-fn assign_process_to_job(job: usize, process_handle: *mut std::ffi::c_void) {
-    if job != 0 && !process_handle.is_null() {
-        unsafe {
-            let _ = AssignProcessToJobObject(job as *mut std::ffi::c_void, process_handle);
+fn build_clean_unicode_env_block(extra: &[(String, String)]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut entries: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        let k_lossy = k.to_string_lossy();
+        if TEST_STRIPPED_ENV_KEYS
+            .iter()
+            .any(|sk| k_lossy.eq_ignore_ascii_case(sk))
+            || extra.iter().any(|(ek, _)| k_lossy.eq_ignore_ascii_case(ek))
+        {
+            continue;
         }
+        entries.push((k.encode_wide().collect(), v.encode_wide().collect()));
+    }
+    for (ek, ev) in extra {
+        entries.push((ek.encode_utf16().collect(), ev.encode_utf16().collect()));
+    }
+    entries.sort_by(|(a, _), (b, _)| {
+        let up = |s: &[u16]| -> Vec<u16> {
+            s.iter()
+                .map(|&c| {
+                    if (b'a' as u16..=b'z' as u16).contains(&c) {
+                        c - 32
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        up(a).cmp(&up(b))
+    });
+
+    let mut block = Vec::new();
+    for (k, v) in entries {
+        if k.is_empty() || k.contains(&0) || v.contains(&0) {
+            continue;
+        }
+        block.extend_from_slice(&k);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// 以 `CREATE_SUSPENDED` 派生子进程，在首条指令执行前强断言完成 `AssignProcessToJobObject`，
+/// 再 `ResumeThread`，彻底消除子进程先派生 `--background-worker` 孙进程逃逸 Job Object 的竞态窗口。
+fn spawn_suspended_in_job_and_collect(
+    bin: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+    job: usize,
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::process::ExitStatusExt;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        GetExitCodeProcess, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+        WaitForSingleObject,
+    };
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+    struct RawHandleGuard(*mut std::ffi::c_void);
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let sa_inherit = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+
+    let make_pipe = || -> (std::fs::File, RawHandleGuard) {
+        let mut r: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut w: *mut std::ffi::c_void = std::ptr::null_mut();
+        let ok = unsafe { CreatePipe(&mut r, &mut w, &sa_inherit, 0) };
+        assert_ne!(
+            ok,
+            0,
+            "CreatePipe failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let no_inh = unsafe { SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0) };
+        assert_ne!(
+            no_inh,
+            0,
+            "SetHandleInformation failed: {}",
+            std::io::Error::last_os_error()
+        );
+        (
+            unsafe { std::fs::File::from_raw_handle(r) },
+            RawHandleGuard(w),
+        )
+    };
+
+    let (mut stdout_r, stdout_w) = make_pipe();
+    let (mut stderr_r, stderr_w) = make_pipe();
+
+    let nul_w: Vec<u16> = "NUL\0".encode_utf16().collect();
+    let nul_in_raw = unsafe {
+        CreateFileW(
+            nul_w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ_WRITE,
+            &sa_inherit,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        nul_in_raw,
+        INVALID_HANDLE_VALUE,
+        "CreateFileW(NUL) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let nul_in = RawHandleGuard(nul_in_raw);
+
+    let mut cmd_line = flowx::transparent::quote_windows_arg(bin);
+    for a in args {
+        cmd_line.push(' ');
+        cmd_line.push_str(&flowx::transparent::quote_windows_arg(a));
+    }
+    let exe_w: Vec<u16> = bin.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut cmd_line_w: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
+    let env_block = build_clean_unicode_env_block(extra_env);
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul_in.0;
+    si.hStdOutput = stdout_w.0;
+    si.hStdError = stderr_w.0;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let created = unsafe {
+        CreateProcessW(
+            exe_w.as_ptr(),
+            cmd_line_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // bInheritHandles = TRUE（仅继承标准句柄，读端已清除 HANDLE_FLAG_INHERIT）
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr().cast::<std::ffi::c_void>(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    assert_ne!(
+        created,
+        0,
+        "CreateProcessW(CREATE_SUSPENDED) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let _proc_guard = RawHandleGuard(pi.hProcess);
+    let _thread_guard = RawHandleGuard(pi.hThread);
+
+    // 立即关闭父进程持有的管道写端与 NUL 句柄，避免子进程退出后管道 EOF 卡死
+    drop(nul_in);
+    drop(stdout_w);
+    drop(stderr_w);
+
+    let assigned = unsafe { AssignProcessToJobObject(job as *mut std::ffi::c_void, pi.hProcess) };
+    if assigned == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        panic!("AssignProcessToJobObject failed before ResumeThread: {err}");
+    }
+
+    let resumed = unsafe { ResumeThread(pi.hThread) };
+    if resumed == u32::MAX {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        panic!("ResumeThread failed after job assignment: {err}");
+    }
+
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_r.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_r.read_to_end(&mut buf);
+        buf
+    });
+
+    let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+    let rc = unsafe { WaitForSingleObject(pi.hProcess, wait_ms) };
+    if rc != WAIT_OBJECT_0 {
+        unsafe {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        let _ = out_reader.join();
+        let _ = err_reader.join();
+        panic!("flowx subprocess timed out under suspended Job Object runner (wait_rc={rc})");
+    }
+
+    let mut exit_code: u32 = 1;
+    let got_code = unsafe { GetExitCodeProcess(pi.hProcess, &mut exit_code) };
+    assert_ne!(
+        got_code,
+        0,
+        "GetExitCodeProcess failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let stdout = out_reader.join().expect("stdout reader thread panicked");
+    let stderr = err_reader.join().expect("stderr reader thread panicked");
+
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(exit_code),
+        stdout,
+        stderr,
     }
 }
 
 /// RAII 后台守护进程树清理守卫：
-/// 1) 绑定 Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)，即便测试 panic 或超时，
-///    内核也会自动回收独立派生的 `--background-worker` 孙进程；
+/// 1) 绑定 Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)，配合 `CREATE_SUSPENDED` 在首条指令前完成关联，
+///    即便测试 panic 或超时，内核也会自动回收独立派生的 `--background-worker` 孙进程；
 /// 2) Drop 时若尚未正常 stop，先发同步 `POST /api/system/shutdown` 再强制 `TerminateJobObject` + `CloseHandle`。
 struct BackgroundDaemonCleanupGuard {
     job: usize,
@@ -1264,27 +1536,27 @@ impl BackgroundDaemonCleanupGuard {
         const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if !job.is_null() {
-            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = unsafe {
-                SetInformationJobObject(
-                    job,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    (&info as *const JobObjectExtendedLimitInformation).cast::<std::ffi::c_void>(),
-                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-                )
-            };
-            if ok == 0 {
-                unsafe {
-                    CloseHandle(job);
-                }
-                return Self {
-                    job: 0,
-                    api_addr: api_addr.into(),
-                    stopped_cleanly: false,
-                };
+        assert!(
+            !job.is_null(),
+            "CreateJobObjectW failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(job);
             }
+            panic!("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {err}");
         }
         Self {
             job: job as usize,
@@ -1918,15 +2190,23 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         .unwrap()
         .unwrap();
 
-    // 2b. Verify `flowx stop --no-wait` returns immediately without waiting for the API port to close
+    // 2b. Verify real `flowx.exe stop --no-wait` exits 0 while the mock API listener is still held open
+    //     behind an explicit oneshot barrier (zero wall-clock timing assumptions; exercises the real binary).
+    let bin = env!("CARGO_BIN_EXE_flowx");
     {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let delayed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let delayed_addr = delayed_listener.local_addr().unwrap().to_string();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let delayed_srv = tokio::spawn(async move {
             if let Ok((mut s, _)) = delayed_listener.accept().await {
                 let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.starts_with("POST /api/system/shutdown "),
+                    "unexpected stop --no-wait request: {req}"
+                );
                 let body = format!(
                     r#"{{"ok":true,"stopping":true,"pid":{}}}"#,
                     std::process::id()
@@ -1939,31 +2219,35 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
                 let _ = s.write_all(resp.as_bytes()).await;
                 let _ = s.shutdown().await;
             }
-            // 故意保活监听器 600ms，验证 `--no-wait` 绝不阻塞等待端口释放
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            // 监听器保持绑定直到测试显式释放栅栏：若 `--no-wait` 错误等待端口关闭将直接阻塞失败
+            let _ = release_rx.await;
             drop(delayed_listener);
         });
-        let nw_start = std::time::Instant::now();
-        run_cli(&[
-            "flowx".into(),
-            "--api".into(),
-            delayed_addr,
-            "--json".into(),
-            "stop".into(),
-            "--no-wait".into(),
-        ])
-        .await
-        .unwrap();
+        let out_no_wait = run_bin(
+            bin,
+            &["--api", &delayed_addr, "--json", "stop", "--no-wait"],
+            &[("FLOWX_API", "://poisoned-host-env")],
+        )
+        .await;
         assert!(
-            nw_start.elapsed() < std::time::Duration::from_millis(400),
-            "`flowx stop --no-wait` must return before delayed listener closes (elapsed={:?})",
-            nw_start.elapsed()
+            out_no_wait.status.success(),
+            "`flowx.exe stop --no-wait` must exit 0 while API listener is still open: {}",
+            String::from_utf8_lossy(&out_no_wait.stderr)
         );
+        assert!(out_no_wait.stderr.is_empty());
+        let nw_json: Value = serde_json::from_slice(&out_no_wait.stdout).unwrap();
+        assert_eq!(nw_json["ok"], Value::Bool(true));
+        assert_eq!(nw_json["stopping"], Value::Bool(true));
+        // 确认 `flowx.exe stop --no-wait` 退出瞬间模拟服务器监听端口仍处于打开状态
+        assert!(
+            !delayed_srv.is_finished(),
+            "mock listener must still be open when `flowx stop --no-wait` returns"
+        );
+        let _ = release_tx.send(());
         delayed_srv.await.unwrap();
     }
 
     // 3. Real `flowx.exe` subprocess checks via isolated `run_bin` (cleaned env, Stdio::null, kill_on_drop, timeout)
-    let bin = env!("CARGO_BIN_EXE_flowx");
 
     let out_help = run_bin(bin, &["--help"], &[("FLOWX_API", "://poisoned-host-env")]).await;
     assert!(out_help.status.success());
@@ -2221,5 +2505,9 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
             "new flowx.log should flush clean shutdown marker before `flowx stop` exits: {new_log_content}"
         );
         drop(daemon_guard);
+    } else {
+        eprintln!(
+            "[tests/cli_integration] Skipping 4c live background daemon end-to-end test because one or more default daemon ports (127.0.0.1:1053 / 40001 / 40080) are currently occupied on this host."
+        );
     }
 }
