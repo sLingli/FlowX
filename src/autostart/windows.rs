@@ -35,6 +35,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(10);
 
 const HKEY_CURRENT_USER: *mut c_void = (-2147483647i32 as isize) as *mut c_void;
+const HKEY_LOCAL_MACHINE: *mut c_void = (-2147483646i32 as isize) as *mut c_void;
 const KEY_READ: u32 = 0x0002_0019;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_OPTION_NON_VOLATILE: u32 = 0;
@@ -48,9 +49,12 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const DELETE_ACCESS: u32 = 0x0001_0000;
 const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_RENAME_INFO_CLASS: u32 = 3;
+const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 const VOLUME_NAME_DOS: u32 = 0;
 const MAX_REG_VALUE_BYTES: usize = 64 * 1024;
 
@@ -163,11 +167,19 @@ impl AdvapiReg {
         subkey: &str,
         value_name: &str,
     ) -> Result<(Option<String>, bool), AutostartError> {
+        self.query_string_value_in_root(HKEY_CURRENT_USER, subkey, value_name)
+    }
+
+    fn query_string_value_in_root(
+        &self,
+        root_hkey: Hkey,
+        subkey: &str,
+        value_name: &str,
+    ) -> Result<(Option<String>, bool), AutostartError> {
         let sub_w = to_wide_null(subkey);
         let val_w = to_wide_null(value_name);
         let mut hkey: Hkey = std::ptr::null_mut();
-        let rc =
-            unsafe { (self.open_key)(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        let rc = unsafe { (self.open_key)(root_hkey, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
             return Ok((None, false));
         }
@@ -616,6 +628,10 @@ const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 const HRESULT_PATH_NOT_FOUND: i32 = 0x8007_0003u32 as i32;
 const HRESULT_ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
+const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+const VT_BSTR: u16 = 8;
+const TASK_CREATE_OR_UPDATE: i32 = 6;
+const TASK_LOGON_INTERACTIVE_TOKEN: i32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -643,6 +659,19 @@ impl ComVariant {
             data: [0; 1],
         }
     }
+
+    fn from_bstr(bstr: Bstr) -> Self {
+        Self {
+            vt: VT_BSTR,
+            r1: 0,
+            r2: 0,
+            r3: 0,
+            #[cfg(target_pointer_width = "64")]
+            data: [bstr as usize as u64, 0],
+            #[cfg(target_pointer_width = "32")]
+            data: [bstr as usize as u64],
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -663,7 +692,20 @@ type UnknownReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
 type TaskServiceGetFolderFn = unsafe extern "system" fn(*mut c_void, Bstr, *mut *mut c_void) -> i32;
 type TaskServiceConnectFn =
     unsafe extern "system" fn(*mut c_void, ComVariant, ComVariant, ComVariant, ComVariant) -> i32;
+type TaskFolderCreateFolderFn =
+    unsafe extern "system" fn(*mut c_void, Bstr, ComVariant, *mut *mut c_void) -> i32;
 type TaskFolderGetTaskFn = unsafe extern "system" fn(*mut c_void, Bstr, *mut *mut c_void) -> i32;
+type TaskFolderRegisterTaskFn = unsafe extern "system" fn(
+    *mut c_void,
+    Bstr,
+    Bstr,
+    i32,
+    ComVariant,
+    ComVariant,
+    i32,
+    ComVariant,
+    *mut *mut c_void,
+) -> i32;
 type RegisteredTaskGetXmlFn = unsafe extern "system" fn(*mut c_void, *mut Bstr) -> i32;
 
 struct OleComApi {
@@ -926,6 +968,193 @@ fn query_task_via_com(full_task_path: &str) -> ComTaskQuery {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComTaskRegister {
+    Registered,
+    AccessDenied,
+    ComUnavailable(String),
+    Failed(String),
+}
+
+/// 通过 Win32 Task Scheduler 2.0 COM `ITaskFolder::RegisterTask` 直接在内存中传入 XML 注册计划任务，
+/// 彻底消除临时 XML 文件落盘窗口与 `schtasks /Create /XML` 文件路径 TOCTOU。
+fn register_task_via_com(full_task_path: &str, xml: &str, user_sid: &str) -> ComTaskRegister {
+    let Some(api) = load_ole_com_api() else {
+        return ComTaskRegister::ComUnavailable("ole32.dll/oleaut32.dll unavailable".to_string());
+    };
+    let (folder_str, name_str) = split_task_folder_and_name(full_task_path);
+    if name_str.is_empty() {
+        return ComTaskRegister::Failed("empty scheduled task name".to_string());
+    }
+
+    unsafe {
+        let hr_init = (api.co_init)(std::ptr::null_mut(), COINIT_MULTITHREADED);
+        let should_uninit = hr_init >= 0;
+        if hr_init < 0 && hr_init != RPC_E_CHANGED_MODE {
+            return ComTaskRegister::ComUnavailable(format!(
+                "CoInitializeEx failed (HRESULT 0x{:08X})",
+                hr_init as u32
+            ));
+        }
+        struct ComUninitGuard(&'static OleComApi, bool);
+        impl Drop for ComUninitGuard {
+            fn drop(&mut self) {
+                if self.1 {
+                    unsafe {
+                        (self.0.co_uninit)();
+                    }
+                }
+            }
+        }
+        let _com_guard = ComUninitGuard(api, should_uninit);
+
+        let mut svc_raw: *mut c_void = std::ptr::null_mut();
+        let hr_create = (api.co_create)(
+            &CLSID_TASK_SCHEDULER,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITASK_SERVICE,
+            &mut svc_raw,
+        );
+        if hr_create < 0 || svc_raw.is_null() {
+            return ComTaskRegister::ComUnavailable(format!(
+                "CoCreateInstance(TaskScheduler) failed (HRESULT 0x{:08X})",
+                hr_create as u32
+            ));
+        }
+        let svc = ComObj(svc_raw);
+
+        // ITaskService::Connect (vtable slot 10)
+        let connect =
+            std::mem::transmute::<*const c_void, TaskServiceConnectFn>(svc.vtable_entry(10));
+        let empty = ComVariant::empty();
+        let hr_conn = connect(svc.0, empty, empty, empty, empty);
+        if hr_conn == HRESULT_ACCESS_DENIED {
+            return ComTaskRegister::AccessDenied;
+        }
+        if hr_conn < 0 {
+            return ComTaskRegister::ComUnavailable(format!(
+                "ITaskService::Connect failed (HRESULT 0x{:08X})",
+                hr_conn as u32
+            ));
+        }
+
+        let Some(folder_bstr) = BstrGuard::from_str(api, folder_str) else {
+            return ComTaskRegister::Failed("SysAllocString failed for task folder".to_string());
+        };
+        let Some(name_bstr) = BstrGuard::from_str(api, name_str) else {
+            return ComTaskRegister::Failed("SysAllocString failed for task name".to_string());
+        };
+        let Some(xml_bstr) = BstrGuard::from_str(api, xml) else {
+            return ComTaskRegister::Failed("SysAllocString failed for task XML".to_string());
+        };
+        let Some(sid_bstr) = BstrGuard::from_str(api, user_sid) else {
+            return ComTaskRegister::Failed("SysAllocString failed for user SID".to_string());
+        };
+
+        // ITaskService::GetFolder (vtable slot 7)
+        let get_folder =
+            std::mem::transmute::<*const c_void, TaskServiceGetFolderFn>(svc.vtable_entry(7));
+        let mut folder_raw: *mut c_void = std::ptr::null_mut();
+        let hr_folder = get_folder(svc.0, folder_bstr.ptr, &mut folder_raw);
+        let folder = if hr_folder >= 0 && !folder_raw.is_null() {
+            ComObj(folder_raw)
+        } else if hr_folder == HRESULT_ACCESS_DENIED {
+            return ComTaskRegister::AccessDenied;
+        } else if (hr_folder == HRESULT_FILE_NOT_FOUND || hr_folder == HRESULT_PATH_NOT_FOUND)
+            && folder_str != r"\"
+        {
+            let Some(root_bstr) = BstrGuard::from_str(api, r"\") else {
+                return ComTaskRegister::Failed(
+                    "SysAllocString failed for root folder".to_string(),
+                );
+            };
+            let mut root_raw: *mut c_void = std::ptr::null_mut();
+            let hr_root = get_folder(svc.0, root_bstr.ptr, &mut root_raw);
+            if hr_root == HRESULT_ACCESS_DENIED {
+                return ComTaskRegister::AccessDenied;
+            }
+            if hr_root < 0 || root_raw.is_null() {
+                return ComTaskRegister::Failed(format!(
+                    "ITaskService::GetFolder('\\') failed (HRESULT 0x{:08X})",
+                    hr_root as u32
+                ));
+            }
+            let root = ComObj(root_raw);
+            let sub_rel = folder_str.trim_start_matches('\\');
+            let Some(sub_bstr) = BstrGuard::from_str(api, sub_rel) else {
+                return ComTaskRegister::Failed(
+                    "SysAllocString failed for task subfolder".to_string(),
+                );
+            };
+            // ITaskFolder::CreateFolder (vtable slot 11)
+            let create_folder = std::mem::transmute::<*const c_void, TaskFolderCreateFolderFn>(
+                root.vtable_entry(11),
+            );
+            let mut created_raw: *mut c_void = std::ptr::null_mut();
+            let hr_create_folder =
+                create_folder(root.0, sub_bstr.ptr, ComVariant::empty(), &mut created_raw);
+            if hr_create_folder >= 0 && !created_raw.is_null() {
+                ComObj(created_raw)
+            } else if hr_create_folder == HRESULT_ALREADY_EXISTS {
+                let mut retry_raw: *mut c_void = std::ptr::null_mut();
+                let hr_retry = get_folder(svc.0, folder_bstr.ptr, &mut retry_raw);
+                if hr_retry == HRESULT_ACCESS_DENIED {
+                    return ComTaskRegister::AccessDenied;
+                }
+                if hr_retry < 0 || retry_raw.is_null() {
+                    return ComTaskRegister::Failed(format!(
+                        "ITaskService::GetFolder('{}') after ALREADY_EXISTS failed (HRESULT 0x{:08X})",
+                        folder_str, hr_retry as u32
+                    ));
+                }
+                ComObj(retry_raw)
+            } else if hr_create_folder == HRESULT_ACCESS_DENIED {
+                return ComTaskRegister::AccessDenied;
+            } else {
+                return ComTaskRegister::Failed(format!(
+                    "ITaskFolder::CreateFolder('{}') failed (HRESULT 0x{:08X})",
+                    sub_rel, hr_create_folder as u32
+                ));
+            }
+        } else {
+            return ComTaskRegister::Failed(format!(
+                "ITaskService::GetFolder('{}') failed (HRESULT 0x{:08X})",
+                folder_str, hr_folder as u32
+            ));
+        };
+
+        // ITaskFolder::RegisterTask (vtable slot 16)
+        let register_task =
+            std::mem::transmute::<*const c_void, TaskFolderRegisterTaskFn>(folder.vtable_entry(16));
+        let mut reg_task_raw: *mut c_void = std::ptr::null_mut();
+        let hr_reg = register_task(
+            folder.0,
+            name_bstr.ptr,
+            xml_bstr.ptr,
+            TASK_CREATE_OR_UPDATE,
+            ComVariant::from_bstr(sid_bstr.ptr),
+            ComVariant::empty(),
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            ComVariant::empty(),
+            &mut reg_task_raw,
+        );
+        if hr_reg == HRESULT_ACCESS_DENIED {
+            return ComTaskRegister::AccessDenied;
+        }
+        if hr_reg < 0 {
+            return ComTaskRegister::Failed(format!(
+                "ITaskFolder::RegisterTask('{}') failed (HRESULT 0x{:08X})",
+                full_task_path, hr_reg as u32
+            ));
+        }
+        if !reg_task_raw.is_null() {
+            drop(ComObj(reg_task_raw));
+        }
+        ComTaskRegister::Registered
+    }
+}
+
 fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(2 + text.len() * 2);
     bytes.extend_from_slice(&[0xFF, 0xFE]);
@@ -958,9 +1187,31 @@ struct ByHandleFileInformation {
 
 const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
 
+#[repr(C)]
+struct FileRenameInfoPrefix {
+    replace_if_exists: u8,
+    root_directory: HANDLE,
+    file_name_length: u32,
+    first_char: u16,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::offset_of!(FileRenameInfoPrefix, first_char) == 20);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::offset_of!(FileRenameInfoPrefix, first_char) == 12);
+
+#[repr(C)]
+struct FileDispositionInfo {
+    delete_file: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<FileDispositionInfo>() == 1);
+
 type GetFileInformationByHandleFn =
     unsafe extern "system" fn(HANDLE, *mut ByHandleFileInformation) -> i32;
 type GetFinalPathNameByHandleWFn = unsafe extern "system" fn(HANDLE, *mut u16, u32, u32) -> u32;
+type SetFileInformationByHandleFn =
+    unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
 type ShGetKnownFolderPathFn =
     unsafe extern "system" fn(*const Guid, u32, HANDLE, *mut *mut u16) -> i32;
 type CoTaskMemFreeFn = unsafe extern "system" fn(*mut c_void);
@@ -969,6 +1220,7 @@ struct Kernel32FileApi {
     _module: usize,
     get_file_info: GetFileInformationByHandleFn,
     get_final_path: GetFinalPathNameByHandleWFn,
+    set_file_info: SetFileInformationByHandleFn,
 }
 
 static KERNEL32_FILE_API: OnceLock<Option<Kernel32FileApi>> = OnceLock::new();
@@ -991,6 +1243,12 @@ fn load_kernel32_file_api() -> Option<&'static Kernel32FileApi> {
                 FreeLibrary(k32);
                 return None;
             };
+            let Some(p_set) =
+                GetProcAddress(k32, c"SetFileInformationByHandle".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(k32);
+                return None;
+            };
             Some(Kernel32FileApi {
                 _module: k32 as usize,
                 get_file_info: std::mem::transmute::<
@@ -1001,6 +1259,10 @@ fn load_kernel32_file_api() -> Option<&'static Kernel32FileApi> {
                     unsafe extern "system" fn() -> isize,
                     GetFinalPathNameByHandleWFn,
                 >(p_final),
+                set_file_info: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    SetFileInformationByHandleFn,
+                >(p_set),
             })
         })
         .as_ref()
@@ -1042,12 +1304,51 @@ fn query_handle_final_path(handle: HANDLE) -> io::Result<String> {
     Ok(String::from_utf16_lossy(&buf[..final_len]))
 }
 
-const SHELL_FOLDERS_SUBKEY: &str =
-    r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
+const USER_SHELL_FOLDERS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+const HKLM_PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
-/// 通过 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 获取系统权威的 LocalAppData 路径；
+/// 仅用系统级 `HKLM\...\ProfileList\<SID>\ProfileImagePath` 展开现代 `User Shell Folders` 中的 `%USERPROFILE%`，
+/// 绝不读取可变进程环境变量，且拒绝残留其他 `%...%` 变量或目录遍历段。
+fn expand_user_profile_token(raw: &str, hklm_profile_dir: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let profile_clean = hklm_profile_dir.trim().trim_end_matches('\\');
+    if profile_clean.is_empty() || profile_clean.contains('%') {
+        return None;
+    }
+
+    // 不区分大小写仅替换 `%USERPROFILE%`
+    let lower = trimmed.to_ascii_lowercase();
+    let needle = "%userprofile%";
+    let mut expanded = String::with_capacity(trimmed.len() + profile_clean.len());
+    let mut cursor = 0usize;
+    while let Some(rel_pos) = lower[cursor..].find(needle) {
+        let abs_pos = cursor + rel_pos;
+        expanded.push_str(&trimmed[cursor..abs_pos]);
+        expanded.push_str(profile_clean);
+        cursor = abs_pos + needle.len();
+    }
+    expanded.push_str(&trimmed[cursor..]);
+
+    if expanded.contains('%') {
+        return None;
+    }
+    let candidate = PathBuf::from(&expanded);
+    let validated = validate_clean_local_path(&candidate).ok()?;
+    let cleaned = strip_verbatim_drive_prefix(&validated);
+    if !is_trusted_local_absolute_path(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// 通过 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 获取系统权威的 LocalAppData 路径（并做可信本地路径校验）；
 /// 若在无头/低完整性会话中 `shell32.dll` 无法初始化（如 `ERROR_DLL_INIT_FAILED`），
-/// 则回退读取 `HKCU\...\Explorer\Shell Folders\Local AppData` 注册表键，全程不信任可被跨 UAC 篡改的进程环境变量。
+/// 则回退到系统所有权 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\<SID>\ProfileImagePath`
+/// 与现代 `HKCU\...\Explorer\User Shell Folders\Local AppData`（绝不使用已弃用的 `Shell Folders` 或进程环境变量）。
 fn query_known_local_app_data() -> io::Result<PathBuf> {
     let sh_res: io::Result<PathBuf> = unsafe {
         let shell32 = load_system32_library("shell32.dll");
@@ -1057,7 +1358,7 @@ fn query_known_local_app_data() -> io::Result<PathBuf> {
                     Ok(m) => m,
                     Err(e) => {
                         FreeLibrary(shell32);
-                        return query_local_app_data_from_registry().map_err(|_| e);
+                        return query_local_app_data_from_hklm_profile().map_err(|_| e);
                     }
                 };
                 struct ModGuard(HMODULE);
@@ -1110,7 +1411,18 @@ fn query_known_local_app_data() -> io::Result<PathBuf> {
                                     "SHGetKnownFolderPath(FOLDERID_LocalAppData) returned empty path",
                                 ))
                             } else {
-                                Ok(PathBuf::from(trimmed))
+                                let p = strip_verbatim_drive_prefix(Path::new(trimmed));
+                                if !is_trusted_local_absolute_path(&p) {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "SHGetKnownFolderPath(FOLDERID_LocalAppData) returned untrusted path '{}'",
+                                            p.display()
+                                        ),
+                                    ))
+                                } else {
+                                    Ok(p)
+                                }
                             }
                         }
                     }
@@ -1123,32 +1435,56 @@ fn query_known_local_app_data() -> io::Result<PathBuf> {
 
     match sh_res {
         Ok(p) => Ok(p),
-        Err(sh_err) => query_local_app_data_from_registry().map_err(|_| sh_err),
+        Err(sh_err) => query_local_app_data_from_hklm_profile().map_err(|_| sh_err),
     }
 }
 
-fn query_local_app_data_from_registry() -> io::Result<PathBuf> {
+fn query_local_app_data_from_hklm_profile() -> io::Result<PathBuf> {
+    let user_sid = current_user_sid_string()?;
     let reg = AdvapiReg::load().map_err(|e| io::Error::other(e.to_string()))?;
-    let (val, _) = reg
-        .query_string_value_with_presence(SHELL_FOLDERS_SUBKEY, "Local AppData")
+    let profile_subkey = format!(r"{HKLM_PROFILE_LIST_SUBKEY}\{user_sid}");
+    let (profile_val, _) = reg
+        .query_string_value_in_root(HKEY_LOCAL_MACHINE, &profile_subkey, "ProfileImagePath")
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let raw = val
+    let profile_raw = profile_val
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.contains('%'))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "HKCU Shell Folders\\Local AppData is missing or empty",
+                format!("HKLM ProfileList\\{user_sid}\\ProfileImagePath is missing or unexpanded"),
             )
         })?;
-    let p = PathBuf::from(&raw);
-    if !crate::transparent::windivert_ffi::is_trusted_local_absolute_path(&p) {
+    let profile_path =
+        strip_verbatim_drive_prefix(&validate_clean_local_path(Path::new(&profile_raw))?);
+    if !is_trusted_local_absolute_path(&profile_path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Untrusted Shell Folders\\Local AppData path '{}'", raw),
+            format!(
+                "Untrusted HKLM ProfileImagePath '{}'",
+                profile_path.display()
+            ),
         ));
     }
-    Ok(p)
+
+    if let Ok((Some(usf_raw), _)) =
+        reg.query_string_value_with_presence(USER_SHELL_FOLDERS_SUBKEY, "Local AppData")
+        && let Some(expanded) = expand_user_profile_token(&usf_raw, &profile_path.to_string_lossy())
+    {
+        return Ok(expanded);
+    }
+
+    let fallback = profile_path.join("AppData").join("Local");
+    if !is_trusted_local_absolute_path(&fallback) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Untrusted derived LocalAppData path '{}'",
+                fallback.display()
+            ),
+        ));
+    }
+    Ok(fallback)
 }
 
 fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
@@ -1537,18 +1873,7 @@ fn resolve_flowx_log_dir(data_dir_override: Option<&Path>) -> io::Result<PathBuf
         return ensure_safe_dir_under(&cleaned, &["FlowX", "logs"]);
     }
 
-    let local_root = match query_known_local_app_data() {
-        Ok(p) => p,
-        Err(known_err) => {
-            if let Ok(profile) = std::env::var("USERPROFILE")
-                && !profile.trim().is_empty()
-            {
-                PathBuf::from(profile.trim()).join("AppData").join("Local")
-            } else {
-                return Err(known_err);
-            }
-        }
-    };
+    let local_root = query_known_local_app_data()?;
     ensure_safe_dir_under(&local_root, &["FlowX", "logs"])
 }
 
@@ -1662,6 +1987,29 @@ impl AutostartBackend for WindowsAutostartBackend {
             AutostartError::BackendFailed(format!("Failed to resolve current user SID: {e}"))
         })?;
         let xml = build_scheduled_task_xml(target, &user_sid);
+
+        // 优先走 Task Scheduler 2.0 COM ITaskFolder::RegisterTask 直接在内存中传入 XML，
+        // 零临时文件落盘；仅当 COM 组件自身不可用时才回退到 schtasks /Create /XML。
+        match register_task_via_com(AUTOSTART_TASK_NAME, &xml, &user_sid) {
+            ComTaskRegister::Registered => return Ok(()),
+            ComTaskRegister::AccessDenied => {
+                return Err(AutostartError::RequiresAdmin(
+                    "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                        .to_string(),
+                ));
+            }
+            ComTaskRegister::Failed(msg) => {
+                if !is_process_elevated() {
+                    return Err(AutostartError::RequiresAdmin(
+                        "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                            .to_string(),
+                    ));
+                }
+                return Err(AutostartError::BackendFailed(msg));
+            }
+            ComTaskRegister::ComUnavailable(_) => {}
+        }
+
         let xml_bytes = encode_utf16le_with_bom(&xml);
 
         let dir = trusted_flowx_data_dir().map_err(|e| {
@@ -2171,51 +2519,220 @@ pub fn spawn_background_worker(raw_args: &[String]) -> io::Result<()> {
     wait_for_background_handshake(&listener, pi.hProcess, &token, timeout)
 }
 
-/// 两阶段安全轮转日志：先将 `flowx.log` 移至临时名，再安全替换 `flowx.log.prev`；
+fn is_security_policy_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none()
+}
+
+/// 以 `FILE_FLAG_OPEN_REPARSE_POINT` + `DELETE | FILE_READ_ATTRIBUTES` 打开文件句柄，
+/// 在执行重命名或删除前先基于同一内核句柄原子校验：非重解析点、非目录、且最终路径严格位于已验父目录之下。
+fn open_verified_delete_handle(
+    path: &Path,
+    expected_parent_final: &str,
+) -> io::Result<std::fs::File> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid UTF-8 file name in '{}'", path.display()),
+            )
+        })?;
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE_ACCESS | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let handle = file.as_raw_handle() as HANDLE;
+    let info = query_handle_file_info(handle)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing handle operation on Windows reparse point '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing file handle operation on directory '{}'",
+                path.display()
+            ),
+        ));
+    }
+    let actual_final = query_handle_final_path(handle)?;
+    let expected_final = format!(
+        "{}\\{}",
+        expected_parent_final.trim_end_matches('\\'),
+        file_name
+    );
+    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "File handle final path '{}' escaped expected directory '{}'",
+                actual_final, expected_final
+            ),
+        ));
+    }
+    Ok(file)
+}
+
+/// 基于已校验文件句柄执行同目录无替换重命名（`SetFileInformationByHandle(FileRenameInfo)`），
+/// 消除 `std::fs::rename` 在校验与重命名之间的路径 TOCTOU。
+fn rename_verified_file_by_handle(
+    src: &Path,
+    expected_parent_final: &str,
+    new_file_name: &str,
+) -> io::Result<()> {
+    if new_file_name.is_empty()
+        || new_file_name == "."
+        || new_file_name == ".."
+        || new_file_name.contains('\\')
+        || new_file_name.contains('/')
+        || new_file_name.contains(':')
+        || new_file_name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid target file name '{new_file_name}'"),
+        ));
+    }
+    let file = open_verified_delete_handle(src, expected_parent_final)?;
+    let api = load_kernel32_file_api()
+        .ok_or_else(|| io::Error::other("kernel32.dll SetFileInformationByHandle unavailable"))?;
+
+    let full_target = format!(
+        "{}\\{}",
+        expected_parent_final.trim_end_matches('\\'),
+        new_file_name
+    );
+    let name_wide: Vec<u16> = full_target.encode_utf16().collect();
+    let name_byte_len = u32::try_from(name_wide.len().saturating_mul(2))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target file name too long"))?;
+    let name_offset = std::mem::offset_of!(FileRenameInfoPrefix, first_char);
+    let total_bytes = name_offset + (name_wide.len() + 1) * 2;
+    let mut words = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
+    let buf_bytes = words.as_mut_ptr().cast::<u8>();
+    unsafe {
+        let prefix = buf_bytes.cast::<FileRenameInfoPrefix>();
+        (*prefix).replace_if_exists = 0;
+        (*prefix).root_directory = std::ptr::null_mut();
+        (*prefix).file_name_length = name_byte_len;
+        let dst_u16 = buf_bytes.add(name_offset).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name_wide.as_ptr(), dst_u16, name_wide.len());
+        *dst_u16.add(name_wide.len()) = 0;
+        let ok = (api.set_file_info)(
+            file.as_raw_handle() as HANDLE,
+            FILE_RENAME_INFO_CLASS,
+            buf_bytes.cast::<c_void>(),
+            total_bytes as u32,
+        );
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// 基于已校验文件句柄标记删除（`SetFileInformationByHandle(FileDispositionInfo)`），
+/// 消除 `std::fs::remove_file` 的路径 TOCTOU 且永不跟随重解析点删除外部文件。
+fn delete_verified_file_by_handle(path: &Path, expected_parent_final: &str) -> io::Result<()> {
+    let file = open_verified_delete_handle(path, expected_parent_final)?;
+    let api = load_kernel32_file_api()
+        .ok_or_else(|| io::Error::other("kernel32.dll SetFileInformationByHandle unavailable"))?;
+    let disp = FileDispositionInfo { delete_file: 1 };
+    let ok = unsafe {
+        (api.set_file_info)(
+            file.as_raw_handle() as HANDLE,
+            FILE_DISPOSITION_INFO_CLASS,
+            (&disp as *const FileDispositionInfo).cast::<c_void>(),
+            std::mem::size_of::<FileDispositionInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 两阶段安全轮转日志：全流程基于句柄级 `SetFileInformationByHandle` 重命名/删除，
+/// 先将 `flowx.log` 移至临时名，再安全替换 `flowx.log.prev`；
 /// 若外部日志查看器无 `FILE_SHARE_DELETE` 锁住 `flowx.log` 或 `flowx.log.prev`，绝不提前破坏已有 `.prev` 历史日志。
 fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> {
     ensure_no_reparse_ancestors(log_path)?;
     ensure_no_reparse_ancestors(prev_path)?;
-    if let Some(parent) = log_path.parent() {
-        let _ = verify_dir_handle_final_path(parent)?;
-    }
-    if !log_path.exists() {
-        return Ok(false);
+    let parent = log_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Log path '{}' has no parent directory", log_path.display()),
+        )
+    })?;
+    let parent_final = verify_dir_handle_final_path(parent)?;
+    let log_name = log_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid log file name"))?;
+    let prev_name = prev_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid prev log file name"))?;
+
+    let staged_name = "flowx.log.rotating";
+    let bak_name = "flowx.log.prev.bak";
+    let staged_path = log_path.with_file_name(staged_name);
+    let bak_path = log_path.with_file_name(bak_name);
+
+    for stale in [&staged_path, &bak_path] {
+        match delete_verified_file_by_handle(stale, &parent_final) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if is_security_policy_err(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        }
     }
 
-    let staged_path = log_path.with_file_name("flowx.log.rotating");
-    let bak_path = log_path.with_file_name("flowx.log.prev.bak");
-    ensure_not_reparse_point(&staged_path)?;
-    ensure_not_reparse_point(&bak_path)?;
-    let _ = std::fs::remove_file(&staged_path);
-    let _ = std::fs::remove_file(&bak_path);
-
-    // 阶段 1：先独占移走当前 flowx.log；若因查看器占用失败则直接返回，完全不碰 .prev
-    if std::fs::rename(log_path, &staged_path).is_err() {
-        return Ok(false);
+    // 阶段 1：通过已验证句柄独占移走当前 flowx.log；若因查看器占用失败则直接返回，完全不碰 .prev
+    match rename_verified_file_by_handle(log_path, &parent_final, staged_name) {
+        Ok(()) => {}
+        Err(e) if is_security_policy_err(&e) => return Err(e),
+        Err(_) => return Ok(false),
     }
 
     // 阶段 2：将已有 .prev 移到 .prev.bak，再把 staged 升级为 .prev；任何一步失败均无损回滚
-    let moved_prev = if prev_path.exists() {
-        if std::fs::rename(prev_path, &bak_path).is_err() {
-            let _ = std::fs::rename(&staged_path, log_path);
+    let moved_prev = match rename_verified_file_by_handle(prev_path, &parent_final, bak_name) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) if is_security_policy_err(&e) => {
+            let _ = rename_verified_file_by_handle(&staged_path, &parent_final, log_name);
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = rename_verified_file_by_handle(&staged_path, &parent_final, log_name);
             return Ok(false);
         }
-        true
-    } else {
-        false
     };
 
-    if std::fs::rename(&staged_path, prev_path).is_err() {
+    if let Err(e) = rename_verified_file_by_handle(&staged_path, &parent_final, prev_name) {
         if moved_prev {
-            let _ = std::fs::rename(&bak_path, prev_path);
+            let _ = rename_verified_file_by_handle(&bak_path, &parent_final, prev_name);
         }
-        let _ = std::fs::rename(&staged_path, log_path);
+        let _ = rename_verified_file_by_handle(&staged_path, &parent_final, log_name);
+        if is_security_policy_err(&e) {
+            return Err(e);
+        }
         return Ok(false);
     }
 
     if moved_prev {
-        let _ = std::fs::remove_file(&bak_path);
+        let _ = delete_verified_file_by_handle(&bak_path, &parent_final);
     }
     Ok(true)
 }
@@ -3772,5 +4289,92 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         drop(guard);
+    }
+
+    #[test]
+    fn test_p2_2_hklm_profile_fallback_and_handle_rename_delete() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // 1. expand_user_profile_token 仅允许使用 HKLM ProfileImagePath 展开 %USERPROFILE%，拒绝其余环境变量/UNC/遍历
+        assert_eq!(
+            expand_user_profile_token(r"%USERPROFILE%\AppData\Local", r"C:\Users\Alice"),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local"))
+        );
+        assert_eq!(
+            expand_user_profile_token(r"%userprofile%\AppData\Local", r"D:\Profiles\Bob\"),
+            Some(PathBuf::from(r"D:\Profiles\Bob\AppData\Local"))
+        );
+        assert_eq!(
+            expand_user_profile_token(r"%LOCALAPPDATA%\Evil", r"C:\Users\Alice"),
+            None
+        );
+        assert_eq!(
+            expand_user_profile_token(r"%USERPROFILE%\..\Escape", r"C:\Users\Alice"),
+            None
+        );
+        assert_eq!(
+            expand_user_profile_token(r"\\attacker\share\Local", r"C:\Users\Alice"),
+            None
+        );
+
+        // 2. 真实读取系统级 HKLM ProfileList\<SID>\ProfileImagePath + User Shell Folders 回退链（绝不写注册表）
+        let hklm_local = query_local_app_data_from_hklm_profile()
+            .expect("HKLM ProfileList fallback must resolve LocalAppData");
+        assert!(
+            is_trusted_local_absolute_path(&hklm_local),
+            "HKLM-derived LocalAppData must be a trusted local absolute path: {}",
+            hklm_local.display()
+        );
+        assert!(
+            hklm_local.exists(),
+            "HKLM-derived LocalAppData should exist on current Windows user profile: {}",
+            hklm_local.display()
+        );
+
+        // 3. 基于句柄的 SetFileInformationByHandle 重命名与删除：
+        //    确保同目录无替换重命名精准落在目标目录（绝不漂移到 CWD），遇重名拒绝覆盖，且安全删除不碰目录
+        let dir = canonical_test_temp_dir("flowx_handle_ops");
+        let _guard = TempDirGuard(dir.clone());
+        let parent_final = ensure_safe_dir(&dir).unwrap();
+        let src = dir.join("orig.log");
+        let dst = dir.join("renamed.log");
+        let existing = dir.join("already.log");
+        std::fs::write(&src, b"HANDLE_RENAME_PAYLOAD\n").unwrap();
+        std::fs::write(&existing, b"DO_NOT_OVERWRITE\n").unwrap();
+
+        // ReplaceIfExists=0：目标已存在时必须拒绝覆盖
+        assert!(rename_verified_file_by_handle(&src, &parent_final, "already.log").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "DO_NOT_OVERWRITE\n"
+        );
+
+        // 重命名到新文件名（在非 CWD 目录中完成）
+        rename_verified_file_by_handle(&src, &parent_final, "renamed.log").unwrap();
+        assert!(!src.exists());
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "HANDLE_RENAME_PAYLOAD\n"
+        );
+
+        // 句柄删除普通文件成功，且对子目录拒绝
+        delete_verified_file_by_handle(&dst, &parent_final).unwrap();
+        assert!(!dst.exists());
+        let sub_dir = dir.join("sub_folder");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let dir_del_err = delete_verified_file_by_handle(&sub_dir, &parent_final).unwrap_err();
+        assert_eq!(dir_del_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(sub_dir.exists());
+
+        // 4. ComVariant::from_bstr ABI 布局校验（纯内存，不触碰任务计划程序）
+        let fake_bstr = 0x1234_5678usize as Bstr;
+        let v = ComVariant::from_bstr(fake_bstr);
+        assert_eq!(v.vt, VT_BSTR);
+        assert_eq!(v.data[0], fake_bstr as usize as u64);
     }
 }
