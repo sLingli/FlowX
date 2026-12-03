@@ -10,6 +10,7 @@ pub(super) const DEFAULT_API_ADDR: &str = "127.0.0.1:40080";
 pub enum LaunchMode {
     Serve {
         config_path: String,
+        data_dir: Option<String>,
         transparent_override: Option<bool>,
         replace_pid: Option<u32>,
         background: bool,
@@ -145,6 +146,7 @@ pub(super) fn parse_cli_invocation_with_env(
     let mut json_output = false;
     let mut show_help = false;
     let mut transparent_override: Option<bool> = None;
+    let mut data_dir: Option<String> = None;
     let mut replace_pid: Option<u32> = None;
     let mut background = false;
     let mut no_background = false;
@@ -243,6 +245,24 @@ pub(super) fn parse_cli_invocation_with_env(
             continue;
         }
         if !in_subcommand || rest.first().map(|s| s.as_str()) == Some("serve") {
+            if arg == "--data-dir" {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| anyhow!("Missing value for --data-dir"))?;
+                data_dir = Some(val.clone());
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--data-dir=") {
+                if val.trim().is_empty() {
+                    bail!("Missing value for --data-dir");
+                }
+                data_dir = Some(val.to_string());
+                i += 1;
+                continue;
+            }
             if arg == "--transparent" {
                 if transparent_override == Some(false) {
                     bail!("Conflicting flags --transparent and --no-transparent");
@@ -385,6 +405,7 @@ pub(super) fn parse_cli_invocation_with_env(
         return Ok(ParsedCliInvocation {
             mode: LaunchMode::Serve {
                 config_path: config_path.clone(),
+                data_dir,
                 transparent_override,
                 replace_pid,
                 background,
@@ -416,6 +437,7 @@ pub(super) fn parse_cli_invocation_with_env(
         return Ok(ParsedCliInvocation {
             mode: LaunchMode::Serve {
                 config_path: config_path.clone(),
+                data_dir,
                 transparent_override,
                 replace_pid,
                 background,
@@ -435,6 +457,9 @@ pub(super) fn parse_cli_invocation_with_env(
     }
 
     if !show_help {
+        if data_dir.is_some() {
+            bail!("Flag --data-dir can only be used with daemon mode (`flowx [serve]`)");
+        }
         if transparent_override.is_some() {
             bail!(
                 "Flag --transparent/--no-transparent can only be used with daemon mode (`flowx [serve]`)"
@@ -621,7 +646,10 @@ pub fn wants_json_output_with_env(args: &[String], env: &CliEnv) -> bool {
         if arg == "--json" {
             return true;
         }
-        if matches!(arg.as_str(), "--config" | "--api" | "--replace-pid") {
+        if matches!(
+            arg.as_str(),
+            "--config" | "--api" | "--replace-pid" | "--data-dir"
+        ) {
             expect_value = true;
             continue;
         }
@@ -780,7 +808,7 @@ pub fn print_help() {
 FlowX v{} — Transparent Proxy & Process Routing Engine CLI
 
 USAGE:
-  flowx [serve] [--config <flowx.xml>] [--transparent | --no-transparent] [--background]
+  flowx [serve] [--config <flowx.xml>] [--data-dir <DIR>] [--transparent | --no-transparent] [--background]
   flowx <SUBCOMMAND> [OPTIONS] [--config <flowx.xml>] [--api <127.0.0.1:40080>] [--offline] [--json]
 
 SUBCOMMANDS:

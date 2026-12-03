@@ -11,7 +11,8 @@ use crate::transparent::windivert_ffi::is_trusted_local_absolute_path;
 pub use windows::{
     AsyncLogFlusher, AsyncRotatingLogWriter, BackgroundReadyNotifier, MAX_BACKGROUND_LOG_BYTES,
     RotatingLogFile, WindowsAutostartBackend, WindowsEndSessionMonitor, open_background_log_file,
-    open_background_log_writer, spawn_background_worker,
+    open_background_log_file_in, open_background_log_writer, open_background_log_writer_in,
+    spawn_background_worker,
 };
 
 pub const AUTOSTART_RUN_VALUE_NAME: &str = "FlowX";

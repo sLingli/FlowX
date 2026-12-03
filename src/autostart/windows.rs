@@ -25,6 +25,7 @@ use super::{
     AUTOSTART_RUN_VALUE_NAME, AUTOSTART_TASK_NAME, AutostartBackend, AutostartConfigTarget,
     AutostartError, RawAutostartState, build_scheduled_task_xml,
 };
+use crate::transparent::windivert_ffi::is_trusted_local_absolute_path;
 use crate::transparent::{
     current_user_sid_string, is_low_integrity_process, is_process_elevated, load_system32_library,
     quote_windows_arg, resolve_system32_executable,
@@ -1413,23 +1414,127 @@ fn open_safe_file(path: &Path, mode: OpenSafeFileMode) -> io::Result<std::fs::Fi
     Ok(file)
 }
 
-/// 高权限路径（计划任务临时 XML）：始终走 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)`，绝不信任进程环境变量
-fn trusted_flowx_data_dir() -> io::Result<PathBuf> {
-    let base = query_known_local_app_data()?.join("FlowX");
-    ensure_no_reparse_ancestors(&base)?;
-    Ok(base)
+fn strip_verbatim_drive_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\")
+        .filter(|rest| {
+            let b = rest.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
-/// 后台日志数据目录：生产/Release 版本始终通过 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 解析；
-/// 仅在 debug 构建且测试显式注入 `FLOWX_TEST_DATA_DIR` 时允许隔离重定向，防止测试污染宿主真实日志目录。
-fn user_flowx_data_dir() -> io::Result<PathBuf> {
-    #[cfg(debug_assertions)]
-    if let Ok(test_dir) = std::env::var("FLOWX_TEST_DATA_DIR")
-        && !test_dir.trim().is_empty()
-    {
-        let base = PathBuf::from(test_dir.trim()).join("FlowX");
-        ensure_no_reparse_ancestors(&base)?;
-        return Ok(base);
+fn canonicalize_strip_verbatim(path: &Path) -> io::Result<PathBuf> {
+    let canon = std::fs::canonicalize(path)?;
+    let cleaned = strip_verbatim_drive_prefix(&canon);
+    if !is_trusted_local_absolute_path(&cleaned) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing untrusted canonical local path '{}'",
+                cleaned.display()
+            ),
+        ));
+    }
+    Ok(cleaned)
+}
+
+/// 在可信基础目录（如 OS 解析的 `FOLDERID_LocalAppData` 或已验 `--data-dir`）之下安全逐级建目录：
+/// 先将基础目录规范化到真实本地卷路径（兼容企业环境重定向 `C:\Users` 联接），
+/// 再严格禁止基础目录之下的每一级子段（如 `FlowX`、`logs`）出现目录联接/符号链接或路径逃逸。
+fn ensure_safe_dir_under(trusted_base: &Path, rel_components: &[&str]) -> io::Result<PathBuf> {
+    let base_canon = canonicalize_strip_verbatim(trusted_base)?;
+    let base_final = verify_dir_handle_final_path(&base_canon)?;
+    let mut cur = base_canon;
+    let mut expected_final = base_final.trim_end_matches('\\').to_string();
+
+    for &seg in rel_components {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains('\\')
+            || seg.contains('/')
+            || seg.contains(':')
+            || seg.chars().any(char::is_control)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid relative directory segment '{seg}'"),
+            ));
+        }
+        cur.push(seg);
+        expected_final.push('\\');
+        expected_final.push_str(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Refusing to traverse Windows reparse point / symlink '{}'",
+                            cur.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Expected directory at '{}'", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(ce) => return Err(ce),
+                }
+                ensure_not_reparse_point(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let actual_final = verify_dir_handle_final_path(&cur)?;
+    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Resolved directory '{}' escaped expected path '{}'",
+                actual_final, expected_final
+            ),
+        ));
+    }
+    Ok(cur)
+}
+
+/// 高权限路径（计划任务 XML 等数据目录）：始终从 OS KnownFolder 解析并规范化可信根，
+/// 仅严格禁止 `FlowX` 及其子级存在目录联接/符号链接，同时兼容企业重定向的 `C:\Users`。
+fn trusted_flowx_data_dir() -> io::Result<PathBuf> {
+    let local_root = query_known_local_app_data()?;
+    ensure_safe_dir_under(&local_root, &["FlowX"])
+}
+
+/// 后台日志目录解析：
+/// - 显式传入 `--data-dir <DIR>` 时（Debug 与 Release 均生效，绝不读取环境隐式开关）：
+///   校验路径为无 `.`/`..` 的本地可信路径、拒绝重解析点，并定位到 `<DIR>\FlowX\logs`；
+/// - 未指定 `--data-dir` 时：通过 OS `FOLDERID_LocalAppData` 解析并规范化可信根，再严格校验 `FlowX\logs`。
+fn resolve_flowx_log_dir(data_dir_override: Option<&Path>) -> io::Result<PathBuf> {
+    if let Some(custom) = data_dir_override {
+        let abs = validate_clean_local_path(custom)?;
+        let cleaned = strip_verbatim_drive_prefix(&abs);
+        if !is_trusted_local_absolute_path(&cleaned) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing untrusted --data-dir path '{}' (must be a local Windows disk path without UNC, traversal, or control characters)",
+                    cleaned.display()
+                ),
+            ));
+        }
+        ensure_safe_dir(&cleaned)?;
+        return ensure_safe_dir_under(&cleaned, &["FlowX", "logs"]);
     }
 
     let local_root = match query_known_local_app_data() {
@@ -1444,9 +1549,7 @@ fn user_flowx_data_dir() -> io::Result<PathBuf> {
             }
         }
     };
-    let base = local_root.join("FlowX");
-    ensure_no_reparse_ancestors(&base)?;
-    Ok(base)
+    ensure_safe_dir_under(&local_root, &["FlowX", "logs"])
 }
 
 pub struct WindowsAutostartBackend;
@@ -1952,7 +2055,7 @@ pub(crate) fn build_background_worker_args(raw_args: &[String]) -> (Vec<String>,
             trailing_after_dd.extend(raw_args[idx + 1..].iter().cloned());
             break;
         }
-        if arg == "--config" {
+        if arg == "--config" || arg == "--data-dir" {
             child_args.push(arg.clone());
             if let Some(val) = raw_args.get(idx + 1) {
                 child_args.push(val.clone());
@@ -2431,14 +2534,28 @@ impl Drop for AsyncRotatingLogWriter {
 
 /// 为后台静默模式打开同步有界轮转日志文件（`%LOCALAPPDATA%\FlowX\logs\flowx.log`，单文件上限 16 MiB 并保留一份 `flowx.log.prev`）
 pub fn open_background_log_file() -> io::Result<(RotatingLogFile, PathBuf)> {
-    let log_dir = user_flowx_data_dir()?.join("logs");
+    open_background_log_file_in(None)
+}
+
+/// 在指定数据根目录（或默认 `LocalAppData`）下打开后台同步有界轮转日志文件
+pub fn open_background_log_file_in(
+    data_dir_override: Option<&Path>,
+) -> io::Result<(RotatingLogFile, PathBuf)> {
+    let log_dir = resolve_flowx_log_dir(data_dir_override)?;
     RotatingLogFile::open_in_dir(&log_dir, MAX_BACKGROUND_LOG_BYTES)
 }
 
 /// 为后台静默模式打开异步非阻塞有界轮转日志写入器（独立写线程 + 有界通道，不阻塞 Tokio / WinDivert）
 pub fn open_background_log_writer() -> io::Result<(AsyncRotatingLogWriter, AsyncLogFlusher, PathBuf)>
 {
-    let log_dir = user_flowx_data_dir()?.join("logs");
+    open_background_log_writer_in(None)
+}
+
+/// 在指定数据根目录（或默认 `LocalAppData`）下打开异步非阻塞有界轮转日志写入器
+pub fn open_background_log_writer_in(
+    data_dir_override: Option<&Path>,
+) -> io::Result<(AsyncRotatingLogWriter, AsyncLogFlusher, PathBuf)> {
+    let log_dir = resolve_flowx_log_dir(data_dir_override)?;
     AsyncRotatingLogWriter::open_in_dir(&log_dir, MAX_BACKGROUND_LOG_BYTES)
 }
 
@@ -2961,6 +3078,24 @@ impl Drop for WindowsEndSessionMonitor {
 mod tests {
     use super::*;
 
+    /// 在规范化后的可写 `target` 目录下生成无重解析点祖先的临时测试目录：
+    /// 先解析 `CARGO_TARGET_DIR` / `current_dir()/target` 并规范化（消解如 `proxiferx -> FlowX` 联接），
+    /// 既兼容低完整性沙盒写权限，又避免外层工作区联接抢先触发祖先重解析点拦截。
+    fn canonical_test_temp_dir(prefix: &str) -> PathBuf {
+        let raw_base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"));
+        let _ = std::fs::create_dir_all(&raw_base);
+        let base = canonicalize_strip_verbatim(&raw_base)
+            .or_else(|_| canonicalize_strip_verbatim(&std::env::temp_dir()))
+            .expect("canonicalize writable test base dir");
+        base.join(format!(
+            "{prefix}_{}_{}",
+            std::process::id(),
+            next_background_ready_token()
+        ))
+    }
+
     #[test]
     fn test_decode_windows_xml_utf16le_and_utf8_and_access_denied() {
         let sample = r#"<?xml version="1.0" encoding="UTF-16"?><Task><Actions><Exec><Command>C:\FlowX\flowx.exe</Command></Exec></Actions></Task>"#;
@@ -3071,14 +3206,7 @@ mod tests {
             }
         }
 
-        let dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "flowx_rotlog_test_{}_{}",
-                std::process::id(),
-                next_background_ready_token()
-            ));
+        let dir = canonical_test_temp_dir("flowx_rotlog_test");
         let _dir_guard = TempDirGuard(dir.clone());
 
         // 1. 有界轮转日志：单文件上限 128 字节，多次写入后 flowx.log 始终有界且滚存 flowx.log.prev
@@ -3177,15 +3305,21 @@ mod tests {
         ]);
         assert_eq!(dd_bare, vec!["--background-worker"]);
 
+        // `--data-dir --background` 的路径值不得被误改写为 `--background-worker`
+        let (dd_data_args, _) = build_background_worker_args(&[
+            r"C:\FlowX\flowx.exe".to_string(),
+            "serve".to_string(),
+            "--data-dir".to_string(),
+            "--background".to_string(),
+            "--background".to_string(),
+        ]);
+        assert_eq!(
+            dd_data_args,
+            vec!["serve", "--data-dir", "--background", "--background-worker"]
+        );
+
         // 2. 外部查看器不带 FILE_SHARE_DELETE 锁住 flowx.log 时，轮转必须跳过且完整保留 flowx.log.prev
-        let lock_dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "flowx_rotlock_test_{}_{}",
-                std::process::id(),
-                next_background_ready_token()
-            ));
+        let lock_dir = canonical_test_temp_dir("flowx_rotlock_test");
         let _lock_guard = TempDirGuard(lock_dir.clone());
         ensure_safe_dir(&lock_dir).unwrap();
         let log_path = lock_dir.join("flowx.log");
@@ -3219,14 +3353,7 @@ mod tests {
         );
 
         // 3. 异步非阻塞日志写入器：多线程并发写、有界轮转、显式刷盘与 Drop 排空
-        let async_dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "flowx_asynclog_test_{}_{}",
-                std::process::id(),
-                next_background_ready_token()
-            ));
+        let async_dir = canonical_test_temp_dir("flowx_asynclog_test");
         let _async_guard = TempDirGuard(async_dir.clone());
         let (writer, flusher, async_log_path) =
             AsyncRotatingLogWriter::open_in_dir(&async_dir, 160).unwrap();
@@ -3247,14 +3374,7 @@ mod tests {
         assert!(prev_len > 0 && prev_len <= 160, "prev_len={prev_len}");
 
         // 4. 逆序 Drop：当 AsyncLogFlusher 晚于 AsyncRotatingLogWriter 释放时，Drop 必须立刻排空并退出而绝不死锁
-        let rev_dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "flowx_asynclog_revdrop_{}_{}",
-                std::process::id(),
-                next_background_ready_token()
-            ));
+        let rev_dir = canonical_test_temp_dir("flowx_asynclog_revdrop");
         let _rev_guard = TempDirGuard(rev_dir.clone());
         let (rev_writer, rev_flusher, rev_log_path) =
             AsyncRotatingLogWriter::open_in_dir(&rev_dir, 4096).unwrap();
@@ -3281,14 +3401,7 @@ mod tests {
 
         // 5. 运行期轮转遇外部查看器占锁（允许读/写共享但不允许删除共享）：
         //    严禁 truncate(true) 清零未归档的当前 flowx.log，应降级追加并在解锁且冷却期满后正常归档至 .prev
-        let nt_dir = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "flowx_rot_notrunc_{}_{}",
-                std::process::id(),
-                next_background_ready_token()
-            ));
+        let nt_dir = canonical_test_temp_dir("flowx_rot_notrunc");
         let _nt_guard = TempDirGuard(nt_dir.clone());
         let (mut rot_file, nt_log_path) =
             RotatingLogFile::open_in_dir_with_backoff(&nt_dir, 64, Duration::from_millis(20))
@@ -3358,52 +3471,57 @@ mod tests {
         // 2. 真实 Windows 目录联接（mklink /J，无需管理员权限）：
         //    无论是直接目标目录还是祖先目录存在重解析点，均必须拒绝并返回 PermissionDenied 且绝不写入真实目标
         struct JunctionTestGuard {
-            junction: PathBuf,
+            junctions: Vec<PathBuf>,
             root: PathBuf,
         }
         impl Drop for JunctionTestGuard {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir(&self.junction);
+                for j in self.junctions.iter().rev() {
+                    let _ = std::fs::remove_dir(j);
+                }
                 let _ = std::fs::remove_dir_all(&self.root);
             }
         }
 
-        let root = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "flowx_reparse_test_{}_{}",
-                std::process::id(),
-                next_background_ready_token()
-            ));
+        let root = canonical_test_temp_dir("flowx_reparse_test");
         let real_target = root.join("real_target");
         let junction = root.join("evil_junction");
         std::fs::create_dir_all(&real_target).unwrap();
-        let _guard = JunctionTestGuard {
-            junction: junction.clone(),
+        let mut guard = JunctionTestGuard {
+            junctions: vec![junction.clone()],
             root: root.clone(),
         };
 
-        let cmd_exe = resolve_system32_executable("cmd.exe").expect("cmd.exe in System32");
-        let status = Command::new(cmd_exe)
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &junction.to_string_lossy(),
-                &real_target.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .expect("spawn cmd mklink /J");
-        assert!(status.success(), "mklink /J should succeed on NTFS");
+        // 先断言测试根目录本身无外层联接干扰，确保下文 PermissionDenied 确实命中 evil_junction
+        ensure_safe_dir(&root).expect("canonical temp root must have no reparse ancestors");
 
-        // 直接打开联接目录必须拒绝
+        let cmd_exe = resolve_system32_executable("cmd.exe").expect("cmd.exe in System32");
+        let mklink_j = |link: &Path, target: &Path| {
+            let status = Command::new(&cmd_exe)
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .expect("spawn cmd mklink /J");
+            assert!(status.success(), "mklink /J should succeed on NTFS");
+        };
+        mklink_j(&junction, &real_target);
+
+        // 直接打开联接目录必须拒绝，且报错必须命中 evil_junction 本身
         let direct_err = ensure_safe_dir(&junction).unwrap_err();
         assert_eq!(direct_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            direct_err.to_string().contains("evil_junction"),
+            "direct rejection must cite evil_junction, got: {direct_err}"
+        );
 
         // 祖先链含联接目录（evil_junction\nested\logs）必须逐级拦截且不得在 real_target 下建出任何文件
         let nested_logs = junction.join("nested").join("logs");
@@ -3411,6 +3529,10 @@ mod tests {
             .err()
             .expect("opening rotating log through junction ancestor must fail");
         assert_eq!(ancestor_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            ancestor_err.to_string().contains("evil_junction"),
+            "ancestor rejection must cite evil_junction, got: {ancestor_err}"
+        );
         assert!(
             !real_target.join("nested").exists(),
             "reparse-point rejection must occur before creating subdirectories inside target"
@@ -3436,5 +3558,51 @@ mod tests {
             !victim_logs.join("flowx.log").exists(),
             "traversal bypass must never create flowx.log inside victim target"
         );
+
+        // 3. ensure_safe_dir_under：若 OS 可信根（模拟企业重定向 C:\Users\...\LocalAppData）位于联接之下，
+        //    应规范化到真实本地卷并允许正常建立 FlowX\logs，但仍严格禁止 FlowX 子目录本身为联接
+        let scoped_logs = ensure_safe_dir_under(&junction, &["FlowX", "logs"])
+            .expect("trusted redirected base must resolve canonically and create FlowX\\logs");
+        assert_eq!(scoped_logs, real_target.join("FlowX").join("logs"));
+
+        let evil_inner_target = root.join("evil_inner_target");
+        std::fs::create_dir_all(&evil_inner_target).unwrap();
+        let redirected_base2 = root.join("redirected_base2");
+        let real_base2 = root.join("real_base2");
+        std::fs::create_dir_all(&real_base2).unwrap();
+        mklink_j(&redirected_base2, &real_base2);
+        guard.junctions.push(redirected_base2.clone());
+        let inner_flowx_junction = real_base2.join("FlowX");
+        mklink_j(&inner_flowx_junction, &evil_inner_target);
+        guard.junctions.push(inner_flowx_junction);
+
+        let inner_err = ensure_safe_dir_under(&redirected_base2, &["FlowX", "logs"]).unwrap_err();
+        assert_eq!(inner_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            !evil_inner_target.join("logs").exists(),
+            "inner FlowX junction must be rejected even under a canonicalized base"
+        );
+
+        // 4. --data-dir 显式目录解析（Debug/Release 一致）：合法本地目录通过，UNC/遍历/联接均拒绝
+        let custom_data = root.join("custom_data");
+        let custom_logs = resolve_flowx_log_dir(Some(&custom_data)).unwrap();
+        assert_eq!(custom_logs, custom_data.join("FlowX").join("logs"));
+        assert_eq!(
+            resolve_flowx_log_dir(Some(Path::new(r"\\attacker\share")))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            resolve_flowx_log_dir(Some(&junction)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            resolve_flowx_log_dir(Some(&traversal_bypass))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        drop(guard);
     }
 }

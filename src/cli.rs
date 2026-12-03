@@ -263,6 +263,7 @@ mod tests {
             serve.mode,
             LaunchMode::Serve {
                 config_path: "env-custom.xml".into(),
+                data_dir: None,
                 transparent_override: None,
                 replace_pid: None,
                 background: false,
@@ -294,6 +295,7 @@ mod tests {
             resolve_launch_mode(&["flowx".into(), "--config".into(), "custom.xml".into()]).unwrap(),
             LaunchMode::Serve {
                 config_path: "custom.xml".into(),
+                data_dir: None,
                 transparent_override: None,
                 replace_pid: None,
                 background: false,
@@ -305,6 +307,7 @@ mod tests {
                 .unwrap(),
             LaunchMode::Serve {
                 config_path: "custom.xml".into(),
+                data_dir: None,
                 transparent_override: None,
                 replace_pid: None,
                 background: false,
@@ -321,6 +324,7 @@ mod tests {
             .unwrap(),
             LaunchMode::Serve {
                 config_path: "flowx.xml".into(),
+                data_dir: None,
                 transparent_override: Some(true),
                 replace_pid: Some(4321),
                 background: false,
@@ -334,10 +338,13 @@ mod tests {
                 "--no-transparent".into(),
                 "--replace-pid=777".into(),
                 "--background".into(),
+                "--data-dir".into(),
+                r"C:\FlowXData".into(),
             ])
             .unwrap(),
             LaunchMode::Serve {
                 config_path: "flowx.xml".into(),
+                data_dir: Some(r"C:\FlowXData".into()),
                 transparent_override: Some(false),
                 replace_pid: Some(777),
                 background: true,
@@ -350,16 +357,38 @@ mod tests {
                 "--background-worker".into(),
                 "--config".into(),
                 "bg.xml".into(),
+                "--data-dir=D:\\LogsBase".into(),
             ])
             .unwrap(),
             LaunchMode::Serve {
                 config_path: "bg.xml".into(),
+                data_dir: Some(r"D:\LogsBase".into()),
                 transparent_override: None,
                 replace_pid: None,
                 background: false,
                 background_worker: true,
             }
         );
+        assert!(resolve_launch_mode(&["flowx".into(), "--data-dir".into()]).is_err());
+        assert!(resolve_launch_mode(&["flowx".into(), "--data-dir=".into()]).is_err());
+        assert!(
+            parse_global_opts(&[
+                "flowx".into(),
+                "--data-dir".into(),
+                r"C:\FlowXData".into(),
+                "status".into()
+            ])
+            .is_err()
+        );
+        assert!(!wants_json_output_with_env(
+            &[
+                "flowx".into(),
+                "--data-dir".into(),
+                "--json".into(),
+                "serve".into(),
+            ],
+            &CliEnv::clean()
+        ));
         assert!(
             resolve_launch_mode(&[
                 "flowx".into(),

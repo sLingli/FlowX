@@ -87,29 +87,37 @@ mod entry {
     pub(super) async fn run() -> anyhow::Result<()> {
         let raw_args: Vec<String> = std::env::args().collect();
         let wants_json = cli::wants_json_output(&raw_args);
-        let (config_path, transparent_override, replace_pid, background, background_worker) =
-            match cli::resolve_launch_mode(&raw_args) {
-                Ok(cli::LaunchMode::Serve {
-                    config_path,
-                    transparent_override,
-                    replace_pid,
-                    background,
-                    background_worker,
-                }) => (
-                    config_path,
-                    transparent_override,
-                    replace_pid,
-                    background,
-                    background_worker,
-                ),
-                Ok(cli::LaunchMode::Cli) => {
-                    if let Err(err) = cli::run_cli(&raw_args).await {
-                        cli::emit_cli_error_and_exit(&err, wants_json);
-                    }
-                    return Ok(());
+        let (
+            config_path,
+            data_dir,
+            transparent_override,
+            replace_pid,
+            background,
+            background_worker,
+        ) = match cli::resolve_launch_mode(&raw_args) {
+            Ok(cli::LaunchMode::Serve {
+                config_path,
+                data_dir,
+                transparent_override,
+                replace_pid,
+                background,
+                background_worker,
+            }) => (
+                config_path,
+                data_dir,
+                transparent_override,
+                replace_pid,
+                background,
+                background_worker,
+            ),
+            Ok(cli::LaunchMode::Cli) => {
+                if let Err(err) = cli::run_cli(&raw_args).await {
+                    cli::emit_cli_error_and_exit(&err, wants_json);
                 }
-                Err(err) => cli::emit_cli_error_and_exit(&err, wants_json),
-            };
+                return Ok(());
+            }
+            Err(err) => cli::emit_cli_error_and_exit(&err, wants_json),
+        };
 
         if background && !background_worker {
             flowx::autostart::spawn_background_worker(&raw_args)
@@ -124,6 +132,7 @@ mod entry {
         };
         let res = run_serve(
             config_path,
+            data_dir,
             transparent_override,
             replace_pid,
             background_worker,
@@ -140,6 +149,7 @@ mod entry {
 
     async fn run_serve(
         config_path: String,
+        data_dir: Option<String>,
         transparent_override: Option<bool>,
         replace_pid: Option<u32>,
         background_worker: bool,
@@ -256,7 +266,8 @@ mod entry {
         let mut background_log_path: Option<String> = None;
         let mut bg_log_flusher: Option<flowx::autostart::AsyncLogFlusher> = None;
         if background_worker {
-            match flowx::autostart::open_background_log_writer() {
+            let data_dir_path = data_dir.as_deref().map(std::path::Path::new);
+            match flowx::autostart::open_background_log_writer_in(data_dir_path) {
                 Ok((async_writer, flusher, log_path)) => {
                     background_log_path = Some(log_path.to_string_lossy().into_owned());
                     bg_log_flusher = Some(flusher);
@@ -266,6 +277,9 @@ mod entry {
                         .with_writer(async_writer)
                         .finish();
                     tracing::subscriber::set_global_default(subscriber)?;
+                }
+                Err(err) if data_dir_path.is_some() => {
+                    return Err(err).context("Failed to open background log file under --data-dir");
                 }
                 Err(err) => {
                     let subscriber = FmtSubscriber::builder()

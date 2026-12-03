@@ -377,7 +377,7 @@ pub(crate) fn build_elevated_relaunch_plan(
             trailing_after_dd.extend(raw_args[idx + 1..].iter().cloned());
             break;
         }
-        if arg == "--config" {
+        if arg == "--config" || arg == "--data-dir" {
             preserved.push(arg.clone());
             if let Some(val) = raw_args.get(idx + 1) {
                 preserved.push(val.clone());
@@ -729,6 +729,7 @@ mod tests {
                 .unwrap(),
             crate::cli::LaunchMode::Serve {
                 config_path: "flowx.xml".into(),
+                data_dir: None,
                 transparent_override: Some(true),
                 replace_pid: Some(7777),
                 background: true,
@@ -757,11 +758,25 @@ mod tests {
                 .unwrap(),
             crate::cli::LaunchMode::Serve {
                 config_path: "flowx.xml".into(),
+                data_dir: None,
                 transparent_override: Some(true),
                 replace_pid: Some(8888),
                 background: true,
                 background_worker: false,
             }
+        );
+
+        // `--data-dir --background` 的值不得被误当作 --background 标志，且显式 --data-dir 会完整透传
+        let dd_data_raw = vec![
+            r"C:\FlowX\flowx.exe".to_string(),
+            "serve".to_string(),
+            "--data-dir".to_string(),
+            "--background".to_string(),
+        ];
+        let (dd_data_joined, dd_data_hide) = build_elevated_relaunch_plan(&dd_data_raw, 9999, &[]);
+        assert!(!dd_data_hide);
+        assert!(
+            dd_data_joined.contains("--data-dir --background --transparent --replace-pid 9999")
         );
 
         // 当前进程 SID 解析应返回标准 Windows S-1-... 格式

@@ -1173,7 +1173,6 @@ async fn run_bin_with_job(
         "FLOWX_LOG",
         "RUST_LOG",
         "FLOWX_WINDIVERT_DLL",
-        "FLOWX_TEST_DATA_DIR",
         "LC_ALL",
         "LC_MESSAGES",
         "LANG",
@@ -2014,10 +2013,30 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         }
     }
 
-    let local_app_dir = std::env::current_dir()
-        .unwrap()
-        .join("target")
-        .join(format!("flowx_cli_bg_appdata_{}", std::process::id()));
+    let raw_target_base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap().join("target"));
+    let _ = std::fs::create_dir_all(&raw_target_base);
+    let target_root_canon = std::fs::canonicalize(&raw_target_base)
+        .or_else(|_| std::fs::canonicalize(std::env::temp_dir()))
+        .unwrap();
+    let target_root_str = target_root_canon.to_string_lossy();
+    let target_root_clean = target_root_str
+        .strip_prefix(r"\\?\")
+        .filter(|rest| {
+            let b = rest.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        })
+        .map(std::path::PathBuf::from)
+        .unwrap_or(target_root_canon);
+    let local_app_dir = target_root_clean.join(format!(
+        "flowx_cli_bg_appdata_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     let _local_app_guard = TempDirGuard(local_app_dir.clone());
     let logs_dir = local_app_dir.join("FlowX").join("logs");
     std::fs::create_dir_all(&logs_dir).unwrap();
@@ -2033,11 +2052,15 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
     let bad_cfg_str = bad_cfg_guard.as_str();
     let out_bg_bad = run_bin(
         bin,
-        &["serve", "--config", &bad_cfg_str, "--background"],
         &[
-            ("FLOWX_TEST_DATA_DIR", &local_app_str),
-            ("FLOWX_API", "://poisoned-host-env"),
+            "serve",
+            "--config",
+            &bad_cfg_str,
+            "--data-dir",
+            &local_app_str,
+            "--background",
         ],
+        &[("FLOWX_API", "://poisoned-host-env")],
     )
     .await;
     assert!(
@@ -2070,13 +2093,12 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
                 "serve",
                 "--config",
                 &valid_cfg_str,
+                "--data-dir",
+                &local_app_str,
                 "--no-transparent",
                 "--background",
             ],
-            &[
-                ("FLOWX_TEST_DATA_DIR", &local_app_str),
-                ("FLOWX_API", "://poisoned-host-env"),
-            ],
+            &[("FLOWX_API", "://poisoned-host-env")],
         )
         .await;
         assert!(
@@ -2122,13 +2144,12 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
                 "serve",
                 "--config",
                 &valid_cfg_str,
+                "--data-dir",
+                &local_app_str,
                 "--no-transparent",
                 "--background",
             ],
-            &[
-                ("FLOWX_TEST_DATA_DIR", &local_app_str),
-                ("FLOWX_API", "://poisoned-host-env"),
-            ],
+            &[("FLOWX_API", "://poisoned-host-env")],
             daemon_guard.job_handle(),
         )
         .await;
