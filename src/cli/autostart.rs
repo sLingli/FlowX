@@ -636,7 +636,18 @@ async fn probe_api_port_closed_concurrent(
     PortProbeResult::Closed
 }
 
+const FINAL_LOOPBACK_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const FINAL_REMOTE_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
 async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant) -> Result<()> {
+    wait_for_api_port_closed_inner(api_addr, deadline, true).await
+}
+
+async fn wait_for_api_port_closed_inner(
+    api_addr: &str,
+    deadline: tokio::time::Instant,
+    allow_tcp_table: bool,
+) -> Result<()> {
     let is_loopback = is_loopback_api_addr(api_addr);
     let mut probed_once = false;
     loop {
@@ -651,7 +662,7 @@ async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant
 
         // 本机回环先走 <1ms TCP 监听表确认：即使 PID 恰好在临近/跨过 deadline 时退出（!probed_once）也能
         // 无溢出完成终验；且当端口仍监听时严格按剩余 deadline 退出，绝不额外溢出 2.5s。
-        if is_loopback {
+        if allow_tcp_table && is_loopback {
             let resolve_budget = remaining.clamp(Duration::from_millis(50), Duration::from_secs(1));
             if let Some(addrs) = resolve_unique_addrs(api_addr, resolve_budget).await {
                 match check_local_tcp_listeners_closed(&addrs).await {
@@ -670,12 +681,24 @@ async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant
             }
         }
 
+        let first_probe = !probed_once;
         probed_once = true;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if !first_probe && remaining.is_zero() {
             continue;
         }
-        let attempt_timeout = Duration::from_secs(3).min(remaining);
+        // 首轮尚未完成任何有效探测（例如远端 --api、回环 TCP 表返回 None/双栈通配歧义、或首次解析耗尽预算）时，
+        // 即使剩余 deadline 已归零也必须保留一次有界并发连接终验，避免零探测直接报停机超时。
+        let attempt_timeout = if first_probe {
+            let min_final_budget = if is_loopback {
+                FINAL_LOOPBACK_FALLBACK_PROBE_TIMEOUT
+            } else {
+                FINAL_REMOTE_FALLBACK_PROBE_TIMEOUT
+            };
+            remaining.max(min_final_budget).min(Duration::from_secs(3))
+        } else {
+            Duration::from_secs(3).min(remaining)
+        };
         if probe_api_port_closed_concurrent(api_addr, attempt_timeout).await
             == PortProbeResult::Closed
         {
@@ -946,5 +969,51 @@ mod tests {
             bounded_started.elapsed()
         );
         drop(still_open);
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_api_port_closed_runs_final_fallback_probe_at_expired_deadline() {
+        // 1) 回退路径（跳过 TCP 表快查）在 deadline 已到期时，对已关闭端口仍须执行一次真实的
+        //    probe_api_port_closed_concurrent 并返回 Ok(())，绝不零探测直接报错
+        let ephemeral = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = ephemeral.local_addr().unwrap().to_string();
+        drop(ephemeral);
+
+        wait_for_api_port_closed_inner(&closed_addr, tokio::time::Instant::now(), false)
+            .await
+            .expect("expired deadline on fallback path must execute one real probe and succeed for closed port");
+
+        // 2) 回退路径在 deadline 已到期但端口仍开启时，首轮探测立刻识出 StillOpen 并迅速报超时
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_addr = open_listener.local_addr().unwrap().to_string();
+        let started = std::time::Instant::now();
+        let err = wait_for_api_port_closed_inner(&open_addr, tokio::time::Instant::now(), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not stop in time"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "StillOpen on expired fallback probe must fail promptly without hanging, elapsed={:?}",
+            started.elapsed()
+        );
+        drop(open_listener);
+
+        // 3) 真实触发 has_ambiguous_v6_wildcard：绑定 Windows 默认 IPV6_V6ONLY 的 [::]:port，
+        //    此时 127.0.0.1:port 未监听但 GetExtendedTcpTable 会因 [::]:port 返回 None 回退到并发连接探测，
+        //    在 deadline 已到期时依然能真实探测并确认 127.0.0.1:port 已关闭。
+        if let Ok(v6_wildcard) = tokio::net::TcpListener::bind("[::]:0").await {
+            let port = v6_wildcard.local_addr().unwrap().port();
+            let v4_addr = format!("127.0.0.1:{port}");
+            let v4_sock: std::net::SocketAddr = v4_addr.parse().unwrap();
+            assert_eq!(
+                check_local_tcp_listeners_closed(&[v4_sock]).await,
+                None,
+                "IPv6 wildcard [::]:{port} must mark IPv4 table check ambiguous (None)"
+            );
+            wait_for_api_port_closed(&v4_addr, tokio::time::Instant::now())
+                .await
+                .expect("ambiguous [::]:port fallback at expired deadline must still probe and confirm 127.0.0.1 closed");
+            drop(v6_wildcard);
+        }
     }
 }
