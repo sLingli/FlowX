@@ -662,7 +662,7 @@ mod tests {
             Arc::clone(&nodes),
         )
         .with_config_store(Arc::clone(&store))
-        .with_persist_timeout(Duration::from_millis(200));
+        .with_persist_timeout(Duration::from_millis(750));
         let listener = server.bind().await.unwrap();
         let api_addr = listener.local_addr().unwrap();
         let api_port = api_addr.port();
@@ -1749,11 +1749,15 @@ mod tests {
         ];
 
         for &(combo_label, lifecycle_val, watch_val) in state_combos {
+            use crate::autostart::test_support::MockAutostartBackend;
+
             let (sd_tx, _sd_rx) = watch::channel(watch_val);
             for &(method, endpoint, body) in cases {
                 let mgr = Arc::new(ConnectionManager::new());
                 let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
                 let nodes = Arc::new(RwLock::new(HashMap::new()));
+                let mock_backend: Arc<dyn AutostartBackend> =
+                    Arc::new(MockAutostartBackend::new(false, false));
                 let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let a = l.local_addr().unwrap();
                 let p = a.port();
@@ -1776,7 +1780,7 @@ mod tests {
                         Arc::new(Mutex::new(())),
                         Arc::new(Mutex::new(())),
                         Arc::new(AtomicU8::new(lifecycle_val)),
-                        None,
+                        Some(mock_backend),
                         None,
                         Duration::from_secs(1),
                         Instant::now(),
@@ -1811,12 +1815,21 @@ mod tests {
             ("/api/rules/default", r#"{"action":"Block"}"#, false),
             ("/api/autostart", r#"{"enabled":false}"#, true),
         ] {
+            use crate::autostart::test_support::MockAutostartBackend;
+
             let mgr = Arc::new(ConnectionManager::new());
             let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
             let nodes = Arc::new(RwLock::new(HashMap::new()));
+            let mock_backend = Arc::new(MockAutostartBackend::new(false, false));
+            {
+                let mut st = mock_backend.state.lock().unwrap();
+                st.run_value_exists = true;
+                st.run_command = Some(r#""C:\FlowX\flowx.exe" serve --background"#.to_string());
+            }
             let (sd_tx, _sd_rx) = watch::channel(false);
             let mut_lock = Arc::new(Mutex::new(()));
             let as_lock = Arc::new(Mutex::new(()));
+            let lock_wait_notify = Arc::new(tokio::sync::Notify::new());
             let held_guard = if use_autostart_lock {
                 as_lock.clone().lock_owned().await
             } else {
@@ -1827,9 +1840,11 @@ mod tests {
             let p = a.port();
             let tx_clone = sd_tx.clone();
             let re_check = Arc::clone(&re);
+            let backend_for_req = Arc::clone(&mock_backend) as Arc<dyn AutostartBackend>;
+            let notify_for_req = Arc::clone(&lock_wait_notify);
             let h = tokio::spawn(async move {
                 let (stream, _) = l.accept().await.unwrap();
-                handle_api_request(
+                routes::handle_api_request_with_lock_wait_notify(
                     stream,
                     p,
                     Arc::new(vec![p]),
@@ -1845,10 +1860,11 @@ mod tests {
                     mut_lock,
                     as_lock,
                     Arc::new(AtomicU8::new(LIFECYCLE_ELEVATING)),
-                    None,
+                    Some(backend_for_req),
                     None,
                     Duration::from_secs(2),
                     Instant::now(),
+                    notify_for_req,
                 )
                 .await
                 .unwrap();
@@ -1858,7 +1874,11 @@ mod tests {
                 body.len()
             );
             let client_task = tokio::spawn(async move { raw_http(a, &req).await });
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            // 确定性等待服务端穿过锁前 503 检查并进入锁等待点（彻底消除 sleep(40ms) 竞态）
+            tokio::time::timeout(Duration::from_secs(5), lock_wait_notify.notified())
+                .await
+                .expect("handler must pass pre-lock shutdown check and reach lock wait");
+            tokio::task::yield_now().await;
             let _ = sd_tx.send(true);
             drop(held_guard);
             let resp = client_task.await.unwrap();
@@ -1869,6 +1889,10 @@ mod tests {
             );
             assert!(resp.contains("ERR_SERVER_SHUTTING_DOWN"));
             assert_eq!(re_check.default_action(), Action::Direct);
+            assert!(
+                mock_backend.state.lock().unwrap().run_command.is_some(),
+                "[post-lock] POST {endpoint} must not mutate MockAutostartBackend after shutdown"
+            );
         }
     }
 }

@@ -34,6 +34,103 @@ use crate::transparent::{TransparentManager, TransparentSettings};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_api_request(
+    stream: TcpStream,
+    actual_port: u16,
+    self_ports: Arc<Vec<u16>>,
+    monitor: Arc<ConnectionManager>,
+    rule_engine: Arc<RuleEngine>,
+    proxy_nodes: Arc<RwLock<HashMap<u32, ProxyNodeEntry>>>,
+    config_store: Option<Arc<ConfigStore>>,
+    runtime_context: Option<Arc<SystemRuntimeContext>>,
+    transparent_manager: Option<Arc<TransparentManager>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    ping_semaphore: Arc<Semaphore>,
+    mutation_semaphore: Arc<Semaphore>,
+    mutation_lock: Arc<Mutex<()>>,
+    autostart_lock: Arc<Mutex<()>>,
+    lifecycle_state: Arc<AtomicU8>,
+    autostart_backend: Option<Arc<dyn AutostartBackend>>,
+    elevate_runner: Option<ElevateRunner>,
+    persist_timeout: Duration,
+    started_at: Instant,
+) -> Result<()> {
+    handle_api_request_impl(
+        stream,
+        actual_port,
+        self_ports,
+        monitor,
+        rule_engine,
+        proxy_nodes,
+        config_store,
+        runtime_context,
+        transparent_manager,
+        shutdown_tx,
+        ping_semaphore,
+        mutation_semaphore,
+        mutation_lock,
+        autostart_lock,
+        lifecycle_state,
+        autostart_backend,
+        elevate_runner,
+        persist_timeout,
+        started_at,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_api_request_with_lock_wait_notify(
+    stream: TcpStream,
+    actual_port: u16,
+    self_ports: Arc<Vec<u16>>,
+    monitor: Arc<ConnectionManager>,
+    rule_engine: Arc<RuleEngine>,
+    proxy_nodes: Arc<RwLock<HashMap<u32, ProxyNodeEntry>>>,
+    config_store: Option<Arc<ConfigStore>>,
+    runtime_context: Option<Arc<SystemRuntimeContext>>,
+    transparent_manager: Option<Arc<TransparentManager>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    ping_semaphore: Arc<Semaphore>,
+    mutation_semaphore: Arc<Semaphore>,
+    mutation_lock: Arc<Mutex<()>>,
+    autostart_lock: Arc<Mutex<()>>,
+    lifecycle_state: Arc<AtomicU8>,
+    autostart_backend: Option<Arc<dyn AutostartBackend>>,
+    elevate_runner: Option<ElevateRunner>,
+    persist_timeout: Duration,
+    started_at: Instant,
+    lock_wait_notify: Arc<tokio::sync::Notify>,
+) -> Result<()> {
+    handle_api_request_impl(
+        stream,
+        actual_port,
+        self_ports,
+        monitor,
+        rule_engine,
+        proxy_nodes,
+        config_store,
+        runtime_context,
+        transparent_manager,
+        shutdown_tx,
+        ping_semaphore,
+        mutation_semaphore,
+        mutation_lock,
+        autostart_lock,
+        lifecycle_state,
+        autostart_backend,
+        elevate_runner,
+        persist_timeout,
+        started_at,
+        Some(lock_wait_notify),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_api_request_impl(
     mut stream: TcpStream,
     actual_port: u16,
     self_ports: Arc<Vec<u16>>,
@@ -53,6 +150,7 @@ pub(super) async fn handle_api_request(
     elevate_runner: Option<ElevateRunner>,
     persist_timeout: Duration,
     started_at: Instant,
+    #[cfg(test)] lock_wait_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     let mut req_bytes = Vec::with_capacity(4096);
     if let Err(e) = read_full_http_request(&mut stream, &mut req_bytes).await {
@@ -510,6 +608,10 @@ pub(super) async fn handle_api_request(
     // POST|PUT /api/autostart：使用独立 `autostart_lock` 串行化外部 OS 注册表/计划任务写操作，
     // 既不无效克隆节点/规则表，也不会阻塞或饿死共享 `mutation_lock` 上的常规配置变更接口。
     if matches!(method, "POST" | "PUT") && path == "/api/autostart" {
+        #[cfg(test)]
+        if let Some(notify) = &lock_wait_notify {
+            notify.notify_one();
+        }
         let Ok(_as_guard) =
             tokio::time::timeout(Duration::from_secs(15), autostart_lock.lock()).await
         else {
@@ -562,6 +664,10 @@ pub(super) async fn handle_api_request(
             .await?;
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(notify) = &lock_wait_notify {
+            notify.notify_one();
+        }
         let Ok(lock_guard) = tokio::time::timeout(persist_timeout, mutation_lock.lock()).await
         else {
             drop(sem_permit);
