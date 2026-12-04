@@ -382,6 +382,80 @@ async fn wait_for_daemon_pid_exit(pid: u32, timeout: Duration) -> PidWaitOutcome
     .unwrap_or(PidWaitOutcome::FallbackToPortPoll)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortProbeResult {
+    Closed,
+    StillOpen,
+    Inconclusive,
+}
+
+fn is_port_closed_io_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::AddrNotAvailable
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// 解析目标地址的所有套接字（例如 `localhost:40080` 同时解析出 `[::1]:40080` 与 `127.0.0.1:40080`）并**并发**探测：
+/// - 只要任意地址仍能建立连接立即判 `StillOpen` 并取消其余探测；
+/// - 仅当全部解析出的地址均明确返回端口关闭错误时判 `Closed`；
+/// - 避免 `TcpStream::connect("localhost:port")` 在 Windows 双栈上串行消耗 2s+2s=4s 撞爆 3s 单次超时。
+async fn probe_api_port_closed_concurrent(
+    api_addr: &str,
+    attempt_timeout: Duration,
+) -> PortProbeResult {
+    let deadline = tokio::time::Instant::now() + attempt_timeout;
+    let resolved: Vec<std::net::SocketAddr> =
+        match tokio::time::timeout(attempt_timeout, tokio::net::lookup_host(api_addr)).await {
+            Ok(Ok(iter)) => {
+                let mut addrs = Vec::new();
+                for addr in iter {
+                    if !addrs.contains(&addr) {
+                        addrs.push(addr);
+                    }
+                }
+                addrs
+            }
+            Ok(Err(_)) | Err(_) => return PortProbeResult::Inconclusive,
+        };
+    if resolved.is_empty() {
+        return PortProbeResult::Inconclusive;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for addr in resolved.iter().copied() {
+        set.spawn(async move { tokio::net::TcpStream::connect(addr).await });
+    }
+
+    let mut closed_count = 0usize;
+    let total = resolved.len();
+    while closed_count < total {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            set.abort_all();
+            return PortProbeResult::Inconclusive;
+        }
+        match tokio::time::timeout(remaining, set.join_next()).await {
+            Ok(Some(Ok(Ok(stream)))) => {
+                drop(stream);
+                set.abort_all();
+                return PortProbeResult::StillOpen;
+            }
+            Ok(Some(Ok(Err(e)))) if is_port_closed_io_error(&e) => {
+                closed_count += 1;
+            }
+            Ok(Some(Ok(Err(_)))) | Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                set.abort_all();
+                return PortProbeResult::Inconclusive;
+            }
+        }
+    }
+    PortProbeResult::Closed
+}
+
 async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant) -> Result<()> {
     let is_loopback = is_loopback_api_addr(api_addr);
     loop {
@@ -400,23 +474,10 @@ async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant
         } else {
             Duration::from_secs(3).min(remaining)
         };
-        match tokio::time::timeout(attempt_timeout, tokio::net::TcpStream::connect(api_addr)).await
+        if probe_api_port_closed_concurrent(api_addr, attempt_timeout).await
+            == PortProbeResult::Closed
         {
-            Ok(Err(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionRefused
-                        | std::io::ErrorKind::AddrNotAvailable
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                return Ok(());
-            }
-            Ok(Ok(stream)) => {
-                drop(stream);
-            }
-            Ok(Err(_)) | Err(_) => {}
+            return Ok(());
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -612,5 +673,40 @@ mod tests {
             "still-open port must fail wait_for_daemon_shutdown: {err}"
         );
         drop(open_listener);
+    }
+
+    #[tokio::test]
+    async fn test_stop_wait_handles_localhost_dual_stack_without_timeout() {
+        // 仅绑定 IPv4 127.0.0.1，通过 `localhost:<port>`（Windows 上同时解析 ::1 与 127.0.0.1）验证：
+        // 1) 端口仍监听时，即使 ::1 未监听也必须立刻判 StillOpen（绝不误判关闭或卡满 2s）
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let localhost_addr = format!("localhost:{port}");
+
+        let open_started = std::time::Instant::now();
+        let open_probe =
+            probe_api_port_closed_concurrent(&localhost_addr, Duration::from_secs(3)).await;
+        assert_eq!(
+            open_probe,
+            PortProbeResult::StillOpen,
+            "IPv4-bound listener must report StillOpen under dual-stack localhost probe"
+        );
+        assert!(
+            open_started.elapsed() < Duration::from_secs(1),
+            "StillOpen probe must cancel closed sibling addresses immediately, elapsed={:?}",
+            open_started.elapsed()
+        );
+
+        // 2) 关闭监听器后，双栈地址并发探测必须在单次 3s 尝试预算内确认关闭，绝不因 2s+2s 串行超时
+        drop(listener);
+        let closed_started = std::time::Instant::now();
+        wait_for_daemon_shutdown(&localhost_addr, None, Duration::from_secs(6))
+            .await
+            .expect("localhost:<port> stop wait must succeed cleanly once port closes");
+        assert!(
+            closed_started.elapsed() < Duration::from_secs(5),
+            "concurrent dual-stack localhost close detection should complete in one attempt, elapsed={:?}",
+            closed_started.elapsed()
+        );
     }
 }
