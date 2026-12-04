@@ -1731,6 +1731,30 @@ fn validate_single_child_segment(seg: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// 验证内核 `GetFinalPathNameByHandleW` 返回的 `actual_final` 严格作为单级直接子项落在已验 `parent_final` 之下：
+/// - 既允许 Windows 8.3 短名（如 `RUNNER~1` -> `runneradmin`、`PROGRA~1` -> `Program Files`）在内核解析为规范长名；
+/// - 又严格禁止跨卷、跨目录或多级逃逸（且结合 `FILE_OPEN_REPARSE_POINT` 与非重解析点属性核验闭合逃逸窗口）。
+fn is_direct_child_final_path(parent_final: &str, actual_final: &str) -> bool {
+    let parent_trimmed = parent_final.trim_end_matches('\\');
+    if parent_trimmed.is_empty() {
+        return false;
+    }
+    let prefix_len = parent_trimmed.len();
+    let Some(head) = actual_final.get(..prefix_len) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case(parent_trimmed) {
+        return false;
+    }
+    let Some(rest) = actual_final
+        .get(prefix_len..)
+        .and_then(|s| s.strip_prefix('\\'))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.contains('\\') && !rest.contains('/')
+}
+
 /// 基于已校验的父目录句柄执行内核级相对 `NtCreateFile` 打开或创建单级子目录（零路径重走 TOCTOU），
 /// 并强制验证打开后的子目录句柄既非重解析点且确为目录。
 fn open_or_create_dir_relative(
@@ -1828,13 +1852,12 @@ fn open_or_create_dir_relative(
         ));
     }
     let actual_final = query_handle_final_path(handle)?;
-    let expected_final = format!("{}\\{}", parent_final.trim_end_matches('\\'), child_name);
-    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+    if !is_direct_child_final_path(parent_final, &actual_final) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "Resolved directory '{}' escaped expected path '{}'",
-                actual_final, expected_final
+                "Resolved directory '{}' escaped expected parent '{}'",
+                actual_final, parent_final
             ),
         ));
     }
@@ -1931,13 +1954,12 @@ fn open_safe_file_relative(
         ));
     }
     let actual_final = query_handle_final_path(handle)?;
-    let expected_final = format!("{}\\{}", parent_final.trim_end_matches('\\'), file_name);
-    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+    if !is_direct_child_final_path(parent_final, &actual_final) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "Opened file final path '{}' escaped expected directory '{}'",
-                actual_final, expected_final
+                "Opened file final path '{}' escaped expected parent '{}'",
+                actual_final, parent_final
             ),
         ));
     }
@@ -1995,12 +2017,23 @@ fn reject_dot_path_segments(path: &Path) -> io::Result<()> {
 }
 
 /// 校验路径不包含 `.` / `..` 目录遍历段（含 `\\?\C:\a\..\b` 逐字面形式；
-/// `std::path::absolute` 在 Windows 上不会消解 `..`，若跳过将允许 `missing\..\evil_junction` 绕过前置祖先重解析点检查）。
+/// `std::path::absolute` 在 Windows 上不会消解 `..`，若跳过将允许 `missing\..\evil_junction` 绕过前置祖先重解析点检查），
+/// 并统一拒绝 UNC（`\\server\share\...`、`\\?\UNC\...`）与设备命名空间（`\\.\...`）等非本地磁盘路径。
 fn validate_clean_local_path(path: &Path) -> io::Result<PathBuf> {
     reject_dot_path_segments(path)?;
     let abs = std::path::absolute(path)?;
     reject_dot_path_segments(&abs)?;
-    Ok(abs)
+    let cleaned = strip_verbatim_drive_prefix(&abs);
+    if !is_trusted_local_absolute_path(&cleaned) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing non-local or untrusted Windows path '{}' (UNC/device paths are not allowed)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(cleaned)
 }
 
 /// 逐级校验 `path` 从卷根之下的每一个既有祖先目录与末级路径均不是 Windows 重解析点（目录联接/符号链接）
@@ -2952,7 +2985,7 @@ fn open_verified_delete_handle(
     path: &Path,
     expected_parent_final: &str,
 ) -> io::Result<std::fs::File> {
-    let file_name = path
+    let _file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
@@ -2989,17 +3022,12 @@ fn open_verified_delete_handle(
         ));
     }
     let actual_final = query_handle_final_path(handle)?;
-    let expected_final = format!(
-        "{}\\{}",
-        expected_parent_final.trim_end_matches('\\'),
-        file_name
-    );
-    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+    if !is_direct_child_final_path(expected_parent_final, &actual_final) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "File handle final path '{}' escaped expected directory '{}'",
-                actual_final, expected_final
+                "File handle final path '{}' escaped expected parent '{}'",
+                actual_final, expected_parent_final
             ),
         ));
     }
@@ -4877,6 +4905,113 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         drop(guard);
+        // 8. 8.3 短名祖先兼容与 UNC/设备路径统一拦截
+        assert!(is_direct_child_final_path(
+            r"\\?\C:\Users",
+            r"\\?\C:\Users\runneradmin"
+        ));
+        assert!(is_direct_child_final_path(
+            r"\\?\C:\",
+            r"\\?\C:\Program Files"
+        ));
+        assert!(!is_direct_child_final_path(
+            r"\\?\C:\Users",
+            r"\\?\C:\UsersEvil\runneradmin"
+        ));
+        assert!(!is_direct_child_final_path(
+            r"\\?\C:\Users",
+            r"\\?\D:\Users\runneradmin"
+        ));
+        assert!(!is_direct_child_final_path(
+            r"\\?\C:\Users",
+            r"\\?\C:\Users\sub\deep"
+        ));
+        assert!(!is_direct_child_final_path(
+            r"\\?\C:\Users",
+            r"\\?\C:\Users"
+        ));
+        assert!(!is_direct_child_final_path(
+            r"\\?\C:\Users",
+            r"\\?\C:\Users\"
+        ));
+
+        // 真实 Windows 8.3 短路径验证（优先检查 C:\PROGRA~1 以及临时目录的 GetShortPathNameW）
+        if std::fs::symlink_metadata(Path::new(r"C:\PROGRA~1")).is_ok() {
+            let (_h, final_pf) = ensure_safe_dir_handle(Path::new(r"C:\PROGRA~1"))
+                .expect("8.3 short ancestor C:\\PROGRA~1 must pass ensure_safe_dir_handle");
+            assert!(
+                final_pf.to_ascii_lowercase().ends_with("program files"),
+                "expected canonical Program Files final path, got: {final_pf}"
+            );
+        }
+        let long_dir = root.join("long_ancestor_directory_name_for_83_compat");
+        std::fs::create_dir_all(&long_dir).unwrap();
+        if let Ok(k32) = unsafe { load_system32_library("kernel32.dll") } {
+            type GetShortPathNameWFn = unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32;
+            if let Some(p_short) =
+                unsafe { GetProcAddress(k32, c"GetShortPathNameW".as_ptr().cast::<u8>()) }
+            {
+                let get_short: GetShortPathNameWFn = unsafe { std::mem::transmute(p_short) };
+                let wide_in = to_wide_null(&long_dir.to_string_lossy());
+                let mut buf = vec![0u16; 1024];
+                let len =
+                    unsafe { get_short(wide_in.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+                if len > 0 && (len as usize) < buf.len() {
+                    let short_dir = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                    let short_nested = short_dir.join("sub_under_83");
+                    ensure_safe_dir(&short_nested)
+                        .expect("ensure_safe_dir must succeed under 8.3 short ancestor");
+                    let short_file = short_nested.join("short_ok.txt");
+                    let mut sf = open_safe_file(&short_file, OpenSafeFileMode::CreateNew)
+                        .expect("open_safe_file must succeed under 8.3 short ancestor");
+                    sf.write_all(b"SHORT83_OK\n").unwrap();
+                    drop(sf);
+                    assert_eq!(
+                        std::fs::read_to_string(&short_file).unwrap(),
+                        "SHORT83_OK\n"
+                    );
+                    let short_logs = resolve_flowx_log_dir(Some(&short_dir))
+                        .expect("resolve_flowx_log_dir must succeed under 8.3 short --data-dir");
+                    assert!(short_logs.is_dir());
+                }
+            }
+            unsafe {
+                FreeLibrary(k32);
+            }
+        }
+
+        // UNC 与设备命名空间路径必须在全部入口统一以 InvalidInput 拦截
+        for unc_str in [
+            r"\\server\share\logs",
+            r"\\?\UNC\server\share\logs",
+            r"\\.\pipe\flowx",
+        ] {
+            let unc = Path::new(unc_str);
+            assert_eq!(
+                ensure_no_reparse_ancestors(unc).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "ensure_no_reparse_ancestors must reject UNC/device path: {unc_str}"
+            );
+            assert_eq!(
+                ensure_safe_dir(unc).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "ensure_safe_dir must reject UNC/device path: {unc_str}"
+            );
+            assert_eq!(
+                open_safe_file(&unc.join("flowx.log"), OpenSafeFileMode::CreateNew)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "open_safe_file must reject UNC/device path: {unc_str}"
+            );
+            assert_eq!(
+                RotatingLogFile::open_in_dir(unc, 1024)
+                    .err()
+                    .expect("RotatingLogFile::open_in_dir must reject UNC/device path")
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]
