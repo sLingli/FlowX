@@ -2211,6 +2211,123 @@ fn resolve_flowx_log_dir(data_dir_override: Option<&Path>) -> io::Result<PathBuf
     ensure_safe_dir_under(&local_root, &["FlowX", "logs"])
 }
 
+fn register_elevated_task_xml_with_sid(xml: &str, user_sid: &str) -> Result<(), AutostartError> {
+    // 优先走 Task Scheduler 2.0 COM ITaskFolder::RegisterTask 直接在内存中传入 XML，
+    // 零临时文件落盘；仅当 COM 组件自身不可用时才回退到 schtasks /Create /XML。
+    match register_task_via_com(AUTOSTART_TASK_NAME, xml, user_sid) {
+        ComTaskRegister::Registered => return Ok(()),
+        ComTaskRegister::AccessDenied => {
+            return Err(AutostartError::RequiresAdmin(
+                "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                    .to_string(),
+            ));
+        }
+        ComTaskRegister::Failed(msg) => {
+            if !is_process_elevated() {
+                return Err(AutostartError::RequiresAdmin(
+                    "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                        .to_string(),
+                ));
+            }
+            return Err(AutostartError::BackendFailed(msg));
+        }
+        ComTaskRegister::ComUnavailable(_) => {}
+    }
+
+    let xml_bytes = encode_utf16le_with_bom(xml);
+
+    let dir = trusted_flowx_data_dir().map_err(|e| {
+        AutostartError::BackendFailed(format!("Failed to resolve FlowX data directory: {e}"))
+    })?;
+    let _ = ensure_safe_dir(&dir).map_err(|e| {
+        AutostartError::BackendFailed(format!(
+            "Unsafe FlowX data directory '{}': {e}",
+            dir.display()
+        ))
+    })?;
+
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    let mut last_err: Option<io::Error> = None;
+    for _ in 0..8 {
+        let seq = BG_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = dir.join(format!(
+            ".autostart-task-{}-{}-{}.xml",
+            std::process::id(),
+            nonce,
+            seq
+        ));
+        match open_safe_file(&candidate, OpenSafeFileMode::CreateNew) {
+            Ok(f) => {
+                created = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let (tmp_xml, mut tmp_file) = created.ok_or_else(|| {
+        AutostartError::BackendFailed(format!(
+            "Failed to create exclusive temporary scheduled task XML in '{}': {}",
+            dir.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "file collision".to_string())
+        ))
+    })?;
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = TempFileGuard(tmp_xml.clone());
+
+    tmp_file
+        .write_all(&xml_bytes)
+        .and_then(|()| tmp_file.flush())
+        .map_err(|e| {
+            AutostartError::BackendFailed(format!(
+                "Failed to write temporary scheduled task XML '{}': {e}",
+                tmp_xml.display()
+            ))
+        })?;
+    drop(tmp_file);
+
+    let tmp_str = tmp_xml.to_string_lossy().to_string();
+    let out = run_schtasks_bounded(&[
+        "/Create",
+        "/TN",
+        AUTOSTART_TASK_NAME,
+        "/XML",
+        &tmp_str,
+        "/F",
+    ])?;
+    if out.success {
+        Ok(())
+    } else if !is_process_elevated() || looks_like_access_denied(&out.stderr) {
+        Err(AutostartError::RequiresAdmin(
+            "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
+                .to_string(),
+        ))
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(AutostartError::BackendFailed(format!(
+            "schtasks /Create failed (exit={:?}): {}",
+            out.exit_code, msg
+        )))
+    }
+}
+
 pub struct WindowsAutostartBackend;
 
 impl AutostartBackend for WindowsAutostartBackend {
@@ -2321,121 +2438,14 @@ impl AutostartBackend for WindowsAutostartBackend {
             AutostartError::BackendFailed(format!("Failed to resolve current user SID: {e}"))
         })?;
         let xml = build_scheduled_task_xml(target, &user_sid);
+        register_elevated_task_xml_with_sid(&xml, &user_sid)
+    }
 
-        // 优先走 Task Scheduler 2.0 COM ITaskFolder::RegisterTask 直接在内存中传入 XML，
-        // 零临时文件落盘；仅当 COM 组件自身不可用时才回退到 schtasks /Create /XML。
-        match register_task_via_com(AUTOSTART_TASK_NAME, &xml, &user_sid) {
-            ComTaskRegister::Registered => return Ok(()),
-            ComTaskRegister::AccessDenied => {
-                return Err(AutostartError::RequiresAdmin(
-                    "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
-                        .to_string(),
-                ));
-            }
-            ComTaskRegister::Failed(msg) => {
-                if !is_process_elevated() {
-                    return Err(AutostartError::RequiresAdmin(
-                        "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
-                            .to_string(),
-                    ));
-                }
-                return Err(AutostartError::BackendFailed(msg));
-            }
-            ComTaskRegister::ComUnavailable(_) => {}
-        }
-
-        let xml_bytes = encode_utf16le_with_bom(&xml);
-
-        let dir = trusted_flowx_data_dir().map_err(|e| {
-            AutostartError::BackendFailed(format!("Failed to resolve FlowX data directory: {e}"))
+    fn restore_elevated_task_xml(&self, raw_xml: &str) -> Result<(), AutostartError> {
+        let user_sid = current_user_sid_string().map_err(|e| {
+            AutostartError::BackendFailed(format!("Failed to resolve current user SID: {e}"))
         })?;
-        let _ = ensure_safe_dir(&dir).map_err(|e| {
-            AutostartError::BackendFailed(format!(
-                "Unsafe FlowX data directory '{}': {e}",
-                dir.display()
-            ))
-        })?;
-
-        let mut created: Option<(PathBuf, std::fs::File)> = None;
-        let mut last_err: Option<io::Error> = None;
-        for _ in 0..8 {
-            let seq = BG_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let candidate = dir.join(format!(
-                ".autostart-task-{}-{}-{}.xml",
-                std::process::id(),
-                nonce,
-                seq
-            ));
-            match open_safe_file(&candidate, OpenSafeFileMode::CreateNew) {
-                Ok(f) => {
-                    created = Some((candidate, f));
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    last_err = Some(e);
-                    continue;
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
-            }
-        }
-        let (tmp_xml, mut tmp_file) = created.ok_or_else(|| {
-            AutostartError::BackendFailed(format!(
-                "Failed to create exclusive temporary scheduled task XML in '{}': {}",
-                dir.display(),
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "file collision".to_string())
-            ))
-        })?;
-        struct TempFileGuard(PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let _guard = TempFileGuard(tmp_xml.clone());
-
-        tmp_file
-            .write_all(&xml_bytes)
-            .and_then(|()| tmp_file.flush())
-            .map_err(|e| {
-                AutostartError::BackendFailed(format!(
-                    "Failed to write temporary scheduled task XML '{}': {e}",
-                    tmp_xml.display()
-                ))
-            })?;
-        drop(tmp_file);
-
-        let tmp_str = tmp_xml.to_string_lossy().to_string();
-        let out = run_schtasks_bounded(&[
-            "/Create",
-            "/TN",
-            AUTOSTART_TASK_NAME,
-            "/XML",
-            &tmp_str,
-            "/F",
-        ])?;
-        if out.success {
-            Ok(())
-        } else if !is_process_elevated() || looks_like_access_denied(&out.stderr) {
-            Err(AutostartError::RequiresAdmin(
-                "Administrator privileges are required to register the elevated Windows scheduled task (\\FlowX\\AutoStart)."
-                    .to_string(),
-            ))
-        } else {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(AutostartError::BackendFailed(format!(
-                "schtasks /Create failed (exit={:?}): {}",
-                out.exit_code, msg
-            )))
-        }
+        register_elevated_task_xml_with_sid(raw_xml, &user_sid)
     }
 
     fn remove_elevated_task(&self) -> Result<(), AutostartError> {

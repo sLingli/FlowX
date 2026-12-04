@@ -134,6 +134,8 @@ pub trait AutostartBackend: Send + Sync {
     fn remove_run_entry(&self) -> Result<(), AutostartError>;
     fn clear_startup_approved(&self) -> Result<(), AutostartError>;
     fn install_elevated_task(&self, target: &AutostartConfigTarget) -> Result<(), AutostartError>;
+    /// 按原样 XML 回滚恢复既有计划任务（保留原 `<Enabled>` 开关、无 `--config` 或自定义参数等完整定义）
+    fn restore_elevated_task_xml(&self, raw_xml: &str) -> Result<(), AutostartError>;
     fn remove_elevated_task(&self) -> Result<(), AutostartError>;
 }
 
@@ -669,23 +671,10 @@ pub fn apply_autostart_with_backend(
         ));
     }
 
-    let has_task = raw.task_xml.is_some();
+    let prev_task_xml = raw.task_xml.as_deref();
+    let has_task = prev_task_xml.is_some();
     let task_state_uncertain = !has_task && raw.task_query_warning.is_some();
     let has_run = raw.run_command.is_some() || raw.run_value_exists;
-    // 保存原提权计划任务解析结果，供 Elevated -> Standard 中途写注册表/清禁用标志失败时回滚恢复
-    let prev_task_target = raw
-        .task_xml
-        .as_deref()
-        .and_then(parse_scheduled_task_xml)
-        .and_then(|te| {
-            let cfg = te.config_path?;
-            resolve_autostart_target_with_exe(
-                Path::new(&te.executable_path),
-                Path::new(&cfg),
-                te.hidden_console,
-            )
-            .ok()
-        });
     let mut extra_warning: Option<String> = None;
 
     if !enabled {
@@ -745,7 +734,7 @@ pub fn apply_autostart_with_backend(
             backend.install_elevated_task(&target)?;
             // 严格清理残留的普通注册表启动项；若清理失败：
             // - 计划任务为本次新建（!has_task）则删除该新任务；
-            // - 原先已存在双项（has_task && has_run）则回滚恢复原计划任务定义（而非遗留被覆写后的新任务）；
+            // - 原先已存在双项（has_task && has_run）则按原 XML 逐字回滚恢复原计划任务（保留原启用态/参数）；
             // 任何回滚失败均显式合并进返回错误，绝不静默吞掉。
             if has_run && let Err(err) = backend.remove_run_entry() {
                 let mut rb_errors = Vec::new();
@@ -753,17 +742,12 @@ pub fn apply_autostart_with_backend(
                     if let Err(rb_err) = backend.remove_elevated_task() {
                         rb_errors.push(format!("failed to remove newly created task: {rb_err}"));
                     }
-                } else if let Some(ref prev_task) = prev_task_target {
-                    if let Err(rb_err) = backend.install_elevated_task(prev_task) {
-                        rb_errors.push(format!(
-                            "failed to restore previous elevated task: {rb_err}"
-                        ));
-                    }
-                } else {
-                    rb_errors.push(
-                        "previous elevated task XML could not be parsed for restoration"
-                            .to_string(),
-                    );
+                } else if let Some(orig_xml) = prev_task_xml
+                    && let Err(rb_err) = backend.restore_elevated_task_xml(orig_xml)
+                {
+                    rb_errors.push(format!(
+                        "failed to restore previous elevated task: {rb_err}"
+                    ));
                 }
                 return Err(attach_rollback_errors(err, rb_errors));
             }
@@ -796,17 +780,12 @@ pub fn apply_autostart_with_backend(
             let cmd_line = build_run_command_line(&target);
             if let Err(err) = backend.set_run_entry(&cmd_line) {
                 let mut rb_errors = Vec::new();
-                if let Some(ref prev_task) = prev_task_target {
-                    if let Err(rb_err) = backend.install_elevated_task(prev_task) {
-                        rb_errors.push(format!(
-                            "failed to restore previous elevated task: {rb_err}"
-                        ));
-                    }
-                } else if has_task {
-                    rb_errors.push(
-                        "previous elevated task XML could not be parsed for restoration"
-                            .to_string(),
-                    );
+                if let Some(orig_xml) = prev_task_xml
+                    && let Err(rb_err) = backend.restore_elevated_task_xml(orig_xml)
+                {
+                    rb_errors.push(format!(
+                        "failed to restore previous elevated task: {rb_err}"
+                    ));
                 }
                 return Err(attach_rollback_errors(err, rb_errors));
             }
@@ -814,7 +793,7 @@ pub fn apply_autostart_with_backend(
                 && let Err(err) = backend.clear_startup_approved()
             {
                 if is_startup_approved_disabled(approved_bytes) {
-                    // 任务管理器禁用标记未清除会导致标准自启实际无法生效：回滚 Run 与原计划任务并上报所有回滚故障
+                    // 任务管理器禁用标记未清除会导致标准自启实际无法生效：回滚 Run 与原计划任务（原样 XML）并上报所有回滚故障
                     let mut rb_errors = Vec::new();
                     if let Some(ref prev_cmd) = raw.run_command {
                         if let Err(rb_err) = backend.set_run_entry(prev_cmd) {
@@ -827,17 +806,12 @@ pub fn apply_autostart_with_backend(
                             "failed to remove newly written HKCU Run entry: {rb_err}"
                         ));
                     }
-                    if let Some(ref prev_task) = prev_task_target {
-                        if let Err(rb_err) = backend.install_elevated_task(prev_task) {
-                            rb_errors.push(format!(
-                                "failed to restore previous elevated task: {rb_err}"
-                            ));
-                        }
-                    } else if has_task {
-                        rb_errors.push(
-                            "previous elevated task XML could not be parsed for restoration"
-                                .to_string(),
-                        );
+                    if let Some(orig_xml) = prev_task_xml
+                        && let Err(rb_err) = backend.restore_elevated_task_xml(orig_xml)
+                    {
+                        rb_errors.push(format!(
+                            "failed to restore previous elevated task: {rb_err}"
+                        ));
                     }
                     return Err(attach_rollback_errors(err, rb_errors));
                 }
@@ -929,6 +903,7 @@ pub(crate) mod test_support {
         pub fail_remove_run: Option<AutostartError>,
         pub fail_clear_approved: Option<AutostartError>,
         pub fail_install_task: Option<AutostartError>,
+        pub fail_restore_task: Option<AutostartError>,
         pub fail_remove_task: Option<AutostartError>,
         pub apply_delay: Option<Duration>,
     }
@@ -1005,6 +980,20 @@ pub(crate) mod test_support {
             }
             let xml = build_scheduled_task_xml(target, "S-1-5-21-1000-2000-3000-1001");
             self.state.lock().unwrap().task_xml = Some(xml);
+            Ok(())
+        }
+
+        fn restore_elevated_task_xml(&self, raw_xml: &str) -> Result<(), AutostartError> {
+            let faults = self.faults.lock().unwrap();
+            if let Some(err) = faults
+                .fail_restore_task
+                .clone()
+                .or_else(|| faults.fail_install_task.clone())
+            {
+                return Err(err);
+            }
+            drop(faults);
+            self.state.lock().unwrap().task_xml = Some(raw_xml.to_string());
             Ok(())
         }
 
@@ -1685,5 +1674,70 @@ mod tests {
         assert!(df_sa_err.contains("rollback also failed"), "{df_sa_err}");
         assert!(df_sa_err.contains("run cleanup failed"), "{df_sa_err}");
         assert!(df_sa_err.contains("task restore failed"), "{df_sa_err}");
+
+        // 5. P2-4 原样 XML 回滚：
+        //    5a) 既有禁用态任务（<Enabled>false</Enabled>）在 Elevated->Standard 写 Run 失败后回滚，
+        //        必须原样保留 <Enabled>false</Enabled>，绝不可被静默重新激活为 true！
+        let disabled_orig_xml =
+            build_scheduled_task_xml(&old_target, "S-1-5-21-1000-2000-3000-1001")
+                .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
+        let dis_rb = MockAutostartBackend::new(true, false);
+        dis_rb.state.lock().unwrap().task_xml = Some(disabled_orig_xml.clone());
+        dis_rb.faults.lock().unwrap().fail_set_run =
+            Some(AutostartError::BackendFailed("reg set denied".into()));
+        let dis_err = apply_autostart_with_backend(
+            &dis_rb,
+            true,
+            AutostartModePreference::Standard,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!dis_err.contains("rollback also failed"), "{dis_err}");
+        let restored_dis_xml = dis_rb.state.lock().unwrap().task_xml.clone().unwrap();
+        assert_eq!(restored_dis_xml, disabled_orig_xml);
+        assert!(
+            !parse_scheduled_task_xml(&restored_dis_xml)
+                .unwrap()
+                .enabled_in_task,
+            "rolling back a previously disabled scheduled task must NOT re-enable it"
+        );
+
+        //    5b) 缺少 `--config` 的自定义旧计划任务（parse 后 config_path == None）在双项切换失败时，
+        //        仍可原样无损恢复原 XML，绝不丢失任务或误报解析失败
+        let no_cfg_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>
+  <Settings><Enabled>false</Enabled></Settings>
+  <Actions Context="Author"><Exec><Command>C:\Legacy\flowx.exe</Command><Arguments>serve --background</Arguments></Exec></Actions>
+</Task>"#;
+        let nocfg_rb = MockAutostartBackend::new(true, false);
+        {
+            let mut st = nocfg_rb.state.lock().unwrap();
+            st.task_xml = Some(no_cfg_xml.to_string());
+            st.run_command = Some(build_run_command_line(&old_target));
+            st.run_value_exists = true;
+        }
+        nocfg_rb.faults.lock().unwrap().fail_remove_run =
+            Some(AutostartError::BackendFailed("reg delete blocked".into()));
+        let nocfg_err = apply_autostart_with_backend(
+            &nocfg_rb,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(nocfg_err.contains("reg delete blocked"), "{nocfg_err}");
+        assert!(!nocfg_err.contains("rollback also failed"), "{nocfg_err}");
+        assert_eq!(
+            nocfg_rb.state.lock().unwrap().task_xml.as_deref(),
+            Some(no_cfg_xml),
+            "custom/configless prior task XML must be restored verbatim on dual-entry rollback"
+        );
     }
 }

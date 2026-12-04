@@ -2023,6 +2023,14 @@ impl flowx::autostart::AutostartBackend for TestMockAutostartBackend {
         Ok(())
     }
 
+    fn restore_elevated_task_xml(
+        &self,
+        raw_xml: &str,
+    ) -> Result<(), flowx::autostart::AutostartError> {
+        self.state.lock().unwrap().task_xml = Some(raw_xml.to_string());
+        Ok(())
+    }
+
     fn remove_elevated_task(&self) -> Result<(), flowx::autostart::AutostartError> {
         self.state.lock().unwrap().task_xml = None;
         Ok(())
