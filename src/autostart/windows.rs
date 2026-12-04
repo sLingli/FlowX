@@ -1352,40 +1352,55 @@ const USER_SHELL_FOLDERS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 const HKLM_PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
+/// 严格校验字符串本身已是可信的本地磁盘绝对路径（绝不调用 `std::path::absolute()` 拼接进程 CWD），
+/// 同时拒绝任何残留 `%` 变量、`.`/`..` 遍历段（含 `\\?\` 逐字面形式）、UNC 与设备命名空间路径。
+fn validate_strict_local_absolute_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('%') {
+        return None;
+    }
+    let path = Path::new(raw);
+    reject_dot_path_segments(path).ok()?;
+    let cleaned = strip_verbatim_drive_prefix(path);
+    if !is_trusted_local_absolute_path(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// 仅当 `input` 以 `token_lower`（不区分 ASCII 大小写）开头且紧跟路径分隔符与非空子路径时返回尾部（含前导分隔符）。
+fn strip_leading_token_with_sep<'a>(input: &'a str, token_lower: &str) -> Option<&'a str> {
+    let prefix = input.get(..token_lower.len())?;
+    if !prefix.eq_ignore_ascii_case(token_lower) {
+        return None;
+    }
+    let rest = input.get(token_lower.len()..)?;
+    if (rest.starts_with('\\') || rest.starts_with('/')) && rest.len() > 1 {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 /// 仅用 Win32 `GetSystemDirectoryW` 解析的系统盘符（如 `C:`）展开 `HKLM\...\ProfileList\<SID>\ProfileImagePath`
-/// 中的 `%SystemDrive%`（绝不读取可变进程环境变量），并拒绝其余 `%...%`、目录遍历段与非本地路径。
+/// 开头的 `%SystemDrive%\...`（绝不读取可变进程环境变量、绝不拼接 CWD），并拒绝其余 `%...%`、相对路径、遍历段与非本地路径。
 fn expand_system_drive_token(raw: &str, system_drive: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let drive_clean = system_drive.trim().trim_end_matches('\\');
+    let drive_clean = system_drive.trim().trim_end_matches(['\\', '/']);
     let d_bytes = drive_clean.as_bytes();
     if d_bytes.len() != 2 || !d_bytes[0].is_ascii_alphabetic() || d_bytes[1] != b':' {
         return None;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let needle = "%systemdrive%";
-    let mut expanded = String::with_capacity(trimmed.len() + 2);
-    let mut cursor = 0usize;
-    while let Some(rel_pos) = lower[cursor..].find(needle) {
-        let abs_pos = cursor + rel_pos;
-        expanded.push_str(&trimmed[cursor..abs_pos]);
-        expanded.push_str(drive_clean);
-        cursor = abs_pos + needle.len();
-    }
-    expanded.push_str(&trimmed[cursor..]);
+    let expanded = if let Some(rest) = strip_leading_token_with_sep(trimmed, "%systemdrive%") {
+        format!("{drive_clean}{rest}")
+    } else {
+        trimmed.to_string()
+    };
 
-    if expanded.contains('%') {
-        return None;
-    }
-    let validated = validate_clean_local_path(Path::new(&expanded)).ok()?;
-    let cleaned = strip_verbatim_drive_prefix(&validated);
-    if !is_trusted_local_absolute_path(&cleaned) {
-        return None;
-    }
-    Some(cleaned)
+    validate_strict_local_absolute_path(&expanded)
 }
 
 fn trusted_system_drive_prefix() -> io::Result<String> {
@@ -1405,41 +1420,23 @@ fn trusted_system_drive_prefix() -> io::Result<String> {
     }
 }
 
-/// 仅用系统级 `HKLM\...\ProfileList\<SID>\ProfileImagePath` 展开现代 `User Shell Folders` 中的 `%USERPROFILE%`，
-/// 绝不读取可变进程环境变量，且拒绝残留其他 `%...%` 变量或目录遍历段。
+/// 仅用系统级 `HKLM\...\ProfileList\<SID>\ProfileImagePath` 展开现代 `User Shell Folders` 开头的 `%USERPROFILE%\...`，
+/// 绝不读取可变进程环境变量或拼接进程 CWD，且拒绝相对路径、残留其他 `%...%` 变量或目录遍历段。
 fn expand_user_profile_token(raw: &str, hklm_profile_dir: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let profile_clean = hklm_profile_dir.trim().trim_end_matches('\\');
-    if profile_clean.is_empty() || profile_clean.contains('%') {
-        return None;
-    }
+    let profile_clean = hklm_profile_dir.trim().trim_end_matches(['\\', '/']);
+    let profile_path = validate_strict_local_absolute_path(profile_clean)?;
 
-    // 不区分大小写仅替换 `%USERPROFILE%`
-    let lower = trimmed.to_ascii_lowercase();
-    let needle = "%userprofile%";
-    let mut expanded = String::with_capacity(trimmed.len() + profile_clean.len());
-    let mut cursor = 0usize;
-    while let Some(rel_pos) = lower[cursor..].find(needle) {
-        let abs_pos = cursor + rel_pos;
-        expanded.push_str(&trimmed[cursor..abs_pos]);
-        expanded.push_str(profile_clean);
-        cursor = abs_pos + needle.len();
-    }
-    expanded.push_str(&trimmed[cursor..]);
+    let expanded = if let Some(rest) = strip_leading_token_with_sep(trimmed, "%userprofile%") {
+        format!("{}{}", profile_path.to_string_lossy(), rest)
+    } else {
+        trimmed.to_string()
+    };
 
-    if expanded.contains('%') {
-        return None;
-    }
-    let candidate = PathBuf::from(&expanded);
-    let validated = validate_clean_local_path(&candidate).ok()?;
-    let cleaned = strip_verbatim_drive_prefix(&validated);
-    if !is_trusted_local_absolute_path(&cleaned) {
-        return None;
-    }
-    Some(cleaned)
+    validate_strict_local_absolute_path(&expanded)
 }
 
 /// 通过 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 获取系统权威的 LocalAppData 路径（并做可信本地路径校验）；
@@ -5047,6 +5044,23 @@ mod tests {
             expand_system_drive_token(r"\\attacker\share\Users\Evil", "C:"),
             None
         );
+        // 严禁拼接进程 CWD：相对路径、缺少分隔符或非开头的 %SystemDrive% 必须一律拒绝
+        for bad in [
+            r"Users\Alice",
+            r"\Users\Alice",
+            r"C:Users\Alice",
+            r"%SystemDrive%",
+            r"%SystemDrive%\",
+            r"%SystemDrive%evil",
+            r"C:\foo\%SystemDrive%\bar",
+            r"\\?\C:\Users\..\Windows",
+        ] {
+            assert_eq!(
+                expand_system_drive_token(bad, "C:"),
+                None,
+                "expand_system_drive_token must reject '{bad}'"
+            );
+        }
 
         assert_eq!(
             expand_user_profile_token(r"%USERPROFILE%\AppData\Local", r"C:\Users\Alice"),
@@ -5055,6 +5069,10 @@ mod tests {
         assert_eq!(
             expand_user_profile_token(r"%userprofile%\AppData\Local", r"D:\Profiles\Bob\"),
             Some(PathBuf::from(r"D:\Profiles\Bob\AppData\Local"))
+        );
+        assert_eq!(
+            expand_user_profile_token(r"D:\Custom\Local", r"C:\Users\Alice"),
+            Some(PathBuf::from(r"D:\Custom\Local"))
         );
         assert_eq!(
             expand_user_profile_token(r"%LOCALAPPDATA%\Evil", r"C:\Users\Alice"),
@@ -5067,6 +5085,27 @@ mod tests {
         assert_eq!(
             expand_user_profile_token(r"\\attacker\share\Local", r"C:\Users\Alice"),
             None
+        );
+        for bad in [
+            r"AppData\Local",
+            r"\AppData\Local",
+            r"C:AppData\Local",
+            r"%USERPROFILE%",
+            r"%USERPROFILE%\",
+            r"%USERPROFILE%evil",
+            r"C:\foo\%USERPROFILE%\bar",
+            r"\\?\C:\Users\Alice\..\Local",
+        ] {
+            assert_eq!(
+                expand_user_profile_token(bad, r"C:\Users\Alice"),
+                None,
+                "expand_user_profile_token must reject '{bad}'"
+            );
+        }
+        assert_eq!(
+            expand_user_profile_token(r"%USERPROFILE%\AppData\Local", r"Users\Alice"),
+            None,
+            "relative hklm_profile_dir must be rejected"
         );
 
         // 2. 真实读取系统级 HKLM ProfileList\<SID>\ProfileImagePath + User Shell Folders 回退链（绝不写注册表）
