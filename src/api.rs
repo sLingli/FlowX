@@ -1709,7 +1709,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_p2_7_readonly_status_endpoints_return_503_after_shutdown() {
-        let (sd_tx, _sd_rx) = watch::channel(true);
         let cases: &[(&str, &str, Option<&str>)] = &[
             ("GET", "/api/health", None),
             ("GET", "/api/system", None),
@@ -1727,15 +1726,107 @@ mod tests {
             ),
             ("POST", "/api/connections/kill", Some(r#"{"id":1}"#)),
             ("POST", "/api/autostart", Some(r#"{"enabled":false}"#)),
+            (
+                "POST",
+                "/api/nodes",
+                Some(r#"{"name":"N","protocol":"SOCKS5","server_addr":"10.0.0.1:1080"}"#),
+            ),
+            ("POST", "/api/rules/default", Some(r#"{"action":"Direct"}"#)),
         ];
-        for &(method, endpoint, body) in cases {
+
+        // 拆测全部 3 种停机状态组合：
+        // 1) 仅 lifecycle_state == LIFECYCLE_SHUTTING_DOWN（HTTP shutdown CAS 已置位、watch 尚未广播）
+        // 2) 仅 shutdown_tx == true（外部 Ctrl+C / WM_ENDSESSION，lifecycle_state 仍为 IDLE）
+        // 3) (LIFECYCLE_ELEVATING, shutdown_tx == true)（提权弹窗期间收到外部停机信号，09b1751 重点收敛分支）
+        let state_combos: &[(&str, u8, bool)] = &[
+            (
+                "lifecycle_shutting_down_only",
+                LIFECYCLE_SHUTTING_DOWN,
+                false,
+            ),
+            ("shutdown_tx_only_idle", LIFECYCLE_IDLE, true),
+            ("elevating_with_shutdown_tx", LIFECYCLE_ELEVATING, true),
+        ];
+
+        for &(combo_label, lifecycle_val, watch_val) in state_combos {
+            let (sd_tx, _sd_rx) = watch::channel(watch_val);
+            for &(method, endpoint, body) in cases {
+                let mgr = Arc::new(ConnectionManager::new());
+                let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+                let nodes = Arc::new(RwLock::new(HashMap::new()));
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let a = l.local_addr().unwrap();
+                let p = a.port();
+                let tx_clone = sd_tx.clone();
+                let h = tokio::spawn(async move {
+                    let (stream, _) = l.accept().await.unwrap();
+                    handle_api_request(
+                        stream,
+                        p,
+                        Arc::new(vec![p]),
+                        mgr,
+                        re,
+                        nodes,
+                        None,
+                        None,
+                        None,
+                        Some(tx_clone),
+                        Arc::new(Semaphore::new(4)),
+                        Arc::new(Semaphore::new(4)),
+                        Arc::new(Mutex::new(())),
+                        Arc::new(Mutex::new(())),
+                        Arc::new(AtomicU8::new(lifecycle_val)),
+                        None,
+                        None,
+                        Duration::from_secs(1),
+                        Instant::now(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let req = if let Some(b) = body {
+                    format!(
+                        "{method} {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+                        b.len()
+                    )
+                } else {
+                    format!("{method} {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n")
+                };
+                let resp = raw_http(a, &req).await;
+                h.await.unwrap();
+                assert!(
+                    resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "[{combo_label}] {method} {endpoint} after shutdown must return 503, got: {resp}"
+                );
+                assert!(
+                    resp.contains("ERR_SERVER_SHUTTING_DOWN"),
+                    "[{combo_label}] {method} {endpoint} missing ERR_SERVER_SHUTTING_DOWN: {resp}"
+                );
+            }
+        }
+
+        // 4) 锁后复检分支：请求进入时未停机，但在等待 mutation_lock / autostart_lock 期间收到停机信号
+        //    （即便同时处于 LIFECYCLE_ELEVATING），拿到锁后必须立即返回 503 ERR_SERVER_SHUTTING_DOWN 且不执行写入
+        for &(endpoint, body, use_autostart_lock) in &[
+            ("/api/rules/default", r#"{"action":"Block"}"#, false),
+            ("/api/autostart", r#"{"enabled":false}"#, true),
+        ] {
             let mgr = Arc::new(ConnectionManager::new());
             let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
             let nodes = Arc::new(RwLock::new(HashMap::new()));
+            let (sd_tx, _sd_rx) = watch::channel(false);
+            let mut_lock = Arc::new(Mutex::new(()));
+            let as_lock = Arc::new(Mutex::new(()));
+            let held_guard = if use_autostart_lock {
+                as_lock.clone().lock_owned().await
+            } else {
+                mut_lock.clone().lock_owned().await
+            };
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let a = l.local_addr().unwrap();
             let p = a.port();
             let tx_clone = sd_tx.clone();
+            let re_check = Arc::clone(&re);
             let h = tokio::spawn(async move {
                 let (stream, _) = l.accept().await.unwrap();
                 handle_api_request(
@@ -1751,32 +1842,33 @@ mod tests {
                     Some(tx_clone),
                     Arc::new(Semaphore::new(4)),
                     Arc::new(Semaphore::new(4)),
-                    Arc::new(Mutex::new(())),
-                    Arc::new(Mutex::new(())),
-                    Arc::new(AtomicU8::new(LIFECYCLE_SHUTTING_DOWN)),
+                    mut_lock,
+                    as_lock,
+                    Arc::new(AtomicU8::new(LIFECYCLE_ELEVATING)),
                     None,
                     None,
-                    Duration::from_secs(1),
+                    Duration::from_secs(2),
                     Instant::now(),
                 )
                 .await
                 .unwrap();
             });
-            let req = if let Some(b) = body {
-                format!(
-                    "{method} {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
-                    b.len()
-                )
-            } else {
-                format!("{method} {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n\r\n")
-            };
-            let resp = raw_http(a, &req).await;
+            let req = format!(
+                "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let client_task = tokio::spawn(async move { raw_http(a, &req).await });
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = sd_tx.send(true);
+            drop(held_guard);
+            let resp = client_task.await.unwrap();
             h.await.unwrap();
             assert!(
                 resp.starts_with("HTTP/1.1 503 Service Unavailable"),
-                "{method} {endpoint} after shutdown must return 503, got: {resp}"
+                "[post-lock] POST {endpoint} must return 503 after shutdown during lock wait: {resp}"
             );
             assert!(resp.contains("ERR_SERVER_SHUTTING_DOWN"));
+            assert_eq!(re_check.default_action(), Action::Direct);
         }
     }
 }

@@ -1739,5 +1739,50 @@ mod tests {
             Some(no_cfg_xml),
             "custom/configless prior task XML must be restored verbatim on dual-entry rollback"
         );
+
+        // 6. P2-6 双项并存（has_task && has_run）双故障回滚：
+        //    Standard -> Elevated 覆盖计划任务成功，删 Run 失败，随后回滚 restore_elevated_task_xml 也失败，
+        //    必须同时暴露主错误与回滚恢复失败详情
+        let df_dual = MockAutostartBackend::new(true, false);
+        {
+            let mut st = df_dual.state.lock().unwrap();
+            st.task_xml = Some(build_scheduled_task_xml(
+                &old_target,
+                "S-1-5-21-1000-2000-3000-1001",
+            ));
+            st.run_command = Some(build_run_command_line(&old_target));
+            st.run_value_exists = true;
+        }
+        {
+            let mut f = df_dual.faults.lock().unwrap();
+            f.fail_remove_run = Some(AutostartError::BackendFailed(
+                "dual reg delete denied".into(),
+            ));
+            f.fail_restore_task = Some(AutostartError::BackendFailed(
+                "dual com restore failed".into(),
+            ));
+        }
+        let df_dual_err = apply_autostart_with_backend(
+            &df_dual,
+            true,
+            AutostartModePreference::Elevated,
+            true,
+            &new_exe,
+            &new_cfg,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            df_dual_err.contains("dual reg delete denied"),
+            "{df_dual_err}"
+        );
+        assert!(
+            df_dual_err.contains("rollback also failed"),
+            "{df_dual_err}"
+        );
+        assert!(
+            df_dual_err.contains("dual com restore failed"),
+            "{df_dual_err}"
+        );
     }
 }

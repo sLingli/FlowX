@@ -1325,6 +1325,59 @@ const USER_SHELL_FOLDERS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 const HKLM_PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
+/// 仅用 Win32 `GetSystemDirectoryW` 解析的系统盘符（如 `C:`）展开 `HKLM\...\ProfileList\<SID>\ProfileImagePath`
+/// 中的 `%SystemDrive%`（绝不读取可变进程环境变量），并拒绝其余 `%...%`、目录遍历段与非本地路径。
+fn expand_system_drive_token(raw: &str, system_drive: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let drive_clean = system_drive.trim().trim_end_matches('\\');
+    let d_bytes = drive_clean.as_bytes();
+    if d_bytes.len() != 2 || !d_bytes[0].is_ascii_alphabetic() || d_bytes[1] != b':' {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let needle = "%systemdrive%";
+    let mut expanded = String::with_capacity(trimmed.len() + 2);
+    let mut cursor = 0usize;
+    while let Some(rel_pos) = lower[cursor..].find(needle) {
+        let abs_pos = cursor + rel_pos;
+        expanded.push_str(&trimmed[cursor..abs_pos]);
+        expanded.push_str(drive_clean);
+        cursor = abs_pos + needle.len();
+    }
+    expanded.push_str(&trimmed[cursor..]);
+
+    if expanded.contains('%') {
+        return None;
+    }
+    let validated = validate_clean_local_path(Path::new(&expanded)).ok()?;
+    let cleaned = strip_verbatim_drive_prefix(&validated);
+    if !is_trusted_local_absolute_path(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn trusted_system_drive_prefix() -> io::Result<String> {
+    let cmd_exe = resolve_system32_executable("cmd.exe")?;
+    let s = cmd_exe.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Ok(s[..2].to_string())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Unable to extract system drive from '{}'",
+                cmd_exe.display()
+            ),
+        ))
+    }
+}
+
 /// 仅用系统级 `HKLM\...\ProfileList\<SID>\ProfileImagePath` 展开现代 `User Shell Folders` 中的 `%USERPROFILE%`，
 /// 绝不读取可变进程环境变量，且拒绝残留其他 `%...%` 变量或目录遍历段。
 fn expand_user_profile_token(raw: &str, hklm_profile_dir: &str) -> Option<PathBuf> {
@@ -1465,24 +1518,20 @@ fn query_local_app_data_from_hklm_profile() -> io::Result<PathBuf> {
         .map_err(|e| io::Error::other(e.to_string()))?;
     let profile_raw = profile_val
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && !s.contains('%'))
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("HKLM ProfileList\\{user_sid}\\ProfileImagePath is missing or unexpanded"),
+                format!("HKLM ProfileList\\{user_sid}\\ProfileImagePath is missing or empty"),
             )
         })?;
-    let profile_path =
-        strip_verbatim_drive_prefix(&validate_clean_local_path(Path::new(&profile_raw))?);
-    if !is_trusted_local_absolute_path(&profile_path) {
-        return Err(io::Error::new(
+    let system_drive = trusted_system_drive_prefix()?;
+    let profile_path = expand_system_drive_token(&profile_raw, &system_drive).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "Untrusted HKLM ProfileImagePath '{}'",
-                profile_path.display()
-            ),
-        ));
-    }
+            format!("Untrusted or unexpandable HKLM ProfileImagePath '{profile_raw}'"),
+        )
+    })?;
 
     if let Ok((Some(usf_raw), _)) =
         reg.query_string_value_with_presence(USER_SHELL_FOLDERS_SUBKEY, "Local AppData")
@@ -4810,7 +4859,31 @@ mod tests {
             }
         }
 
-        // 1. expand_user_profile_token 仅允许使用 HKLM ProfileImagePath 展开 %USERPROFILE%，拒绝其余环境变量/UNC/遍历
+        // 1. expand_system_drive_token & expand_user_profile_token：
+        //    支持 HKLM ProfileImagePath 中的 %SystemDrive%（仅用 GetSystemDirectoryW 系统盘符展开），
+        //    拒绝其余环境变量/UNC/遍历
+        assert_eq!(
+            expand_system_drive_token(r"%SystemDrive%\Users\Alice", "C:"),
+            Some(PathBuf::from(r"C:\Users\Alice"))
+        );
+        assert_eq!(
+            expand_system_drive_token(r"%systemdrive%\Users\Bob", "D:"),
+            Some(PathBuf::from(r"D:\Users\Bob"))
+        );
+        assert_eq!(
+            expand_system_drive_token(r"C:\Users\Carol", "C:"),
+            Some(PathBuf::from(r"C:\Users\Carol"))
+        );
+        assert_eq!(expand_system_drive_token(r"%TEMP%\Users\Evil", "C:"), None);
+        assert_eq!(
+            expand_system_drive_token(r"%SystemDrive%\Users\..\Windows", "C:"),
+            None
+        );
+        assert_eq!(
+            expand_system_drive_token(r"\\attacker\share\Users\Evil", "C:"),
+            None
+        );
+
         assert_eq!(
             expand_user_profile_token(r"%USERPROFILE%\AppData\Local", r"C:\Users\Alice"),
             Some(PathBuf::from(r"C:\Users\Alice\AppData\Local"))
@@ -4881,10 +4954,38 @@ mod tests {
         assert_eq!(dir_del_err.kind(), io::ErrorKind::PermissionDenied);
         assert!(sub_dir.exists());
 
-        // 4. ComVariant::from_bstr ABI 布局校验（纯内存，不触碰任务计划程序）
+        // 4. ComVariant::from_bstr ABI 布局校验与 register_task_via_com 零副作用调用验证
         let fake_bstr = 0x1234_5678usize as Bstr;
         let v = ComVariant::from_bstr(fake_bstr);
         assert_eq!(v.vt, VT_BSTR);
         assert_eq!(v.data[0], fake_bstr as usize as u64);
+
+        assert_eq!(
+            split_task_folder_and_name(r"\FlowX\AutoStart"),
+            (r"\FlowX", "AutoStart")
+        );
+        assert_eq!(split_task_folder_and_name(r"\RootTask"), (r"\", "RootTask"));
+        assert_eq!(split_task_folder_and_name(r"\FlowX\"), (r"\FlowX", ""));
+        assert!(matches!(
+            register_task_via_com(r"\FlowX\", "<Task/>", "S-1-5-18"),
+            ComTaskRegister::Failed(_) | ComTaskRegister::ComUnavailable(_)
+        ));
+        // 在根任务目录 `\`（不创建任何文件夹）传入非法 XML，验证 COM RegisterTask (slot 16) 真实调用路径
+        // 无论标准用户还是管理员运行均被安全拒绝且绝不在任务计划程序留下任何项
+        if !is_low_integrity_process() {
+            let sid = current_user_sid_string().unwrap();
+            let reg_res = register_task_via_com(
+                r"\__FlowX_InvalidXml_ComSlot16_Probe__",
+                "<InvalidTaskXml/>",
+                &sid,
+            );
+            assert!(
+                matches!(
+                    reg_res,
+                    ComTaskRegister::Failed(_) | ComTaskRegister::AccessDenied
+                ),
+                "malformed XML COM RegisterTask probe must fail cleanly without registering: {reg_res:?}"
+            );
+        }
     }
 }
