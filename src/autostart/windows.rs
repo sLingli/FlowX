@@ -5195,7 +5195,7 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        drop(guard);
+
         // 8. 8.3 短名祖先兼容与 UNC/设备路径统一拦截
         assert!(is_direct_child_final_path(
             r"\\?\C:\Users",
@@ -5303,6 +5303,7 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
+        drop(guard);
     }
 
     #[test]
