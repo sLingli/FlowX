@@ -49,6 +49,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const FILE_LIST_DIRECTORY: u32 = 0x0001;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
 const FILE_WRITE_DATA: u32 = 0x0002;
 const FILE_APPEND_DATA: u32 = 0x0004;
@@ -67,11 +68,14 @@ const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const NT_FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const STATUS_NO_MORE_FILES: i32 = 0x8000_0006u32 as i32;
+const STATUS_NO_SUCH_FILE: i32 = 0xC000_000Fu32 as i32;
 const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
 const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BAu32 as i32;
 const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103u32 as i32;
-const FILE_RENAME_INFO_CLASS: u32 = 3;
-const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
+const NT_FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+const NT_FILE_NAMES_INFORMATION_CLASS: u32 = 12;
+const NT_FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
 const VOLUME_NAME_DOS: u32 = 0;
 const MAX_REG_VALUE_BYTES: usize = 64 * 1024;
 
@@ -1251,11 +1255,18 @@ struct FileDispositionInfo {
 
 const _: () = assert!(std::mem::size_of::<FileDispositionInfo>() == 1);
 
+#[repr(C)]
+struct FileNamesInfoHeader {
+    next_entry_offset: u32,
+    file_index: u32,
+    file_name_length: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<FileNamesInfoHeader>() == 12);
+
 type GetFileInformationByHandleFn =
     unsafe extern "system" fn(HANDLE, *mut ByHandleFileInformation) -> i32;
 type GetFinalPathNameByHandleWFn = unsafe extern "system" fn(HANDLE, *mut u16, u32, u32) -> u32;
-type SetFileInformationByHandleFn =
-    unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
 type ShGetKnownFolderPathFn =
     unsafe extern "system" fn(*const Guid, u32, HANDLE, *mut *mut u16) -> i32;
 type CoTaskMemFreeFn = unsafe extern "system" fn(*mut c_void);
@@ -1264,7 +1275,6 @@ struct Kernel32FileApi {
     _module: usize,
     get_file_info: GetFileInformationByHandleFn,
     get_final_path: GetFinalPathNameByHandleWFn,
-    set_file_info: SetFileInformationByHandleFn,
 }
 
 static KERNEL32_FILE_API: OnceLock<Option<Kernel32FileApi>> = OnceLock::new();
@@ -1287,12 +1297,6 @@ fn load_kernel32_file_api() -> Option<&'static Kernel32FileApi> {
                 FreeLibrary(k32);
                 return None;
             };
-            let Some(p_set) =
-                GetProcAddress(k32, c"SetFileInformationByHandle".as_ptr().cast::<u8>())
-            else {
-                FreeLibrary(k32);
-                return None;
-            };
             Some(Kernel32FileApi {
                 _module: k32 as usize,
                 get_file_info: std::mem::transmute::<
@@ -1303,10 +1307,6 @@ fn load_kernel32_file_api() -> Option<&'static Kernel32FileApi> {
                     unsafe extern "system" fn() -> isize,
                     GetFinalPathNameByHandleWFn,
                 >(p_final),
-                set_file_info: std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    SetFileInformationByHandleFn,
-                >(p_set),
             })
         })
         .as_ref()
@@ -1645,11 +1645,33 @@ type NtCreateFileFn = unsafe extern "system" fn(
     ea_buffer: *mut c_void,
     ea_length: u32,
 ) -> i32;
+type NtSetInformationFileFn = unsafe extern "system" fn(
+    file_handle: HANDLE,
+    io_status_block: *mut IoStatusBlock,
+    file_information: *const c_void,
+    length: u32,
+    file_information_class: u32,
+) -> i32;
+type NtQueryDirectoryFileFn = unsafe extern "system" fn(
+    file_handle: HANDLE,
+    event: HANDLE,
+    apc_routine: *mut c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut IoStatusBlock,
+    file_information: *mut c_void,
+    length: u32,
+    file_information_class: u32,
+    return_single_entry: u8,
+    file_name: *const UnicodeString,
+    restart_scan: u8,
+) -> i32;
 type RtlNtStatusToDosErrorFn = unsafe extern "system" fn(status: i32) -> u32;
 
 struct NtdllFileApi {
     _module: usize,
     nt_create_file: NtCreateFileFn,
+    nt_set_information_file: NtSetInformationFileFn,
+    nt_query_directory_file: NtQueryDirectoryFileFn,
     rtl_ntstatus_to_dos_error: RtlNtStatusToDosErrorFn,
 }
 
@@ -1666,6 +1688,16 @@ fn load_ntdll_file_api() -> Option<&'static NtdllFileApi> {
                 FreeLibrary(ntdll);
                 return None;
             };
+            let Some(p_set) = GetProcAddress(ntdll, c"NtSetInformationFile".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(ntdll);
+                return None;
+            };
+            let Some(p_qdir) = GetProcAddress(ntdll, c"NtQueryDirectoryFile".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(ntdll);
+                return None;
+            };
             let Some(p_err) = GetProcAddress(ntdll, c"RtlNtStatusToDosError".as_ptr().cast::<u8>())
             else {
                 FreeLibrary(ntdll);
@@ -1677,6 +1709,14 @@ fn load_ntdll_file_api() -> Option<&'static NtdllFileApi> {
                     unsafe extern "system" fn() -> isize,
                     NtCreateFileFn,
                 >(p_create),
+                nt_set_information_file: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    NtSetInformationFileFn,
+                >(p_set),
+                nt_query_directory_file: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    NtQueryDirectoryFileFn,
+                >(p_qdir),
                 rtl_ntstatus_to_dos_error: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
                     RtlNtStatusToDosErrorFn,
@@ -1759,6 +1799,15 @@ fn open_or_create_dir_relative(
     parent_final: &str,
     child_name: &str,
 ) -> io::Result<(std::fs::File, String)> {
+    open_or_create_dir_relative_with_access(parent_dir, parent_final, child_name, 0)
+}
+
+fn open_or_create_dir_relative_with_access(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    child_name: &str,
+    extra_access: u32,
+) -> io::Result<(std::fs::File, String)> {
     validate_single_child_segment(child_name)?;
     let api = load_ntdll_file_api()
         .ok_or_else(|| io::Error::other("ntdll.dll NtCreateFile unavailable"))?;
@@ -1779,7 +1828,7 @@ fn open_or_create_dir_relative(
         security_descriptor: std::ptr::null_mut(),
         security_quality_of_service: std::ptr::null_mut(),
     };
-    let desired_access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE_ACCESS;
+    let desired_access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE_ACCESS | extra_access;
     let create_opts =
         FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT;
 
@@ -2079,8 +2128,15 @@ fn ensure_no_reparse_ancestors(path: &Path) -> io::Result<()> {
 /// 以 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` 打开目录句柄，
 /// 原子验证其属性非重解析点且确为目录，并返回句柄与内核解析后的规范最终路径（兼容 8.3 短路径与 SUBST）。
 fn open_verified_dir_handle(dir: &Path) -> io::Result<(std::fs::File, String)> {
+    open_verified_dir_handle_with_access(dir, 0)
+}
+
+fn open_verified_dir_handle_with_access(
+    dir: &Path,
+    extra_access: u32,
+) -> io::Result<(std::fs::File, String)> {
     let dir_file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE_ACCESS)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE_ACCESS | extra_access)
         .share_mode(FILE_SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir)?;
@@ -2105,13 +2161,16 @@ fn open_verified_dir_handle(dir: &Path) -> io::Result<(std::fs::File, String)> {
     Ok((dir_file, final_path))
 }
 
-fn verify_dir_handle_final_path(dir: &Path) -> io::Result<String> {
-    open_verified_dir_handle(dir).map(|(_, final_path)| final_path)
-}
-
 /// 从卷根开始全程基于已校验目录句柄执行内核级相对 `NtCreateFile` 逐级打开/创建目录，
 /// 彻底消除 `create_dir` 与后续路径校验之间的窄窗 TOCTOU，并返回末级目录句柄及内核规范路径。
 fn ensure_safe_dir_handle(dir: &Path) -> io::Result<(std::fs::File, String)> {
+    ensure_safe_dir_handle_with_access(dir, 0)
+}
+
+fn ensure_safe_dir_handle_with_access(
+    dir: &Path,
+    leaf_extra_access: u32,
+) -> io::Result<(std::fs::File, String)> {
     use std::path::Component;
 
     let abs = validate_clean_local_path(dir)?;
@@ -2152,9 +2211,20 @@ fn ensure_safe_dir_handle(dir: &Path) -> io::Result<(std::fs::File, String)> {
         ));
     }
 
-    let (mut cur_handle, mut cur_final) = open_verified_dir_handle(&root_path)?;
-    for seg in &normal_segments {
-        (cur_handle, cur_final) = open_or_create_dir_relative(&cur_handle, &cur_final, seg)?;
+    if normal_segments.is_empty() {
+        return open_verified_dir_handle_with_access(&root_path, leaf_extra_access);
+    }
+
+    let (mut cur_handle, mut cur_final) = open_verified_dir_handle_with_access(&root_path, 0)?;
+    let last_idx = normal_segments.len() - 1;
+    for (idx, seg) in normal_segments.iter().enumerate() {
+        let extra = if idx == last_idx {
+            leaf_extra_access
+        } else {
+            0
+        };
+        (cur_handle, cur_final) =
+            open_or_create_dir_relative_with_access(&cur_handle, &cur_final, seg, extra)?;
     }
     Ok((cur_handle, cur_final))
 }
@@ -2975,37 +3045,144 @@ fn is_security_policy_err(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none()
 }
 
-/// 以 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` + `DELETE | FILE_READ_ATTRIBUTES` 打开句柄，
-/// 在执行重命名或删除前先基于同一内核句柄原子校验：非重解析点、非目录、且最终路径严格位于已验父目录之下。
-/// 显式携带 `FILE_FLAG_BACKUP_SEMANTICS` 可防止目录/目录联接提前返回 OS `ERROR_ACCESS_DENIED(5)` 而掩盖安全策略拒绝。
-fn open_verified_delete_handle(
-    path: &Path,
-    expected_parent_final: &str,
-) -> io::Result<std::fs::File> {
-    let _file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid UTF-8 file name in '{}'", path.display()),
-            )
-        })?;
+/// 基于已打开且持有 `FILE_LIST_DIRECTORY` 的已验父目录句柄直接枚举子项名称（`ntdll!NtQueryDirectoryFile`），
+/// 全程不经路径重开父目录，彻底闭合 `read_dir` 的父级替换 TOCTOU 窗口。
+fn list_dir_names_by_handle(parent_dir: &std::fs::File) -> io::Result<Vec<String>> {
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtQueryDirectoryFile unavailable"))?;
+    let mut buf = vec![0u64; 1024];
+    let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+    let mut names = Vec::new();
+    let mut restart_scan: u8 = 1;
+    let hdr_size = std::mem::size_of::<FileNamesInfoHeader>();
 
-    let file = std::fs::OpenOptions::new()
-        .access_mode(DELETE_ACCESS | FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let handle = file.as_raw_handle() as HANDLE;
+    loop {
+        let mut iosb = IoStatusBlock {
+            status_or_pointer: 0,
+            information: 0,
+        };
+        let status = unsafe {
+            (api.nt_query_directory_file)(
+                parent_dir.as_raw_handle() as HANDLE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut iosb,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes as u32,
+                NT_FILE_NAMES_INFORMATION_CLASS,
+                0,
+                std::ptr::null(),
+                restart_scan,
+            )
+        };
+        restart_scan = 0;
+        if status == STATUS_NO_MORE_FILES || status == STATUS_NO_SUCH_FILE {
+            break;
+        }
+        if status < 0 {
+            return Err(ntstatus_to_io_error(api, status));
+        }
+        let valid_bytes = iosb.information.min(buf_bytes);
+        if valid_bytes < hdr_size {
+            break;
+        }
+        let base = buf.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+        while offset + hdr_size <= valid_bytes {
+            let hdr =
+                unsafe { std::ptr::read_unaligned(base.add(offset).cast::<FileNamesInfoHeader>()) };
+            let name_bytes = hdr.file_name_length as usize;
+            if name_bytes.is_multiple_of(2) && offset + hdr_size + name_bytes <= valid_bytes {
+                let units = name_bytes / 2;
+                let mut wide = Vec::with_capacity(units);
+                let name_ptr = unsafe { base.add(offset + hdr_size).cast::<u16>() };
+                for i in 0..units {
+                    wide.push(unsafe { std::ptr::read_unaligned(name_ptr.add(i)) });
+                }
+                if let Ok(s) = String::from_utf16(&wide)
+                    && !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                {
+                    names.push(s);
+                }
+            }
+            if hdr.next_entry_offset == 0 {
+                break;
+            }
+            let Some(next) = offset.checked_add(hdr.next_entry_offset as usize) else {
+                break;
+            };
+            if next <= offset || next >= valid_bytes {
+                break;
+            }
+            offset = next;
+        }
+    }
+    Ok(names)
+}
+
+/// 基于已验父目录句柄核验潜在目标子项（若已存在）绝非重解析点或目录。
+fn ensure_child_not_reparse_relative(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    child_name: &str,
+) -> io::Result<()> {
+    validate_single_child_segment(child_name)?;
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtCreateFile unavailable"))?;
+    let mut name_wide: Vec<u16> = child_name.encode_utf16().collect();
+    let byte_len = u16::try_from(name_wide.len().saturating_mul(2))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "child name too long"))?;
+    let ustr = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len,
+        buffer: name_wide.as_mut_ptr(),
+    };
+    let oa = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent_dir.as_raw_handle() as HANDLE,
+        object_name: &ustr,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        (api.nt_create_file)(
+            &mut handle,
+            FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_ALL,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == STATUS_OBJECT_NAME_NOT_FOUND {
+        return Ok(());
+    }
+    if status < 0 || handle.is_null() {
+        return Err(ntstatus_to_io_error(api, status));
+    }
+    let _guard = unsafe { std::fs::File::from_raw_handle(handle as _) };
     let info = query_handle_file_info(handle)?;
     if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "Refusing handle operation on Windows reparse point '{}'",
-                path.display()
+                "Refusing to access Windows reparse point '{}\\{}'",
+                parent_final.trim_end_matches('\\'),
+                child_name
             ),
         ));
     }
@@ -3013,143 +3190,230 @@ fn open_verified_delete_handle(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "Refusing file handle operation on directory '{}'",
-                path.display()
+                "Refusing file target occupied by directory '{}\\{}'",
+                parent_final.trim_end_matches('\\'),
+                child_name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 基于已校验的父目录句柄执行相对 `NtCreateFile(NT_FILE_OPEN_REPARSE_POINT)` + `DELETE | FILE_READ_ATTRIBUTES` 打开子文件，
+/// 原子校验其非重解析点、非目录、且内核最终路径严格位于 `parent_final` 之下；
+/// 不传 `FILE_NON_DIRECTORY_FILE` 以便对目录或目录联接占位稳定返回安全策略 `PermissionDenied` 而非 OS 拒绝码。
+fn open_verified_delete_handle_relative(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    child_name: &str,
+) -> io::Result<std::fs::File> {
+    validate_single_child_segment(child_name)?;
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtCreateFile unavailable"))?;
+
+    let mut name_wide: Vec<u16> = child_name.encode_utf16().collect();
+    let byte_len = u16::try_from(name_wide.len().saturating_mul(2))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file name too long"))?;
+    let ustr = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len,
+        buffer: name_wide.as_mut_ptr(),
+    };
+    let oa = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent_dir.as_raw_handle() as HANDLE,
+        object_name: &ustr,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        (api.nt_create_file)(
+            &mut handle,
+            DELETE_ACCESS | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_ALL,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status < 0 || handle.is_null() {
+        return Err(ntstatus_to_io_error(api, status));
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+    let info = query_handle_file_info(handle)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing handle operation on Windows reparse point '{}\\{}'",
+                parent_final.trim_end_matches('\\'),
+                child_name
+            ),
+        ));
+    }
+    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing file handle operation on directory '{}\\{}'",
+                parent_final.trim_end_matches('\\'),
+                child_name
             ),
         ));
     }
     let actual_final = query_handle_final_path(handle)?;
-    if !is_direct_child_final_path(expected_parent_final, &actual_final) {
+    if !is_direct_child_final_path(parent_final, &actual_final) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
                 "File handle final path '{}' escaped expected parent '{}'",
-                actual_final, expected_parent_final
+                actual_final, parent_final
             ),
         ));
     }
     Ok(file)
 }
 
-/// 基于已校验文件句柄执行同目录无替换重命名（`SetFileInformationByHandle(FileRenameInfo)`），
-/// 消除 `std::fs::rename` 在校验与重命名之间的路径 TOCTOU。
-fn rename_verified_file_by_handle(
-    src: &Path,
-    expected_parent_final: &str,
+/// 基于已校验的父目录句柄执行内核级相对重命名（`ntdll!NtSetInformationFile(FileRenameInformation)`，
+/// `RootDirectory = parent_dir` + 裸目标文件名、`ReplaceIfExists = 0`），彻底消除源与目标的父级路径重走 TOCTOU。
+fn rename_verified_file_by_handle_relative(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    src_name: &str,
     new_file_name: &str,
 ) -> io::Result<()> {
-    if new_file_name.is_empty()
-        || new_file_name == "."
-        || new_file_name == ".."
-        || new_file_name.contains('\\')
-        || new_file_name.contains('/')
-        || new_file_name.contains(':')
-        || new_file_name.chars().any(char::is_control)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid target file name '{new_file_name}'"),
-        ));
-    }
-    let file = open_verified_delete_handle(src, expected_parent_final)?;
-    let api = load_kernel32_file_api()
-        .ok_or_else(|| io::Error::other("kernel32.dll SetFileInformationByHandle unavailable"))?;
+    validate_single_child_segment(src_name)?;
+    validate_single_child_segment(new_file_name)?;
+    let file = open_verified_delete_handle_relative(parent_dir, parent_final, src_name)?;
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtSetInformationFile unavailable"))?;
 
-    let full_target = format!(
-        "{}\\{}",
-        expected_parent_final.trim_end_matches('\\'),
-        new_file_name
-    );
-    let name_wide: Vec<u16> = full_target.encode_utf16().collect();
+    let name_wide: Vec<u16> = new_file_name.encode_utf16().collect();
     let name_byte_len = u32::try_from(name_wide.len().saturating_mul(2))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target file name too long"))?;
     let name_offset = std::mem::offset_of!(FileRenameInfoPrefix, first_char);
-    let total_bytes = name_offset + (name_wide.len() + 1) * 2;
+    let total_bytes =
+        (name_offset + name_wide.len() * 2).max(std::mem::size_of::<FileRenameInfoPrefix>());
     let mut words = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
     let buf_bytes = words.as_mut_ptr().cast::<u8>();
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
     unsafe {
         let prefix = buf_bytes.cast::<FileRenameInfoPrefix>();
         (*prefix).replace_if_exists = 0;
-        (*prefix).root_directory = std::ptr::null_mut();
+        (*prefix).root_directory = parent_dir.as_raw_handle() as HANDLE;
         (*prefix).file_name_length = name_byte_len;
         let dst_u16 = buf_bytes.add(name_offset).cast::<u16>();
         std::ptr::copy_nonoverlapping(name_wide.as_ptr(), dst_u16, name_wide.len());
-        *dst_u16.add(name_wide.len()) = 0;
-        let ok = (api.set_file_info)(
+        let status = (api.nt_set_information_file)(
             file.as_raw_handle() as HANDLE,
-            FILE_RENAME_INFO_CLASS,
+            &mut iosb,
             buf_bytes.cast::<c_void>(),
             total_bytes as u32,
+            NT_FILE_RENAME_INFORMATION_CLASS,
         );
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        if status < 0 {
+            return Err(ntstatus_to_io_error(api, status));
         }
     }
     Ok(())
 }
 
-/// 基于已校验文件句柄标记删除（`SetFileInformationByHandle(FileDispositionInfo)`），
-/// 消除 `std::fs::remove_file` 的路径 TOCTOU 且永不跟随重解析点删除外部文件。
-fn delete_verified_file_by_handle(path: &Path, expected_parent_final: &str) -> io::Result<()> {
-    let file = open_verified_delete_handle(path, expected_parent_final)?;
-    let api = load_kernel32_file_api()
-        .ok_or_else(|| io::Error::other("kernel32.dll SetFileInformationByHandle unavailable"))?;
+/// 基于已校验的父目录句柄相对打开并标记删除（`ntdll!NtSetInformationFile(FileDispositionInformation)`），
+/// 消除路径重走 TOCTOU 且永不跟随重解析点或删除目录。
+fn delete_verified_file_by_handle_relative(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    child_name: &str,
+) -> io::Result<()> {
+    let file = open_verified_delete_handle_relative(parent_dir, parent_final, child_name)?;
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtSetInformationFile unavailable"))?;
     let disp = FileDispositionInfo { delete_file: 1 };
-    let ok = unsafe {
-        (api.set_file_info)(
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        (api.nt_set_information_file)(
             file.as_raw_handle() as HANDLE,
-            FILE_DISPOSITION_INFO_CLASS,
+            &mut iosb,
             (&disp as *const FileDispositionInfo).cast::<c_void>(),
             std::mem::size_of::<FileDispositionInfo>() as u32,
+            NT_FILE_DISPOSITION_INFORMATION_CLASS,
         )
     };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
+    if status < 0 {
+        return Err(ntstatus_to_io_error(api, status));
     }
     Ok(())
 }
 
-/// 两阶段安全轮转日志：全流程基于句柄级 `SetFileInformationByHandle` 重命名/删除，
-/// 先将 `flowx.log` 移至临时名，再安全替换 `flowx.log.prev`；
+/// 两阶段安全轮转日志：全程持有已校验的父目录句柄，通过 `NtQueryDirectoryFile` 枚举残留、
+/// 父句柄相对 `NtCreateFile` 打开并经 `NtSetInformationFile(FileRenameInformation, RootDirectory = parent_dir)` 重命名/删除，
+/// 先将 `flowx.log` 移至唯一临时名，再安全替换 `flowx.log.prev`；
 /// 若外部日志查看器无 `FILE_SHARE_DELETE` 锁住 `flowx.log` 或 `flowx.log.prev`，绝不提前破坏已有 `.prev` 历史日志。
 fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> {
-    ensure_no_reparse_ancestors(log_path)?;
-    ensure_no_reparse_ancestors(prev_path)?;
-    let parent = log_path.parent().ok_or_else(|| {
+    let abs_log = validate_clean_local_path(log_path)?;
+    let abs_prev = validate_clean_local_path(prev_path)?;
+    let parent = abs_log.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Log path '{}' has no parent directory", log_path.display()),
         )
     })?;
-    let parent_final = verify_dir_handle_final_path(parent)?;
-    let log_name = log_path
+    if abs_prev.parent() != Some(parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Log path '{}' and prev path '{}' must share the same parent directory",
+                log_path.display(),
+                prev_path.display()
+            ),
+        ));
+    }
+    let log_name = abs_log
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid log file name"))?;
-    let prev_name = prev_path
+    let prev_name = abs_prev
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid prev log file name"))?;
+    validate_single_child_segment(log_name)?;
+    validate_single_child_segment(prev_name)?;
 
-    // 尽力清理历史残留的 rotating / prev.bak 临时文件；
+    // 从卷根沿句柄校验全部祖先并全程持有已验证的父目录句柄（带 FILE_LIST_DIRECTORY）
+    let (parent_dir, parent_final) =
+        ensure_safe_dir_handle_with_access(parent, FILE_LIST_DIRECTORY)?;
+
+    // 尽力清理历史残留的 rotating / prev.bak 临时文件（直接基于已验 parent_dir 句柄枚举与相对删除）；
     // 若遇目录/重解析点占位必须立刻上抛安全策略错误，若旧 .bak 处于 STATUS_DELETE_PENDING（外部带 FILE_SHARE_DELETE 查看器未关闭）
     // 则跳过该旧名并继续使用本次唯一临时名，避免单次删除挂起锁死后续全部轮转。
-    if let Ok(entries) = std::fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
+    if let Ok(entry_names) = list_dir_names_by_handle(&parent_dir) {
+        for name_str in entry_names {
             if name_str == "flowx.log.rotating"
                 || name_str.starts_with("flowx.log.rotating.")
                 || name_str == "flowx.log.prev.bak"
                 || name_str.starts_with("flowx.log.prev.bak.")
             {
-                let p = entry.path();
-                ensure_not_reparse_point(&p)?;
-                match delete_verified_file_by_handle(&p, &parent_final) {
+                match delete_verified_file_by_handle_relative(&parent_dir, &parent_final, &name_str)
+                {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) if is_security_policy_err(&e) => return Err(e),
@@ -3163,37 +3427,67 @@ fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> 
     let pid = std::process::id();
     let staged_name = format!("flowx.log.rotating.{pid}.{seq}");
     let bak_name = format!("flowx.log.prev.bak.{pid}.{seq}");
-    let staged_path = log_path.with_file_name(&staged_name);
-    let bak_path = log_path.with_file_name(&bak_name);
-    ensure_not_reparse_point(&staged_path)?;
-    ensure_not_reparse_point(&bak_path)?;
+    ensure_child_not_reparse_relative(&parent_dir, &parent_final, &staged_name)?;
+    ensure_child_not_reparse_relative(&parent_dir, &parent_final, &bak_name)?;
 
-    // 阶段 1：通过已验证句柄独占移走当前 flowx.log；若因查看器占用失败则直接返回，完全不碰 .prev
-    match rename_verified_file_by_handle(log_path, &parent_final, &staged_name) {
+    // 阶段 1：通过已验证父句柄相对重命名独占移走当前 flowx.log；若因查看器占用失败则直接返回，完全不碰 .prev
+    match rename_verified_file_by_handle_relative(
+        &parent_dir,
+        &parent_final,
+        log_name,
+        &staged_name,
+    ) {
         Ok(()) => {}
         Err(e) if is_security_policy_err(&e) => return Err(e),
         Err(_) => return Ok(false),
     }
 
     // 阶段 2：将已有 .prev 移到唯一 .prev.bak.<pid>.<seq>，再把 staged 升级为 .prev；任何一步失败均无损回滚
-    let moved_prev = match rename_verified_file_by_handle(prev_path, &parent_final, &bak_name) {
+    let moved_prev = match rename_verified_file_by_handle_relative(
+        &parent_dir,
+        &parent_final,
+        prev_name,
+        &bak_name,
+    ) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) if is_security_policy_err(&e) => {
-            let _ = rename_verified_file_by_handle(&staged_path, &parent_final, log_name);
+            let _ = rename_verified_file_by_handle_relative(
+                &parent_dir,
+                &parent_final,
+                &staged_name,
+                log_name,
+            );
             return Err(e);
         }
         Err(_) => {
-            let _ = rename_verified_file_by_handle(&staged_path, &parent_final, log_name);
+            let _ = rename_verified_file_by_handle_relative(
+                &parent_dir,
+                &parent_final,
+                &staged_name,
+                log_name,
+            );
             return Ok(false);
         }
     };
 
-    if let Err(e) = rename_verified_file_by_handle(&staged_path, &parent_final, prev_name) {
+    if let Err(e) =
+        rename_verified_file_by_handle_relative(&parent_dir, &parent_final, &staged_name, prev_name)
+    {
         if moved_prev {
-            let _ = rename_verified_file_by_handle(&bak_path, &parent_final, prev_name);
+            let _ = rename_verified_file_by_handle_relative(
+                &parent_dir,
+                &parent_final,
+                &bak_name,
+                prev_name,
+            );
         }
-        let _ = rename_verified_file_by_handle(&staged_path, &parent_final, log_name);
+        let _ = rename_verified_file_by_handle_relative(
+            &parent_dir,
+            &parent_final,
+            &staged_name,
+            log_name,
+        );
         if is_security_policy_err(&e) {
             return Err(e);
         }
@@ -3201,7 +3495,7 @@ fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> 
     }
 
     if moved_prev {
-        let _ = delete_verified_file_by_handle(&bak_path, &parent_final);
+        let _ = delete_verified_file_by_handle_relative(&parent_dir, &parent_final, &bak_name);
     }
     Ok(true)
 }
@@ -5122,39 +5416,63 @@ mod tests {
             hklm_local.display()
         );
 
-        // 3. 基于句柄的 SetFileInformationByHandle 重命名与删除：
-        //    确保同目录无替换重命名精准落在目标目录（绝不漂移到 CWD），遇重名拒绝覆盖，且安全删除不碰目录
+        // 3. 基于已验父目录句柄的相对枚举、NtSetInformationFile(FileRenameInformation, RootDirectory=parent_dir)
+        //    与相对删除：确保同目录无替换重命名精准落在目标目录（绝不漂移到 CWD），遇重名拒绝覆盖，且安全删除不碰目录
         let dir = canonical_test_temp_dir("flowx_handle_ops");
         let _guard = TempDirGuard(dir.clone());
-        let parent_final = ensure_safe_dir(&dir).unwrap();
+        let (parent_dir, parent_final) =
+            ensure_safe_dir_handle_with_access(&dir, FILE_LIST_DIRECTORY).unwrap();
         let src = dir.join("orig.log");
         let dst = dir.join("renamed.log");
         let existing = dir.join("already.log");
         std::fs::write(&src, b"HANDLE_RENAME_PAYLOAD\n").unwrap();
         std::fs::write(&existing, b"DO_NOT_OVERWRITE\n").unwrap();
 
+        let listed = list_dir_names_by_handle(&parent_dir).unwrap();
+        assert!(listed.iter().any(|n| n == "orig.log"));
+        assert!(listed.iter().any(|n| n == "already.log"));
+
         // ReplaceIfExists=0：目标已存在时必须拒绝覆盖
-        assert!(rename_verified_file_by_handle(&src, &parent_final, "already.log").is_err());
+        assert!(
+            rename_verified_file_by_handle_relative(
+                &parent_dir,
+                &parent_final,
+                "orig.log",
+                "already.log"
+            )
+            .is_err()
+        );
         assert_eq!(
             std::fs::read_to_string(&existing).unwrap(),
             "DO_NOT_OVERWRITE\n"
         );
 
-        // 重命名到新文件名（在非 CWD 目录中完成）
-        rename_verified_file_by_handle(&src, &parent_final, "renamed.log").unwrap();
+        // 重命名到新文件名（使用 RootDirectory=parent_dir 裸文件名，精准留在非 CWD 目标目录内）
+        let cwd_leak_check = std::env::current_dir().unwrap().join("renamed.log");
+        rename_verified_file_by_handle_relative(
+            &parent_dir,
+            &parent_final,
+            "orig.log",
+            "renamed.log",
+        )
+        .unwrap();
         assert!(!src.exists());
+        assert!(!cwd_leak_check.exists());
         assert_eq!(
             std::fs::read_to_string(&dst).unwrap(),
             "HANDLE_RENAME_PAYLOAD\n"
         );
 
-        // 句柄删除普通文件成功，且对子目录拒绝
-        delete_verified_file_by_handle(&dst, &parent_final).unwrap();
+        // 句柄相对删除普通文件成功，且对子目录返回安全策略 PermissionDenied（raw_os_error 为 None）
+        delete_verified_file_by_handle_relative(&parent_dir, &parent_final, "renamed.log").unwrap();
         assert!(!dst.exists());
         let sub_dir = dir.join("sub_folder");
         std::fs::create_dir(&sub_dir).unwrap();
-        let dir_del_err = delete_verified_file_by_handle(&sub_dir, &parent_final).unwrap_err();
+        let dir_del_err =
+            delete_verified_file_by_handle_relative(&parent_dir, &parent_final, "sub_folder")
+                .unwrap_err();
         assert_eq!(dir_del_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(is_security_policy_err(&dir_del_err));
         assert!(sub_dir.exists());
 
         // 4. ComVariant::from_bstr ABI 布局校验、principal 参数模式与 register_task_via_com 零副作用调用验证
