@@ -208,12 +208,21 @@ pub(super) async fn cmd_autostart(opts: &GlobalCliOpts) -> Result<()> {
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// 判断规范化后的 `--api` 地址是否指向本机回环（`127.0.0.0/8`、`::1` 或 `localhost`）。
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// 判断规范化后的 `--api` 地址是否指向本机回环（`127.0.0.0/8`、`::1`、`::ffff:127.0.0.0/8` 或 `localhost`/`localhost.`）。
 /// 仅对本机回环 API 允许用返回的 PID 辅助等待本机进程退出，避免远程/容器节点返回远端 PID 误撞本机无关进程。
 pub(crate) fn is_loopback_api_addr(api_addr: &str) -> bool {
     let trimmed = api_addr.trim();
     if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
-        return sock.ip().is_loopback();
+        return is_loopback_ip(sock.ip());
     }
     let host = if let Some(rest) = trimmed.strip_prefix('[') {
         match rest.split_once("]:") {
@@ -226,11 +235,11 @@ pub(crate) fn is_loopback_api_addr(api_addr: &str) -> bool {
             None => return false,
         }
     };
-    if host.eq_ignore_ascii_case("localhost") {
+    let host_no_trailing_dot = host.strip_suffix('.').unwrap_or(host);
+    if host_no_trailing_dot.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    host.parse::<std::net::IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 pub(crate) fn is_flowx_process_image_path(
@@ -399,6 +408,190 @@ fn is_port_closed_io_error(e: &std::io::Error) -> bool {
     )
 }
 
+async fn resolve_unique_addrs(
+    api_addr: &str,
+    timeout: Duration,
+) -> Option<Vec<std::net::SocketAddr>> {
+    if let Ok(sock) = api_addr.trim().parse::<std::net::SocketAddr>() {
+        return Some(vec![sock]);
+    }
+    let iter = tokio::time::timeout(timeout, tokio::net::lookup_host(api_addr))
+        .await
+        .ok()?
+        .ok()?;
+    let mut addrs = Vec::new();
+    for addr in iter {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() { None } else { Some(addrs) }
+}
+
+/// 针对本机回环地址快速查询 Windows TCP 监听表（`GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)`）：
+/// - 返回 `Some(true)`：确认本机已无任何匹配监听套接字（<1ms 完成，避免 2s SYN 重传与 deadline 溢出）；
+/// - 返回 `Some(false)`：确认本机仍有精确匹配的监听套接字在运行；
+/// - 返回 `None`：表查询不可用或存在 `[::]` 双栈歧义，交由并发 `TcpStream::connect` 做最终权威探测。
+async fn check_local_tcp_listeners_closed(addrs: &[std::net::SocketAddr]) -> Option<bool> {
+    if addrs.is_empty() || !addrs.iter().all(|a| is_loopback_ip(a.ip())) {
+        return None;
+    }
+    let owned = addrs.to_vec();
+    tokio::task::spawn_blocking(move || check_local_tcp_listeners_closed_sync(&owned))
+        .await
+        .ok()?
+}
+
+fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> Option<Vec<Row>> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
+        return None;
+    }
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let mut buf = vec![0u8; (size as usize).saturating_add(4096)];
+    let mut cap = u32::try_from(buf.len()).ok()?;
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut cap,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc == NO_ERROR {
+            if buf.len() < table_offset {
+                return None;
+            }
+            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let row_size = std::mem::size_of::<Row>();
+            let max_rows = (buf.len().saturating_sub(table_offset)) / row_size.max(1);
+            let actual = count.min(max_rows);
+            let mut rows = Vec::with_capacity(actual);
+            for idx in 0..actual {
+                let ptr = unsafe {
+                    buf.as_ptr()
+                        .add(table_offset + idx * row_size)
+                        .cast::<Row>()
+                };
+                rows.push(unsafe { std::ptr::read_unaligned(ptr) });
+            }
+            return Some(rows);
+        }
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            let needed = (cap as usize).saturating_add(4096);
+            buf.resize(needed, 0);
+            cap = u32::try_from(buf.len()).ok()?;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn check_local_tcp_listeners_closed_sync(addrs: &[std::net::SocketAddr]) -> Option<bool> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let v4_rows = query_tcp_listener_rows::<MIB_TCPROW_OWNER_PID>(
+        AF_INET as u32,
+        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+    )?;
+    let v6_rows_opt = query_tcp_listener_rows::<MIB_TCP6ROW_OWNER_PID>(
+        AF_INET6 as u32,
+        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+    );
+    let need_v6 = addrs
+        .iter()
+        .any(|a| matches!(a.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none()));
+    if need_v6 && v6_rows_opt.is_none() {
+        return None;
+    }
+    let v6_rows = v6_rows_opt.unwrap_or_default();
+
+    let mut has_ambiguous_v6_wildcard = false;
+    for addr in addrs {
+        let port = addr.port();
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                if v4_rows.iter().any(|row| {
+                    let lp = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+                    if lp != port {
+                        return false;
+                    }
+                    let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                    lip.is_unspecified() || lip == v4
+                }) {
+                    return Some(false);
+                }
+                if v6_rows.iter().any(|row| {
+                    let lp = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+                    if lp != port {
+                        return false;
+                    }
+                    let lip = Ipv6Addr::from(row.ucLocalAddr);
+                    lip.is_unspecified() || lip.to_ipv4_mapped() == Some(v4)
+                }) {
+                    has_ambiguous_v6_wildcard = true;
+                }
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped()
+                    && v4_rows.iter().any(|row| {
+                        let lp = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+                        if lp != port {
+                            return false;
+                        }
+                        let lip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                        lip.is_unspecified() || lip == mapped_v4
+                    })
+                {
+                    return Some(false);
+                }
+                if v6_rows.iter().any(|row| {
+                    let lp = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+                    if lp != port {
+                        return false;
+                    }
+                    let lip = Ipv6Addr::from(row.ucLocalAddr);
+                    lip.is_unspecified() || lip == v6
+                }) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+
+    if has_ambiguous_v6_wildcard {
+        None
+    } else {
+        Some(true)
+    }
+}
+
 /// 解析目标地址的所有套接字（例如 `localhost:40080` 同时解析出 `[::1]:40080` 与 `127.0.0.1:40080`）并**并发**探测：
 /// - 只要任意地址仍能建立连接立即判 `StillOpen` 并取消其余探测；
 /// - 仅当全部解析出的地址均明确返回端口关闭错误时判 `Closed`；
@@ -408,22 +601,9 @@ async fn probe_api_port_closed_concurrent(
     attempt_timeout: Duration,
 ) -> PortProbeResult {
     let deadline = tokio::time::Instant::now() + attempt_timeout;
-    let resolved: Vec<std::net::SocketAddr> =
-        match tokio::time::timeout(attempt_timeout, tokio::net::lookup_host(api_addr)).await {
-            Ok(Ok(iter)) => {
-                let mut addrs = Vec::new();
-                for addr in iter {
-                    if !addrs.contains(&addr) {
-                        addrs.push(addr);
-                    }
-                }
-                addrs
-            }
-            Ok(Err(_)) | Err(_) => return PortProbeResult::Inconclusive,
-        };
-    if resolved.is_empty() {
+    let Some(resolved) = resolve_unique_addrs(api_addr, attempt_timeout).await else {
         return PortProbeResult::Inconclusive;
-    }
+    };
 
     let mut set = tokio::task::JoinSet::new();
     for addr in resolved.iter().copied() {
@@ -458,22 +638,44 @@ async fn probe_api_port_closed_concurrent(
 
 async fn wait_for_api_port_closed(api_addr: &str, deadline: tokio::time::Instant) -> Result<()> {
     let is_loopback = is_loopback_api_addr(api_addr);
+    let mut probed_once = false;
     loop {
         let now = tokio::time::Instant::now();
-        if now >= deadline {
+        if probed_once && now >= deadline {
             bail!(
                 "FlowX shutdown was requested at http://{}, but the daemon did not stop in time",
                 api_addr
             );
         }
         let remaining = deadline.saturating_duration_since(now);
-        // 本机回环连接已关闭端口时 Windows 默认约 2s 返回 WSAECONNREFUSED，为最后一次探测保底 2.5s；
-        // 远端地址严格不超过剩余 deadline，避免黑洞主机拖长超时。
-        let attempt_timeout = if is_loopback {
-            Duration::from_secs(3).min(remaining.max(Duration::from_millis(2500)))
-        } else {
-            Duration::from_secs(3).min(remaining)
-        };
+
+        // 本机回环先走 <1ms TCP 监听表确认：即使 PID 恰好在临近/跨过 deadline 时退出（!probed_once）也能
+        // 无溢出完成终验；且当端口仍监听时严格按剩余 deadline 退出，绝不额外溢出 2.5s。
+        if is_loopback {
+            let resolve_budget = remaining.clamp(Duration::from_millis(50), Duration::from_secs(1));
+            if let Some(addrs) = resolve_unique_addrs(api_addr, resolve_budget).await {
+                match check_local_tcp_listeners_closed(&addrs).await {
+                    Some(true) => return Ok(()),
+                    Some(false) => {
+                        probed_once = true;
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            continue;
+                        }
+                        tokio::time::sleep(STOP_POLL_INTERVAL.min(left)).await;
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        probed_once = true;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        let attempt_timeout = Duration::from_secs(3).min(remaining);
         if probe_api_port_closed_concurrent(api_addr, attempt_timeout).await
             == PortProbeResult::Closed
         {
@@ -570,8 +772,12 @@ mod tests {
             "127.0.0.1:40080",
             "127.0.0.2:40080",
             "[::1]:40080",
+            "[::ffff:127.0.0.1]:40080",
+            "[::ffff:127.1.2.3]:40080",
             "localhost:40080",
             "LOCALHOST:40080",
+            "localhost.:40080",
+            "LOCALHOST.:40080",
         ] {
             assert!(is_loopback_api_addr(addr), "expected loopback for '{addr}'");
         }
@@ -580,6 +786,8 @@ mod tests {
             "10.0.0.5:40080",
             "192.168.1.10:40080",
             "[fe80::1]:40080",
+            "[::ffff:10.0.0.1]:40080",
+            "localhost..:40080",
             "proxy.internal:40080",
             "not-an-addr",
         ] {
@@ -708,5 +916,35 @@ mod tests {
             "concurrent dual-stack localhost close detection should complete in one attempt, elapsed={:?}",
             closed_started.elapsed()
         );
+
+        // 3) 即使进入 wait_for_api_port_closed 时 deadline 已到期（例如 PID 恰好在 9.999s 退出后跨过 10s），
+        //    也必须补做一次终验并立即成功返回，绝不零探测误报超时；且端口仍开启时绝不额外溢出 2.5s
+        let expired_deadline = tokio::time::Instant::now();
+        let expired_started = std::time::Instant::now();
+        wait_for_api_port_closed(&localhost_addr, expired_deadline)
+            .await
+            .expect("already-closed loopback port must pass final probe even at deadline boundary");
+        assert!(
+            expired_started.elapsed() < Duration::from_millis(500),
+            "final probe at deadline boundary must finish quickly without 2.5s overshoot, elapsed={:?}",
+            expired_started.elapsed()
+        );
+
+        let still_open = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let still_open_addr = still_open.local_addr().unwrap().to_string();
+        let bounded_started = std::time::Instant::now();
+        let bounded_err = wait_for_api_port_closed(
+            &still_open_addr,
+            tokio::time::Instant::now() + Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        assert!(bounded_err.to_string().contains("did not stop in time"));
+        assert!(
+            bounded_started.elapsed() < Duration::from_millis(600),
+            "open-port timeout must respect deadline without +2.5s overshoot, elapsed={:?}",
+            bounded_started.elapsed()
+        );
+        drop(still_open);
     }
 }
