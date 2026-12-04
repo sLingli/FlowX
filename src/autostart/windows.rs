@@ -646,8 +646,10 @@ const HRESULT_FILE_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
 const HRESULT_PATH_NOT_FOUND: i32 = 0x8007_0003u32 as i32;
 const HRESULT_ACCESS_DENIED: i32 = 0x8007_0005u32 as i32;
 const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7u32 as i32;
+const VT_EMPTY: u16 = 0;
 const VT_BSTR: u16 = 8;
 const TASK_CREATE_OR_UPDATE: i32 = 6;
+const TASK_LOGON_NONE: i32 = 0;
 const TASK_LOGON_INTERACTIVE_TOKEN: i32 = 3;
 
 #[repr(C)]
@@ -666,7 +668,7 @@ struct ComVariant {
 impl ComVariant {
     const fn empty() -> Self {
         Self {
-            vt: 0,
+            vt: VT_EMPTY,
             r1: 0,
             r2: 0,
             r3: 0,
@@ -993,9 +995,24 @@ enum ComTaskRegister {
     Failed(String),
 }
 
+/// 构造 `ITaskFolder::RegisterTask` 的主体参数 `(vUserId, logonType)`：
+/// - `Some(sid_bstr)`（新建/覆写任务）：显式传入当前用户 SID 与 `TASK_LOGON_INTERACTIVE_TOKEN (3)`；
+/// - `None`（原样 XML 回滚）：传入 `VT_EMPTY` 与 `TASK_LOGON_NONE (0)`，让 Task Scheduler 完全遵循 XML 内 `<Principals>`。
+fn resolve_com_register_principal(sid_bstr: Option<Bstr>) -> (ComVariant, i32) {
+    match sid_bstr {
+        Some(ptr) => (ComVariant::from_bstr(ptr), TASK_LOGON_INTERACTIVE_TOKEN),
+        None => (ComVariant::empty(), TASK_LOGON_NONE),
+    }
+}
+
 /// 通过 Win32 Task Scheduler 2.0 COM `ITaskFolder::RegisterTask` 直接在内存中传入 XML 注册计划任务，
 /// 彻底消除临时 XML 文件落盘窗口与 `schtasks /Create /XML` 文件路径 TOCTOU。
-fn register_task_via_com(full_task_path: &str, xml: &str, user_sid: &str) -> ComTaskRegister {
+/// 当 `user_sid_override` 为 `None` 时，不覆盖 XML 内原有的 `<Principals>`（用于原样回滚历史任务）。
+fn register_task_via_com(
+    full_task_path: &str,
+    xml: &str,
+    user_sid_override: Option<&str>,
+) -> ComTaskRegister {
     let Some(api) = load_ole_com_api() else {
         return ComTaskRegister::ComUnavailable("ole32.dll/oleaut32.dll unavailable".to_string());
     };
@@ -1065,8 +1082,16 @@ fn register_task_via_com(full_task_path: &str, xml: &str, user_sid: &str) -> Com
         let Some(xml_bstr) = BstrGuard::from_str(api, xml) else {
             return ComTaskRegister::Failed("SysAllocString failed for task XML".to_string());
         };
-        let Some(sid_bstr) = BstrGuard::from_str(api, user_sid) else {
-            return ComTaskRegister::Failed("SysAllocString failed for user SID".to_string());
+        let sid_bstr = match user_sid_override {
+            Some(user_sid) => {
+                let Some(bstr) = BstrGuard::from_str(api, user_sid) else {
+                    return ComTaskRegister::Failed(
+                        "SysAllocString failed for user SID".to_string(),
+                    );
+                };
+                Some(bstr)
+            }
+            None => None,
         };
 
         // ITaskService::GetFolder (vtable slot 7)
@@ -1144,15 +1169,17 @@ fn register_task_via_com(full_task_path: &str, xml: &str, user_sid: &str) -> Com
         // ITaskFolder::RegisterTask (vtable slot 16)
         let register_task =
             std::mem::transmute::<*const c_void, TaskFolderRegisterTaskFn>(folder.vtable_entry(16));
+        let (user_id_var, logon_type) =
+            resolve_com_register_principal(sid_bstr.as_ref().map(|b| b.ptr));
         let mut reg_task_raw: *mut c_void = std::ptr::null_mut();
         let hr_reg = register_task(
             folder.0,
             name_bstr.ptr,
             xml_bstr.ptr,
             TASK_CREATE_OR_UPDATE,
-            ComVariant::from_bstr(sid_bstr.ptr),
+            user_id_var,
             ComVariant::empty(),
-            TASK_LOGON_INTERACTIVE_TOKEN,
+            logon_type,
             ComVariant::empty(),
             &mut reg_task_raw,
         );
@@ -2260,10 +2287,14 @@ fn resolve_flowx_log_dir(data_dir_override: Option<&Path>) -> io::Result<PathBuf
     ensure_safe_dir_under(&local_root, &["FlowX", "logs"])
 }
 
-fn register_elevated_task_xml_with_sid(xml: &str, user_sid: &str) -> Result<(), AutostartError> {
+fn register_elevated_task_xml(
+    xml: &str,
+    user_sid_override: Option<&str>,
+) -> Result<(), AutostartError> {
     // 优先走 Task Scheduler 2.0 COM ITaskFolder::RegisterTask 直接在内存中传入 XML，
     // 零临时文件落盘；仅当 COM 组件自身不可用时才回退到 schtasks /Create /XML。
-    match register_task_via_com(AUTOSTART_TASK_NAME, xml, user_sid) {
+    // 原样回滚路径（user_sid_override = None）传入 VT_EMPTY + TASK_LOGON_NONE，完全遵循 XML 内 <Principals>。
+    match register_task_via_com(AUTOSTART_TASK_NAME, xml, user_sid_override) {
         ComTaskRegister::Registered => return Ok(()),
         ComTaskRegister::AccessDenied => {
             return Err(AutostartError::RequiresAdmin(
@@ -2487,14 +2518,12 @@ impl AutostartBackend for WindowsAutostartBackend {
             AutostartError::BackendFailed(format!("Failed to resolve current user SID: {e}"))
         })?;
         let xml = build_scheduled_task_xml(target, &user_sid);
-        register_elevated_task_xml_with_sid(&xml, &user_sid)
+        register_elevated_task_xml(&xml, Some(&user_sid))
     }
 
     fn restore_elevated_task_xml(&self, raw_xml: &str) -> Result<(), AutostartError> {
-        let user_sid = current_user_sid_string().map_err(|e| {
-            AutostartError::BackendFailed(format!("Failed to resolve current user SID: {e}"))
-        })?;
-        register_elevated_task_xml_with_sid(raw_xml, &user_sid)
+        // 原样回滚不强制覆盖当前用户 SID 与交互登录类型，完全按原 XML 内 <Principals> 恢复
+        register_elevated_task_xml(raw_xml, None)
     }
 
     fn remove_elevated_task(&self) -> Result<(), AutostartError> {
@@ -4954,11 +4983,17 @@ mod tests {
         assert_eq!(dir_del_err.kind(), io::ErrorKind::PermissionDenied);
         assert!(sub_dir.exists());
 
-        // 4. ComVariant::from_bstr ABI 布局校验与 register_task_via_com 零副作用调用验证
+        // 4. ComVariant::from_bstr ABI 布局校验、principal 参数模式与 register_task_via_com 零副作用调用验证
         let fake_bstr = 0x1234_5678usize as Bstr;
-        let v = ComVariant::from_bstr(fake_bstr);
-        assert_eq!(v.vt, VT_BSTR);
-        assert_eq!(v.data[0], fake_bstr as usize as u64);
+        let (override_var, override_logon) = resolve_com_register_principal(Some(fake_bstr));
+        assert_eq!(override_var.vt, VT_BSTR);
+        assert_eq!(override_var.data[0], fake_bstr as usize as u64);
+        assert_eq!(override_logon, TASK_LOGON_INTERACTIVE_TOKEN);
+
+        let (preserve_var, preserve_logon) = resolve_com_register_principal(None);
+        assert_eq!(preserve_var.vt, VT_EMPTY);
+        assert_eq!(preserve_var.data[0], 0);
+        assert_eq!(preserve_logon, TASK_LOGON_NONE);
 
         assert_eq!(
             split_task_folder_and_name(r"\FlowX\AutoStart"),
@@ -4967,25 +5002,31 @@ mod tests {
         assert_eq!(split_task_folder_and_name(r"\RootTask"), (r"\", "RootTask"));
         assert_eq!(split_task_folder_and_name(r"\FlowX\"), (r"\FlowX", ""));
         assert!(matches!(
-            register_task_via_com(r"\FlowX\", "<Task/>", "S-1-5-18"),
+            register_task_via_com(r"\FlowX\", "<Task/>", Some("S-1-5-18")),
             ComTaskRegister::Failed(_) | ComTaskRegister::ComUnavailable(_)
         ));
-        // 在根任务目录 `\`（不创建任何文件夹）传入非法 XML，验证 COM RegisterTask (slot 16) 真实调用路径
-        // 无论标准用户还是管理员运行均被安全拒绝且绝不在任务计划程序留下任何项
+        assert!(matches!(
+            register_task_via_com(r"\FlowX\", "<Task/>", None),
+            ComTaskRegister::Failed(_) | ComTaskRegister::ComUnavailable(_)
+        ));
+        // 在根任务目录 `\`（不创建任何文件夹）传入非法 XML，验证 COM RegisterTask (slot 16)
+        // 在覆盖模式（Some(sid)）与原样回滚模式（None）下均走通真实调用且绝不留下任何项
         if !is_low_integrity_process() {
             let sid = current_user_sid_string().unwrap();
-            let reg_res = register_task_via_com(
-                r"\__FlowX_InvalidXml_ComSlot16_Probe__",
-                "<InvalidTaskXml/>",
-                &sid,
-            );
-            assert!(
-                matches!(
-                    reg_res,
-                    ComTaskRegister::Failed(_) | ComTaskRegister::AccessDenied
-                ),
-                "malformed XML COM RegisterTask probe must fail cleanly without registering: {reg_res:?}"
-            );
+            for principal_mode in [Some(sid.as_str()), None] {
+                let reg_res = register_task_via_com(
+                    r"\__FlowX_InvalidXml_ComSlot16_Probe__",
+                    "<InvalidTaskXml/>",
+                    principal_mode,
+                );
+                assert!(
+                    matches!(
+                        reg_res,
+                        ComTaskRegister::Failed(_) | ComTaskRegister::AccessDenied
+                    ),
+                    "malformed XML COM RegisterTask probe (mode={principal_mode:?}) must fail cleanly without registering: {reg_res:?}"
+                );
+            }
         }
     }
 }
