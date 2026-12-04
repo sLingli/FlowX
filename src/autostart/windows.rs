@@ -2523,8 +2523,9 @@ fn is_security_policy_err(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none()
 }
 
-/// 以 `FILE_FLAG_OPEN_REPARSE_POINT` + `DELETE | FILE_READ_ATTRIBUTES` 打开文件句柄，
+/// 以 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` + `DELETE | FILE_READ_ATTRIBUTES` 打开句柄，
 /// 在执行重命名或删除前先基于同一内核句柄原子校验：非重解析点、非目录、且最终路径严格位于已验父目录之下。
+/// 显式携带 `FILE_FLAG_BACKUP_SEMANTICS` 可防止目录/目录联接提前返回 OS `ERROR_ACCESS_DENIED(5)` 而掩盖安全策略拒绝。
 fn open_verified_delete_handle(
     path: &Path,
     expected_parent_final: &str,
@@ -2543,7 +2544,7 @@ fn open_verified_delete_handle(
     let file = std::fs::OpenOptions::new()
         .access_mode(DELETE_ACCESS | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let handle = file.as_raw_handle() as HANDLE;
     let info = query_handle_file_info(handle)?;
@@ -2685,29 +2686,50 @@ fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> 
         .filter(|n| !n.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid prev log file name"))?;
 
-    let staged_name = "flowx.log.rotating";
-    let bak_name = "flowx.log.prev.bak";
-    let staged_path = log_path.with_file_name(staged_name);
-    let bak_path = log_path.with_file_name(bak_name);
-
-    for stale in [&staged_path, &bak_path] {
-        match delete_verified_file_by_handle(stale, &parent_final) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if is_security_policy_err(&e) => return Err(e),
-            Err(_) => return Ok(false),
+    // 尽力清理历史残留的 rotating / prev.bak 临时文件；
+    // 若遇目录/重解析点占位必须立刻上抛安全策略错误，若旧 .bak 处于 STATUS_DELETE_PENDING（外部带 FILE_SHARE_DELETE 查看器未关闭）
+    // 则跳过该旧名并继续使用本次唯一临时名，避免单次删除挂起锁死后续全部轮转。
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == "flowx.log.rotating"
+                || name_str.starts_with("flowx.log.rotating.")
+                || name_str == "flowx.log.prev.bak"
+                || name_str.starts_with("flowx.log.prev.bak.")
+            {
+                let p = entry.path();
+                ensure_not_reparse_point(&p)?;
+                match delete_verified_file_by_handle(&p, &parent_final) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) if is_security_policy_err(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
         }
     }
 
+    let seq = BG_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staged_name = format!("flowx.log.rotating.{pid}.{seq}");
+    let bak_name = format!("flowx.log.prev.bak.{pid}.{seq}");
+    let staged_path = log_path.with_file_name(&staged_name);
+    let bak_path = log_path.with_file_name(&bak_name);
+    ensure_not_reparse_point(&staged_path)?;
+    ensure_not_reparse_point(&bak_path)?;
+
     // 阶段 1：通过已验证句柄独占移走当前 flowx.log；若因查看器占用失败则直接返回，完全不碰 .prev
-    match rename_verified_file_by_handle(log_path, &parent_final, staged_name) {
+    match rename_verified_file_by_handle(log_path, &parent_final, &staged_name) {
         Ok(()) => {}
         Err(e) if is_security_policy_err(&e) => return Err(e),
         Err(_) => return Ok(false),
     }
 
-    // 阶段 2：将已有 .prev 移到 .prev.bak，再把 staged 升级为 .prev；任何一步失败均无损回滚
-    let moved_prev = match rename_verified_file_by_handle(prev_path, &parent_final, bak_name) {
+    // 阶段 2：将已有 .prev 移到唯一 .prev.bak.<pid>.<seq>，再把 staged 升级为 .prev；任何一步失败均无损回滚
+    let moved_prev = match rename_verified_file_by_handle(prev_path, &parent_final, &bak_name) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) if is_security_policy_err(&e) => {
@@ -2851,12 +2873,16 @@ impl Write for RotatingLogFile {
         if self.current_bytes > 0
             && self.current_bytes.saturating_add(buf.len() as u64) > self.max_bytes
             && backoff_elapsed
-            && self.rotate_now().is_err()
+            && let Err(err) = self.rotate_now()
         {
+            if is_security_policy_err(&err) || err.kind() == io::ErrorKind::InvalidInput {
+                return Err(err);
+            }
             let retry_at = Instant::now() + self.rotate_retry_backoff;
             self.next_rotate_retry_at = Some(retry_at);
             if self.file.is_none() {
                 self.next_reopen_retry_at = Some(retry_at);
+                return Err(err);
             }
         }
         if self.file.is_none() {
@@ -4076,7 +4102,15 @@ mod tests {
         let first_err = sync_ro
             .write_all(b"BLOCKED_BY_RO_VIEWER_0123456789\n")
             .unwrap_err();
-        assert_eq!(first_err.kind(), io::ErrorKind::WouldBlock);
+        assert_ne!(
+            first_err.kind(),
+            io::ErrorKind::WouldBlock,
+            "first failed rotate_now reopen must return the real OS error, not masked WouldBlock: {first_err}"
+        );
+        assert!(
+            first_err.raw_os_error().is_some(),
+            "expected real Win32 sharing violation OS error, got: {first_err}"
+        );
         assert!(
             sync_ro.next_reopen_retry_at.is_some(),
             "failed reopen must arm reopen backoff timer"
@@ -4140,6 +4174,63 @@ mod tests {
         );
         let prev_after_cap = std::fs::read_to_string(ro_dir.join("flowx.log.prev")).unwrap();
         assert!(prev_after_cap.contains("RO_INITIAL_PAYLOAD_0123456789ABCDEF"));
+
+        // 3. 外部查看器带 FILE_SHARE_DELETE 持有 flowx.log.prev：
+        //    首次轮转将旧 .prev 重命名为唯一 .prev.bak.<pid>.<seq> 并标记删除（进入 STATUS_DELETE_PENDING）；
+        //    后续再次轮转绝不得因固定名冲突而锁死，必须连续成功滚动。
+        let dp_dir = canonical_test_temp_dir("flowx_rot_delpending");
+        let _dp_guard = TempDirGuard(dp_dir.clone());
+        let dp_log = dp_dir.join("flowx.log");
+        let dp_prev = dp_dir.join("flowx.log.prev");
+        ensure_safe_dir(&dp_dir).unwrap();
+        std::fs::write(&dp_prev, b"GEN_0_PREV\n").unwrap();
+        std::fs::write(&dp_log, b"GEN_1_LOG\n").unwrap();
+        let share_del_viewer = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_ALL) // 含 FILE_SHARE_DELETE
+            .open(&dp_prev)
+            .unwrap();
+        assert!(
+            safe_rotate_log_files(&dp_log, &dp_prev).unwrap(),
+            "first rotation with FILE_SHARE_DELETE viewer must succeed"
+        );
+        assert_eq!(std::fs::read_to_string(&dp_prev).unwrap(), "GEN_1_LOG\n");
+        // 查看器仍未关闭（旧 .bak 处于 STATUS_DELETE_PENDING），第二次与第三次轮转必须依旧畅通无阻
+        std::fs::write(&dp_log, b"GEN_2_LOG\n").unwrap();
+        assert!(
+            safe_rotate_log_files(&dp_log, &dp_prev).unwrap(),
+            "second rotation must not stall on prior STATUS_DELETE_PENDING .bak handle"
+        );
+        assert_eq!(std::fs::read_to_string(&dp_prev).unwrap(), "GEN_2_LOG\n");
+        std::fs::write(&dp_log, b"GEN_3_LOG\n").unwrap();
+        assert!(safe_rotate_log_files(&dp_log, &dp_prev).unwrap());
+        assert_eq!(std::fs::read_to_string(&dp_prev).unwrap(), "GEN_3_LOG\n");
+        drop(share_del_viewer);
+
+        // 4. 目录占位（如攻击者在 flowx.log.rotating 建目录）必须以安全策略 PermissionDenied 上抛，
+        //    绝不得被误判为 OS 共享锁返回 Ok(false) 或在 write() 中掩盖为 WouldBlock
+        let dir_trap = canonical_test_temp_dir("flowx_rot_dirtrap");
+        let _dir_trap_guard = TempDirGuard(dir_trap.clone());
+        let (mut trap_rot, trap_log) =
+            RotatingLogFile::open_in_dir_with_backoff(&dir_trap, 32, Duration::from_millis(20))
+                .unwrap();
+        trap_rot.write_all(b"INITIAL_LINE_0123456789\n").unwrap();
+        trap_rot.flush().unwrap();
+        std::fs::create_dir(dir_trap.join("flowx.log.rotating")).unwrap();
+        let trap_err = trap_rot
+            .write_all(b"TRIGGER_ROTATE_OVER_32_BYTES_PAYLOAD\n")
+            .unwrap_err();
+        assert!(
+            is_security_policy_err(&trap_err),
+            "directory planted at flowx.log.rotating must surface security policy PermissionDenied, got: {trap_err:?}"
+        );
+        drop(trap_rot);
+        let direct_trap_err =
+            safe_rotate_log_files(&trap_log, &dir_trap.join("flowx.log.prev")).unwrap_err();
+        assert!(
+            is_security_policy_err(&direct_trap_err),
+            "safe_rotate_log_files must propagate policy error for directory obstacle, got: {direct_trap_err:?}"
+        );
     }
 
     #[test]
