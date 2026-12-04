@@ -217,24 +217,34 @@ fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// 判断规范化后的 `--api` 地址是否指向本机回环（`127.0.0.0/8`、`::1`、`::ffff:127.0.0.0/8` 或 `localhost`/`localhost.`）。
+fn is_valid_nonzero_port_str(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// 判断规范化后的 `--api` 地址是否指向本机回环（`127.0.0.0/8`、`::1`、`::ffff:127.0.0.0/8` 或 `localhost`/`localhost.`），
+/// 且端口必须是合法的非零十进制端口号（`1..=65535`）。
 /// 仅对本机回环 API 允许用返回的 PID 辅助等待本机进程退出，避免远程/容器节点返回远端 PID 误撞本机无关进程。
 pub(crate) fn is_loopback_api_addr(api_addr: &str) -> bool {
     let trimmed = api_addr.trim();
     if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
-        return is_loopback_ip(sock.ip());
+        return sock.port() > 0 && is_loopback_ip(sock.ip());
     }
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
         match rest.split_once("]:") {
-            Some((h, _)) => h,
+            Some((h, p)) => (h, p),
             None => return false,
         }
     } else {
         match trimmed.rsplit_once(':') {
-            Some((h, _)) => h,
-            None => return false,
+            Some((h, p)) if !h.contains(':') => (h, p),
+            _ => return false,
         }
     };
+    if !is_valid_nonzero_port_str(port_str) {
+        return false;
+    }
     let host_no_trailing_dot = host.strip_suffix('.').unwrap_or(host);
     if host_no_trailing_dot.eq_ignore_ascii_case("localhost") {
         return true;
@@ -442,8 +452,45 @@ async fn check_local_tcp_listeners_closed(addrs: &[std::net::SocketAddr]) -> Opt
         .ok()?
 }
 
-fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> Option<Vec<Row>> {
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+#[derive(Debug)]
+enum TcpTableQuery<Row> {
+    Rows(Vec<Row>),
+    /// 操作系统明确不支持该地址族（例如已禁用 IPv6 协议栈）
+    Unsupported,
+    /// 查询失败或缓冲区异常——调用方必须严格 fail-closed 返回 None
+    Failed,
+}
+
+fn parse_tcp_listener_rows<Row: Copy>(
+    buf: &[u32],
+    cap_bytes: u32,
+    table_offset: usize,
+) -> Option<Vec<Row>> {
+    let total_buf_bytes = buf.len().saturating_mul(std::mem::size_of::<u32>());
+    let valid_bytes = (cap_bytes as usize).min(total_buf_bytes);
+    if valid_bytes < table_offset || valid_bytes < std::mem::size_of::<u32>() {
+        return None;
+    }
+    let count = buf[0] as usize;
+    let row_size = std::mem::size_of::<Row>();
+    let required_bytes = table_offset.checked_add(count.checked_mul(row_size)?)?;
+    if required_bytes > valid_bytes {
+        // 严格 fail-closed：绝不静默截断尾部行，避免漏掉落在后部的监听套接字
+        return None;
+    }
+    let base = buf.as_ptr().cast::<u8>();
+    let mut rows = Vec::with_capacity(count);
+    for idx in 0..count {
+        let ptr = unsafe { base.add(table_offset + idx * row_size).cast::<Row>() };
+        rows.push(unsafe { std::ptr::read_unaligned(ptr) });
+    }
+    Some(rows)
+}
+
+fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> TcpTableQuery<Row> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_NOT_SUPPORTED, NO_ERROR,
+    };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
     };
@@ -459,14 +506,24 @@ fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> Option<Ve
             0,
         )
     };
+    if first == ERROR_NOT_SUPPORTED {
+        return TcpTableQuery::Unsupported;
+    }
+    if first == ERROR_NO_DATA {
+        return TcpTableQuery::Rows(Vec::new());
+    }
     if first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR {
-        return None;
+        return TcpTableQuery::Failed;
     }
     if size == 0 {
-        return Some(Vec::new());
+        return TcpTableQuery::Rows(Vec::new());
     }
-    let mut buf = vec![0u8; (size as usize).saturating_add(4096)];
-    let mut cap = u32::try_from(buf.len()).ok()?;
+    let word_size = std::mem::size_of::<u32>();
+    let init_bytes = (size as usize).saturating_add(4096);
+    let mut buf = vec![0u32; init_bytes.div_ceil(word_size)];
+    let Ok(mut cap) = u32::try_from(buf.len().saturating_mul(word_size)) else {
+        return TcpTableQuery::Failed;
+    };
     for _ in 0..3 {
         let rc = unsafe {
             GetExtendedTcpTable(
@@ -479,58 +536,53 @@ fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> Option<Ve
             )
         };
         if rc == NO_ERROR {
-            if buf.len() < table_offset {
-                return None;
-            }
-            let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            let row_size = std::mem::size_of::<Row>();
-            let max_rows = (buf.len().saturating_sub(table_offset)) / row_size.max(1);
-            let actual = count.min(max_rows);
-            let mut rows = Vec::with_capacity(actual);
-            for idx in 0..actual {
-                let ptr = unsafe {
-                    buf.as_ptr()
-                        .add(table_offset + idx * row_size)
-                        .cast::<Row>()
-                };
-                rows.push(unsafe { std::ptr::read_unaligned(ptr) });
-            }
-            return Some(rows);
+            return match parse_tcp_listener_rows::<Row>(&buf, cap, table_offset) {
+                Some(rows) => TcpTableQuery::Rows(rows),
+                None => TcpTableQuery::Failed,
+            };
+        }
+        if rc == ERROR_NOT_SUPPORTED {
+            return TcpTableQuery::Unsupported;
+        }
+        if rc == ERROR_NO_DATA {
+            return TcpTableQuery::Rows(Vec::new());
         }
         if rc == ERROR_INSUFFICIENT_BUFFER {
-            let needed = (cap as usize).saturating_add(4096);
-            buf.resize(needed, 0);
-            cap = u32::try_from(buf.len()).ok()?;
+            let needed_bytes = (cap as usize).saturating_add(4096);
+            buf.resize(needed_bytes.div_ceil(word_size), 0);
+            let Ok(next_cap) = u32::try_from(buf.len().saturating_mul(word_size)) else {
+                return TcpTableQuery::Failed;
+            };
+            cap = next_cap;
             continue;
         }
-        return None;
+        return TcpTableQuery::Failed;
     }
-    None
+    TcpTableQuery::Failed
 }
 
-fn check_local_tcp_listeners_closed_sync(addrs: &[std::net::SocketAddr]) -> Option<bool> {
+fn check_local_tcp_listeners_closed_with_tables(
+    addrs: &[std::net::SocketAddr],
+    v4_query: TcpTableQuery<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID>,
+    v6_query: TcpTableQuery<windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID>,
+) -> Option<bool> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
-        MIB_TCPTABLE_OWNER_PID,
-    };
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-    let v4_rows = query_tcp_listener_rows::<MIB_TCPROW_OWNER_PID>(
-        AF_INET as u32,
-        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
-    )?;
-    let v6_rows_opt = query_tcp_listener_rows::<MIB_TCP6ROW_OWNER_PID>(
-        AF_INET6 as u32,
-        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
-    );
+    let v4_rows = match v4_query {
+        TcpTableQuery::Rows(rows) => rows,
+        TcpTableQuery::Unsupported | TcpTableQuery::Failed => return None,
+    };
     let need_v6 = addrs
         .iter()
         .any(|a| matches!(a.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none()));
-    if need_v6 && v6_rows_opt.is_none() {
-        return None;
-    }
-    let v6_rows = v6_rows_opt.unwrap_or_default();
+    // 严格 fail-closed：一旦 IPv6 监听表查询失败（Failed），即便目标仅为 IPv4 或 [::ffff:127.0.0.1]
+    // 也绝不可吞错判关，防止漏掉正在监听中的双栈 [::]:port 或 [::ffff:127.0.0.1]:port。
+    // 仅当系统明确回报不支持 IPv6 协议栈（Unsupported）且目标不含纯 IPv6 地址时才视为空表。
+    let v6_rows = match v6_query {
+        TcpTableQuery::Rows(rows) => rows,
+        TcpTableQuery::Unsupported if !need_v6 => Vec::new(),
+        TcpTableQuery::Unsupported | TcpTableQuery::Failed => return None,
+    };
 
     let mut has_ambiguous_v6_wildcard = false;
     for addr in addrs {
@@ -592,18 +644,31 @@ fn check_local_tcp_listeners_closed_sync(addrs: &[std::net::SocketAddr]) -> Opti
     }
 }
 
-/// 解析目标地址的所有套接字（例如 `localhost:40080` 同时解析出 `[::1]:40080` 与 `127.0.0.1:40080`）并**并发**探测：
-/// - 只要任意地址仍能建立连接立即判 `StillOpen` 并取消其余探测；
-/// - 仅当全部解析出的地址均明确返回端口关闭错误时判 `Closed`；
-/// - 避免 `TcpStream::connect("localhost:port")` 在 Windows 双栈上串行消耗 2s+2s=4s 撞爆 3s 单次超时。
-async fn probe_api_port_closed_concurrent(
-    api_addr: &str,
-    attempt_timeout: Duration,
-) -> PortProbeResult {
-    let deadline = tokio::time::Instant::now() + attempt_timeout;
-    let Some(resolved) = resolve_unique_addrs(api_addr, attempt_timeout).await else {
-        return PortProbeResult::Inconclusive;
+fn check_local_tcp_listeners_closed_sync(addrs: &[std::net::SocketAddr]) -> Option<bool> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID,
     };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let v4_query = query_tcp_listener_rows::<MIB_TCPROW_OWNER_PID>(
+        AF_INET as u32,
+        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+    );
+    let v6_query = query_tcp_listener_rows::<MIB_TCP6ROW_OWNER_PID>(
+        AF_INET6 as u32,
+        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+    );
+    check_local_tcp_listeners_closed_with_tables(addrs, v4_query, v6_query)
+}
+
+async fn probe_socket_addrs_closed_concurrent(
+    resolved: &[std::net::SocketAddr],
+    deadline: tokio::time::Instant,
+) -> PortProbeResult {
+    if resolved.is_empty() {
+        return PortProbeResult::Inconclusive;
+    }
 
     let mut set = tokio::task::JoinSet::new();
     for addr in resolved.iter().copied() {
@@ -611,8 +676,10 @@ async fn probe_api_port_closed_concurrent(
     }
 
     let mut closed_count = 0usize;
+    let mut finished_count = 0usize;
+    let mut saw_inconclusive = false;
     let total = resolved.len();
-    while closed_count < total {
+    while finished_count < total {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             set.abort_all();
@@ -626,14 +693,40 @@ async fn probe_api_port_closed_concurrent(
             }
             Ok(Some(Ok(Err(e)))) if is_port_closed_io_error(&e) => {
                 closed_count += 1;
+                finished_count += 1;
             }
-            Ok(Some(Ok(Err(_)))) | Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+            Ok(Some(Ok(Err(_)))) | Ok(Some(Err(_))) => {
+                // 单个地址出现非关闭错时绝不提前中止其余地址探测，以免打断原本立刻可报出 StillOpen 的同级地址
+                saw_inconclusive = true;
+                finished_count += 1;
+            }
+            Ok(None) => break,
+            Err(_) => {
                 set.abort_all();
                 return PortProbeResult::Inconclusive;
             }
         }
     }
-    PortProbeResult::Closed
+    if !saw_inconclusive && closed_count == total {
+        PortProbeResult::Closed
+    } else {
+        PortProbeResult::Inconclusive
+    }
+}
+
+/// 解析目标地址的所有套接字（例如 `localhost:40080` 同时解析出 `[::1]:40080` 与 `127.0.0.1:40080`）并**并发**探测：
+/// - 只要任意地址仍能建立连接立即判 `StillOpen` 并取消其余探测；
+/// - 仅当全部解析出的地址均明确返回端口关闭错误时判 `Closed`；
+/// - 避免 `TcpStream::connect("localhost:port")` 在 Windows 双栈上串行消耗 2s+2s=4s 撞爆 3s 单次超时。
+async fn probe_api_port_closed_concurrent(
+    api_addr: &str,
+    attempt_timeout: Duration,
+) -> PortProbeResult {
+    let deadline = tokio::time::Instant::now() + attempt_timeout;
+    let Some(resolved) = resolve_unique_addrs(api_addr, attempt_timeout).await else {
+        return PortProbeResult::Inconclusive;
+    };
+    probe_socket_addrs_closed_concurrent(&resolved, deadline).await
 }
 
 const FINAL_LOOPBACK_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -811,6 +904,19 @@ mod tests {
             "[fe80::1]:40080",
             "[::ffff:10.0.0.1]:40080",
             "localhost..:40080",
+            "localhost:",
+            "localhost:0",
+            "localhost:abc",
+            "localhost:+80",
+            "localhost:99999",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:99999",
+            "[::ffff:127.0.0.1]:0",
+            "[::ffff:127.0.0.1]:abc",
+            "::1:40080",
             "proxy.internal:40080",
             "not-an-addr",
         ] {
@@ -1015,5 +1121,107 @@ mod tests {
                 .expect("ambiguous [::]:port fallback at expired deadline must still probe and confirm 127.0.0.1 closed");
             drop(v6_wildcard);
         }
+    }
+
+    #[tokio::test]
+    async fn test_p2_1_tcp_table_fail_closed_cap_bounds_probe_sibling_and_localhost_dot() {
+        use std::net::SocketAddr;
+
+        // 1) IPv6 监听表查询失败（Failed）时，即便目标仅是 127.0.0.1 或 [::ffff:127.0.0.1]，
+        //    也必须严格 fail-closed 返回 None，绝不误判为 Some(true)（已关闭）
+        let v4_addr: SocketAddr = "127.0.0.1:40080".parse().unwrap();
+        let mapped_addr: SocketAddr = "[::ffff:127.0.0.1]:40080".parse().unwrap();
+        let v6_addr: SocketAddr = "[::1]:40080".parse().unwrap();
+
+        assert_eq!(
+            check_local_tcp_listeners_closed_with_tables(
+                &[v4_addr],
+                TcpTableQuery::Rows(Vec::new()),
+                TcpTableQuery::Failed,
+            ),
+            None,
+            "v6 table query failure must fail closed even for IPv4 127.0.0.1"
+        );
+        assert_eq!(
+            check_local_tcp_listeners_closed_with_tables(
+                &[mapped_addr],
+                TcpTableQuery::Rows(Vec::new()),
+                TcpTableQuery::Failed,
+            ),
+            None,
+            "v6 table query failure must fail closed for IPv4-mapped [::ffff:127.0.0.1]"
+        );
+        // 仅当系统明确回报 Unsupported 且不含纯 IPv6 目标时，IPv4 才允许判 Some(true)
+        assert_eq!(
+            check_local_tcp_listeners_closed_with_tables(
+                &[v4_addr],
+                TcpTableQuery::Rows(Vec::new()),
+                TcpTableQuery::Unsupported,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            check_local_tcp_listeners_closed_with_tables(
+                &[v6_addr],
+                TcpTableQuery::Rows(Vec::new()),
+                TcpTableQuery::Unsupported,
+            ),
+            None
+        );
+
+        // 2) parse_tcp_listener_rows 必须按 cap_bytes 严格校验边界（对齐 Vec<u32>）
+        let buf = vec![2u32, 0x1111_2222, 0x3333_4444]; // 12 bytes: count=2 + two u32 rows
+        assert_eq!(
+            parse_tcp_listener_rows::<u32>(&buf, 12, 4),
+            Some(vec![0x1111_2222, 0x3333_4444])
+        );
+        assert_eq!(
+            parse_tcp_listener_rows::<u32>(&buf, 8, 4),
+            None,
+            "cap_bytes smaller than declared row count must fail closed"
+        );
+        assert_eq!(parse_tcp_listener_rows::<u32>(&buf, 2, 4), None);
+
+        // 3) probe_socket_addrs_closed_concurrent 遇单个地址返回非关闭错误（如 0.0.0.0:0）时，
+        //    不得中止其余仍在进行的地址探测，仍应准确识出同级地址的 StillOpen
+        let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open_sock = open_listener.local_addr().unwrap();
+        let bad_sibling: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let res = probe_socket_addrs_closed_concurrent(
+            &[bad_sibling, open_sock],
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(
+            res,
+            PortProbeResult::StillOpen,
+            "non-closed error on sibling address must not abort concurrent StillOpen detection"
+        );
+        drop(open_listener);
+
+        // 4) 实测带尾点域名 `localhost.:<port>` 的真实 DNS 解析与端口关闭检测
+        let dot_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dot_port = dot_listener.local_addr().unwrap().port();
+        let dot_addr = format!("localhost.:{dot_port}");
+        let resolved = resolve_unique_addrs(&dot_addr, Duration::from_secs(2))
+            .await
+            .expect("Windows DNS resolver must resolve trailing-dot localhost.:<port>");
+        assert!(
+            resolved
+                .iter()
+                .all(|a| is_loopback_ip(a.ip()) && a.port() == dot_port),
+            "unexpected resolved addrs for {dot_addr}: {resolved:?}"
+        );
+        assert_eq!(
+            probe_api_port_closed_concurrent(&dot_addr, Duration::from_secs(2)).await,
+            PortProbeResult::StillOpen
+        );
+        drop(dot_listener);
+        wait_for_api_port_closed(
+            &dot_addr,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("localhost.:<port> must confirm closed after listener drop");
     }
 }
