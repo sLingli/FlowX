@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -47,12 +47,29 @@ const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const FILE_WRITE_DATA: u32 = 0x0002;
+const FILE_APPEND_DATA: u32 = 0x0004;
+const FILE_TRAVERSE: u32 = 0x0020;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 const DELETE_ACCESS: u32 = 0x0001_0000;
 const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+const FILE_OPEN: u32 = 1;
+const FILE_CREATE: u32 = 2;
+const FILE_OPEN_IF: u32 = 3;
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+const NT_FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BAu32 as i32;
+const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103u32 as i32;
 const FILE_RENAME_INFO_CLASS: u32 = 3;
 const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
 const VOLUME_NAME_DOS: u32 = 0;
@@ -1506,13 +1523,366 @@ fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
     }
 }
 
-/// 校验路径不包含 `.` / `..` 目录遍历段（`std::path::absolute` 在 Windows 上不会消解 `..`，
-/// 若跳过 `Component::ParentDir` 将允许 `missing\..\evil_junction` 绕过前置祖先重解析点检查）。
-fn validate_clean_local_path(path: &Path) -> io::Result<PathBuf> {
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality_of_service: *mut c_void,
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status_or_pointer: usize,
+    information: usize,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<UnicodeString>() == 16);
+    assert!(std::mem::size_of::<ObjectAttributes>() == 48);
+    assert!(std::mem::size_of::<IoStatusBlock>() == 16);
+};
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(std::mem::size_of::<UnicodeString>() == 8);
+    assert!(std::mem::size_of::<ObjectAttributes>() == 24);
+    assert!(std::mem::size_of::<IoStatusBlock>() == 8);
+};
+
+type NtCreateFileFn = unsafe extern "system" fn(
+    file_handle: *mut HANDLE,
+    desired_access: u32,
+    object_attributes: *const ObjectAttributes,
+    io_status_block: *mut IoStatusBlock,
+    allocation_size: *const i64,
+    file_attributes: u32,
+    share_access: u32,
+    create_disposition: u32,
+    create_options: u32,
+    ea_buffer: *mut c_void,
+    ea_length: u32,
+) -> i32;
+type RtlNtStatusToDosErrorFn = unsafe extern "system" fn(status: i32) -> u32;
+
+struct NtdllFileApi {
+    _module: usize,
+    nt_create_file: NtCreateFileFn,
+    rtl_ntstatus_to_dos_error: RtlNtStatusToDosErrorFn,
+}
+
+static NTDLL_FILE_API: OnceLock<Option<NtdllFileApi>> = OnceLock::new();
+
+fn load_ntdll_file_api() -> Option<&'static NtdllFileApi> {
+    NTDLL_FILE_API
+        .get_or_init(|| unsafe {
+            let Ok(ntdll) = load_system32_library("ntdll.dll") else {
+                return None;
+            };
+            let Some(p_create) = GetProcAddress(ntdll, c"NtCreateFile".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(ntdll);
+                return None;
+            };
+            let Some(p_err) = GetProcAddress(ntdll, c"RtlNtStatusToDosError".as_ptr().cast::<u8>())
+            else {
+                FreeLibrary(ntdll);
+                return None;
+            };
+            Some(NtdllFileApi {
+                _module: ntdll as usize,
+                nt_create_file: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    NtCreateFileFn,
+                >(p_create),
+                rtl_ntstatus_to_dos_error: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    RtlNtStatusToDosErrorFn,
+                >(p_err),
+            })
+        })
+        .as_ref()
+}
+
+fn ntstatus_to_io_error(api: &NtdllFileApi, status: i32) -> io::Error {
+    if status == STATUS_FILE_IS_A_DIRECTORY {
+        return io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Target resolved to a directory where a regular file was required",
+        );
+    }
+    if status == STATUS_NOT_A_DIRECTORY {
+        return io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target resolved to a non-directory file where a directory was required",
+        );
+    }
+    let dos = unsafe { (api.rtl_ntstatus_to_dos_error)(status) };
+    if dos != 0 {
+        io::Error::from_raw_os_error(dos as i32)
+    } else {
+        io::Error::other(format!(
+            "NtCreateFile failed with NTSTATUS 0x{:08X}",
+            status as u32
+        ))
+    }
+}
+
+/// 严格检查单级路径名（禁止 `.`/`..`/分隔符/冒号/控制字符），用于句柄相对 `NtCreateFile` 调用。
+fn validate_single_child_segment(seg: &str) -> io::Result<()> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('\\')
+        || seg.contains('/')
+        || seg.contains(':')
+        || seg.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid single path segment '{seg}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// 基于已校验的父目录句柄执行内核级相对 `NtCreateFile` 打开或创建单级子目录（零路径重走 TOCTOU），
+/// 并强制验证打开后的子目录句柄既非重解析点且确为目录。
+fn open_or_create_dir_relative(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    child_name: &str,
+) -> io::Result<(std::fs::File, String)> {
+    validate_single_child_segment(child_name)?;
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtCreateFile unavailable"))?;
+
+    let mut name_wide: Vec<u16> = child_name.encode_utf16().collect();
+    let byte_len = u16::try_from(name_wide.len().saturating_mul(2))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "directory segment too long"))?;
+    let ustr = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len,
+        buffer: name_wide.as_mut_ptr(),
+    };
+    let oa = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent_dir.as_raw_handle() as HANDLE,
+        object_name: &ustr,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let desired_access = FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE_ACCESS;
+    let create_opts =
+        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT;
+
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    // 先以只打开（FILE_OPEN）尝试，避免在只读祖先目录（如 C:\Users）上触发写权限校验；
+    // 仅当不存在时再以 FILE_OPEN_IF 原子创建子目录。
+    let mut status = unsafe {
+        (api.nt_create_file)(
+            &mut handle,
+            desired_access,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_ALL,
+            FILE_OPEN,
+            create_opts,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == STATUS_OBJECT_NAME_NOT_FOUND {
+        handle = std::ptr::null_mut();
+        status = unsafe {
+            (api.nt_create_file)(
+                &mut handle,
+                desired_access,
+                &oa,
+                &mut iosb,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_ALL,
+                FILE_OPEN_IF,
+                create_opts,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+    }
+    if status < 0 || handle.is_null() {
+        return Err(ntstatus_to_io_error(api, status));
+    }
+    let dir_file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+    let info = query_handle_file_info(handle)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Refusing to traverse Windows reparse point / symlink '{}\\{}'",
+                parent_final.trim_end_matches('\\'),
+                child_name
+            ),
+        ));
+    }
+    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Expected directory at '{}\\{}'",
+                parent_final.trim_end_matches('\\'),
+                child_name
+            ),
+        ));
+    }
+    let actual_final = query_handle_final_path(handle)?;
+    let expected_final = format!("{}\\{}", parent_final.trim_end_matches('\\'), child_name);
+    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Resolved directory '{}' escaped expected path '{}'",
+                actual_final, expected_final
+            ),
+        ));
+    }
+    Ok((dir_file, actual_final))
+}
+
+/// 基于已校验的父目录句柄执行内核级相对 `NtCreateFile` 打开/创建普通文件（彻底消除父目录替换 TOCTOU）。
+fn open_safe_file_relative(
+    parent_dir: &std::fs::File,
+    parent_final: &str,
+    file_name: &str,
+    mode: OpenSafeFileMode,
+) -> io::Result<std::fs::File> {
+    validate_single_child_segment(file_name)?;
+    let api = load_ntdll_file_api()
+        .ok_or_else(|| io::Error::other("ntdll.dll NtCreateFile unavailable"))?;
+
+    let mut name_wide: Vec<u16> = file_name.encode_utf16().collect();
+    let byte_len = u16::try_from(name_wide.len().saturating_mul(2))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "file name too long"))?;
+    let ustr = UnicodeString {
+        length: byte_len,
+        maximum_length: byte_len,
+        buffer: name_wide.as_mut_ptr(),
+    };
+    let oa = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: parent_dir.as_raw_handle() as HANDLE,
+        object_name: &ustr,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null_mut(),
+        security_quality_of_service: std::ptr::null_mut(),
+    };
+    let (desired_access, create_disposition) = match mode {
+        OpenSafeFileMode::CreateNew => (
+            FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
+            FILE_CREATE,
+        ),
+        OpenSafeFileMode::FreshTruncate => (
+            FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
+            FILE_OPEN_IF,
+        ),
+        OpenSafeFileMode::Append => (
+            FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | SYNCHRONIZE_ACCESS,
+            FILE_OPEN_IF,
+        ),
+    };
+    let create_opts =
+        FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT;
+
+    let mut handle: HANDLE = std::ptr::null_mut();
+    let mut iosb = IoStatusBlock {
+        status_or_pointer: 0,
+        information: 0,
+    };
+    let status = unsafe {
+        (api.nt_create_file)(
+            &mut handle,
+            desired_access,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_ALL,
+            create_disposition,
+            create_opts,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status < 0 || handle.is_null() {
+        return Err(ntstatus_to_io_error(api, status));
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+    let info = query_handle_file_info(handle)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Opened file handle '{}\\{}' is a Windows reparse point",
+                parent_final.trim_end_matches('\\'),
+                file_name
+            ),
+        ));
+    }
+    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Opened file handle '{}\\{}' resolved to a directory",
+                parent_final.trim_end_matches('\\'),
+                file_name
+            ),
+        ));
+    }
+    let actual_final = query_handle_final_path(handle)?;
+    let expected_final = format!("{}\\{}", parent_final.trim_end_matches('\\'), file_name);
+    if !actual_final.eq_ignore_ascii_case(&expected_final) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Opened file final path '{}' escaped expected directory '{}'",
+                actual_final, expected_final
+            ),
+        ));
+    }
+    if matches!(mode, OpenSafeFileMode::FreshTruncate) {
+        file.set_len(0)?;
+    }
+    Ok(file)
+}
+
+fn reject_dot_path_segments(path: &Path) -> io::Result<()> {
     use std::path::Component;
 
-    for comp in path.components() {
-        if matches!(comp, Component::CurDir | Component::ParentDir) {
+    // 显式同时检查原始分隔段与 Path::components()：
+    // Windows 下 Rust 对 `\\?\C:\a\..\b` 逐字面路径会把 `..` 当作 Component::Normal("..") 而非 ParentDir。
+    let raw = path.to_string_lossy();
+    let tail = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(&raw);
+    for seg in tail.split(['\\', '/']) {
+        if seg == "." || seg == ".." {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -1522,18 +1892,38 @@ fn validate_clean_local_path(path: &Path) -> io::Result<PathBuf> {
             ));
         }
     }
-    let abs = std::path::absolute(path)?;
-    for comp in abs.components() {
-        if matches!(comp, Component::CurDir | Component::ParentDir) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing normalized path containing relative traversal segment ('.' or '..'): '{}'",
-                    abs.display()
-                ),
-            ));
+    for comp in path.components() {
+        match comp {
+            Component::CurDir | Component::ParentDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing path containing relative traversal segment ('.' or '..'): '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            Component::Normal(s) if s == "." || s == ".." => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing verbatim path containing literal '.' or '..' segment: '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            _ => {}
         }
     }
+    Ok(())
+}
+
+/// 校验路径不包含 `.` / `..` 目录遍历段（含 `\\?\C:\a\..\b` 逐字面形式；
+/// `std::path::absolute` 在 Windows 上不会消解 `..`，若跳过将允许 `missing\..\evil_junction` 绕过前置祖先重解析点检查）。
+fn validate_clean_local_path(path: &Path) -> io::Result<PathBuf> {
+    reject_dot_path_segments(path)?;
+    let abs = std::path::absolute(path)?;
+    reject_dot_path_segments(&abs)?;
     Ok(abs)
 }
 
@@ -1581,10 +1971,10 @@ fn ensure_no_reparse_ancestors(path: &Path) -> io::Result<()> {
 }
 
 /// 以 `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` 打开目录句柄，
-/// 原子验证其属性非重解析点且确为目录，并返回内核解析后的规范最终路径（兼容 8.3 短路径与 SUBST）。
-fn verify_dir_handle_final_path(dir: &Path) -> io::Result<String> {
+/// 原子验证其属性非重解析点且确为目录，并返回句柄与内核解析后的规范最终路径（兼容 8.3 短路径与 SUBST）。
+fn open_verified_dir_handle(dir: &Path) -> io::Result<(std::fs::File, String)> {
     let dir_file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE_ACCESS)
         .share_mode(FILE_SHARE_ALL)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir)?;
@@ -1605,46 +1995,38 @@ fn verify_dir_handle_final_path(dir: &Path) -> io::Result<String> {
             format!("Expected directory at '{}'", dir.display()),
         ));
     }
-    query_handle_final_path(handle)
+    let final_path = query_handle_final_path(handle)?;
+    Ok((dir_file, final_path))
 }
 
-fn ensure_safe_dir(dir: &Path) -> io::Result<String> {
+fn verify_dir_handle_final_path(dir: &Path) -> io::Result<String> {
+    open_verified_dir_handle(dir).map(|(_, final_path)| final_path)
+}
+
+/// 从卷根开始全程基于已校验目录句柄执行内核级相对 `NtCreateFile` 逐级打开/创建目录，
+/// 彻底消除 `create_dir` 与后续路径校验之间的窄窗 TOCTOU，并返回末级目录句柄及内核规范路径。
+fn ensure_safe_dir_handle(dir: &Path) -> io::Result<(std::fs::File, String)> {
     use std::path::Component;
 
     let abs = validate_clean_local_path(dir)?;
     ensure_no_reparse_ancestors(&abs)?;
 
-    // 逐级建目录并即时复检，杜绝 create_dir_all 跨越中间重解析点或新建后出现竞态
-    let mut cur = PathBuf::new();
+    let mut root_path = PathBuf::new();
+    let mut normal_segments: Vec<String> = Vec::new();
     for comp in abs.components() {
         match comp {
             Component::Prefix(_) | Component::RootDir => {
-                cur.push(comp.as_os_str());
+                root_path.push(comp.as_os_str());
             }
             Component::Normal(seg) => {
-                cur.push(seg);
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "Refusing to traverse Windows reparse point / symlink '{}'",
-                                    cur.display()
-                                ),
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        match std::fs::create_dir(&cur) {
-                            Ok(()) => {}
-                            Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-                            Err(ce) => return Err(ce),
-                        }
-                        ensure_not_reparse_point(&cur)?;
-                    }
-                    Err(e) => return Err(e),
-                }
+                let seg_str = seg.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Non-UTF-8 directory segment in '{}'", abs.display()),
+                    )
+                })?;
+                validate_single_child_segment(seg_str)?;
+                normal_segments.push(seg_str.to_string());
             }
             Component::CurDir | Component::ParentDir => {
                 return Err(io::Error::new(
@@ -1657,9 +2039,22 @@ fn ensure_safe_dir(dir: &Path) -> io::Result<String> {
             }
         }
     }
+    if root_path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Path '{}' has no Windows volume root", abs.display()),
+        ));
+    }
 
-    ensure_no_reparse_ancestors(&abs)?;
-    verify_dir_handle_final_path(&abs)
+    let (mut cur_handle, mut cur_final) = open_verified_dir_handle(&root_path)?;
+    for seg in &normal_segments {
+        (cur_handle, cur_final) = open_or_create_dir_relative(&cur_handle, &cur_final, seg)?;
+    }
+    Ok((cur_handle, cur_final))
+}
+
+fn ensure_safe_dir(dir: &Path) -> io::Result<String> {
+    ensure_safe_dir_handle(dir).map(|(_, final_path)| final_path)
 }
 
 #[derive(Clone, Copy)]
@@ -1670,84 +2065,32 @@ enum OpenSafeFileMode {
 }
 
 /// 抗 TOCTOU 安全打开文件：
-/// 1) 逐级校验父目录祖先非重解析点并获取父目录规范最终路径；
-/// 2) 以 `FILE_FLAG_OPEN_REPARSE_POINT` 打开目标句柄（绝不在校验前执行 `truncate(true)`）；
+/// 1) 逐级以内核句柄打开/创建并校验父目录（保持父目录句柄打开）；
+/// 2) 基于该已验父目录句柄调用相对 `NtCreateFile(..., FILE_OPEN_REPARSE_POINT)` 打开/创建目标文件（零路径重走 TOCTOU）；
 /// 3) 通过 `GetFileInformationByHandle` + `GetFinalPathNameByHandleW` 原子核验目标句柄既非重解析点/目录，
 ///    且实际内核最终路径严格落在已验父目录之下；
 /// 4) 仅在全部句柄校验通过后才按需执行 `set_len(0)` 截断。
 fn open_safe_file(path: &Path, mode: OpenSafeFileMode) -> io::Result<std::fs::File> {
-    let parent = path.parent().ok_or_else(|| {
+    let abs = validate_clean_local_path(path)?;
+    let parent = abs.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("File path '{}' has no parent directory", path.display()),
+            format!("File path '{}' has no parent directory", abs.display()),
         )
     })?;
-    let file_name = path
+    let file_name = abs
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Invalid UTF-8 file name in '{}'", path.display()),
+                format!("Invalid UTF-8 file name in '{}'", abs.display()),
             )
         })?;
 
-    let parent_final = ensure_safe_dir(parent)?;
-    ensure_not_reparse_point(path)?;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    match mode {
-        OpenSafeFileMode::CreateNew => {
-            opts.write(true).create_new(true);
-        }
-        OpenSafeFileMode::FreshTruncate => {
-            opts.write(true).create(true);
-        }
-        OpenSafeFileMode::Append => {
-            opts.append(true).create(true);
-        }
-    }
-
-    let file = opts.open(path)?;
-    let handle = file.as_raw_handle() as HANDLE;
-    let info = query_handle_file_info(handle)?;
-    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Opened file handle '{}' is a Windows reparse point",
-                path.display()
-            ),
-        ));
-    }
-    if info.file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Opened file handle '{}' resolved to a directory",
-                path.display()
-            ),
-        ));
-    }
-
-    let actual_final = query_handle_final_path(handle)?;
-    let expected_final = format!("{}\\{}", parent_final.trim_end_matches('\\'), file_name);
-    if !actual_final.eq_ignore_ascii_case(&expected_final) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Opened file final path '{}' escaped expected directory '{}'",
-                actual_final, expected_final
-            ),
-        ));
-    }
-
-    if matches!(mode, OpenSafeFileMode::FreshTruncate) {
-        file.set_len(0)?;
-    }
-    Ok(file)
+    let (parent_handle, parent_final) = ensure_safe_dir_handle(parent)?;
+    open_safe_file_relative(&parent_handle, &parent_final, file_name, mode)
 }
 
 fn strip_verbatim_drive_prefix(path: &Path) -> PathBuf {
@@ -1777,72 +2120,58 @@ fn canonicalize_strip_verbatim(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// 在可信基础目录（如 OS 解析的 `FOLDERID_LocalAppData` 或已验 `--data-dir`）之下安全逐级建目录：
-/// 先将基础目录规范化到真实本地卷路径（兼容企业环境重定向 `C:\Users` 联接），
-/// 再严格禁止基础目录之下的每一级子段（如 `FlowX`、`logs`）出现目录联接/符号链接或路径逃逸。
+/// - 若 `trusted_base` 尚未创建（例如新用户配置或 HKLM 回退路径下 `%LOCALAPPDATA%` 尚不存在），
+///   向上定位最深既有祖先目录并规范化到真实本地卷路径（兼容企业环境重定向 `C:\Users` 联接），
+/// - 随后从既有祖先句柄出发全程通过相对 `NtCreateFile` 原子创建缺失尾段与 `rel_components`（如 `FlowX`、`logs`），
+///   严格禁止其下任意一级出现目录联接/符号链接或路径逃逸。
 fn ensure_safe_dir_under(trusted_base: &Path, rel_components: &[&str]) -> io::Result<PathBuf> {
-    let base_canon = canonicalize_strip_verbatim(trusted_base)?;
-    let base_final = verify_dir_handle_final_path(&base_canon)?;
-    let mut cur = base_canon;
-    let mut expected_final = base_final.trim_end_matches('\\').to_string();
-
-    for &seg in rel_components {
-        if seg.is_empty()
-            || seg == "."
-            || seg == ".."
-            || seg.contains('\\')
-            || seg.contains('/')
-            || seg.contains(':')
-            || seg.chars().any(char::is_control)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid relative directory segment '{seg}'"),
-            ));
-        }
-        cur.push(seg);
-        expected_final.push('\\');
-        expected_final.push_str(seg);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let abs_base = validate_clean_local_path(trusted_base)?;
+    let mut existing_ancestor = abs_base.clone();
+    let mut missing_tail_rev: Vec<String> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&existing_ancestor) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = existing_ancestor.file_name().and_then(|n| n.to_str()) else {
                     return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
+                        io::ErrorKind::NotFound,
                         format!(
-                            "Refusing to traverse Windows reparse point / symlink '{}'",
-                            cur.display()
+                            "No existing local ancestor found for trusted base directory '{}'",
+                            abs_base.display()
                         ),
                     ));
-                }
-                if !meta.is_dir() {
+                };
+                validate_single_child_segment(name)?;
+                missing_tail_rev.push(name.to_string());
+                let Some(parent) = existing_ancestor.parent() else {
                     return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("Expected directory at '{}'", cur.display()),
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "Trusted base directory '{}' has no existing parent",
+                            abs_base.display()
+                        ),
                     ));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&cur) {
-                    Ok(()) => {}
-                    Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(ce) => return Err(ce),
-                }
-                ensure_not_reparse_point(&cur)?;
+                };
+                existing_ancestor = parent.to_path_buf();
             }
             Err(e) => return Err(e),
         }
     }
+    missing_tail_rev.reverse();
 
-    let actual_final = verify_dir_handle_final_path(&cur)?;
-    if !actual_final.eq_ignore_ascii_case(&expected_final) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Resolved directory '{}' escaped expected path '{}'",
-                actual_final, expected_final
-            ),
-        ));
+    let base_canon = canonicalize_strip_verbatim(&existing_ancestor)?;
+    let (mut cur_handle, mut cur_final) = open_verified_dir_handle(&base_canon)?;
+    let mut cur_path = base_canon;
+
+    for seg in missing_tail_rev
+        .iter()
+        .map(String::as_str)
+        .chain(rel_components.iter().copied())
+    {
+        (cur_handle, cur_final) = open_or_create_dir_relative(&cur_handle, &cur_final, seg)?;
+        cur_path.push(seg);
     }
-    Ok(cur)
+    Ok(cur_path)
 }
 
 /// 高权限路径（计划任务 XML 等数据目录）：始终从 OS KnownFolder 解析并规范化可信根，
@@ -1854,7 +2183,7 @@ fn trusted_flowx_data_dir() -> io::Result<PathBuf> {
 
 /// 后台日志目录解析：
 /// - 显式传入 `--data-dir <DIR>` 时（Debug 与 Release 均生效，绝不读取环境隐式开关）：
-///   校验路径为无 `.`/`..` 的本地可信路径、拒绝重解析点，并定位到 `<DIR>\FlowX\logs`；
+///   校验路径为无 `.`/`..` 的本地可信路径、拒绝重解析点，并全程沿已验目录句柄定位到 `<DIR>\FlowX\logs`；
 /// - 未指定 `--data-dir` 时：通过 OS `FOLDERID_LocalAppData` 解析并规范化可信根，再严格校验 `FlowX\logs`。
 fn resolve_flowx_log_dir(data_dir_override: Option<&Path>) -> io::Result<PathBuf> {
     if let Some(custom) = data_dir_override {
@@ -1869,8 +2198,13 @@ fn resolve_flowx_log_dir(data_dir_override: Option<&Path>) -> io::Result<PathBuf
                 ),
             ));
         }
-        ensure_safe_dir(&cleaned)?;
-        return ensure_safe_dir_under(&cleaned, &["FlowX", "logs"]);
+        let (mut cur_handle, mut cur_final) = ensure_safe_dir_handle(&cleaned)?;
+        let mut cur_path = cleaned;
+        for seg in ["FlowX", "logs"] {
+            (cur_handle, cur_final) = open_or_create_dir_relative(&cur_handle, &cur_final, seg)?;
+            cur_path.push(seg);
+        }
+        return Ok(cur_path);
     }
 
     let local_root = query_known_local_app_data()?;
@@ -4378,6 +4712,81 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
+        );
+
+        // 5. 逐字面 `\\?\` 路径含 `.` / `..`（Rust Path::components() 会视作 Component::Normal("..")）
+        //    必须由 validate_clean_local_path / ensure_no_reparse_ancestors / ensure_safe_dir 直接拒绝
+        let verbatim_parent =
+            PathBuf::from(format!(r"\\?\{}\missing\..\evil_junction", root.display()));
+        let verbatim_cur = PathBuf::from(format!(r"\\?\{}\.\evil_junction", root.display()));
+        for bad_verbatim in [&verbatim_parent, &verbatim_cur] {
+            assert_eq!(
+                validate_clean_local_path(bad_verbatim).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "verbatim dot path must be rejected: {}",
+                bad_verbatim.display()
+            );
+            assert_eq!(
+                ensure_no_reparse_ancestors(bad_verbatim)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                ensure_safe_dir(bad_verbatim).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        // 6. ensure_safe_dir_under 在 trusted_base（如新建用户尚无 AppData\Local）不存在时，
+        //    必须向上回溯到最深既有祖先规范化，并沿句柄安全建出缺失尾段与 FlowX\logs
+        let missing_local_under_junction =
+            junction.join("FreshProfile").join("AppData").join("Local");
+        let created_logs = ensure_safe_dir_under(&missing_local_under_junction, &["FlowX", "logs"])
+            .expect("missing trusted_base under canonicalizable ancestor must succeed");
+        assert_eq!(
+            created_logs,
+            real_target
+                .join("FreshProfile")
+                .join("AppData")
+                .join("Local")
+                .join("FlowX")
+                .join("logs")
+        );
+        assert!(created_logs.is_dir());
+
+        // 7. 句柄相对 open_safe_file（CreateNew / FreshTruncate / Append）端到端验证及目录目标拒绝
+        let atomic_file = created_logs.join("atomic.txt");
+        {
+            let mut f = open_safe_file(&atomic_file, OpenSafeFileMode::CreateNew).unwrap();
+            f.write_all(b"FIRST\n").unwrap();
+        }
+        assert_eq!(
+            open_safe_file(&atomic_file, OpenSafeFileMode::CreateNew)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        {
+            let mut f = open_safe_file(&atomic_file, OpenSafeFileMode::Append).unwrap();
+            f.write_all(b"SECOND\n").unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&atomic_file).unwrap(),
+            "FIRST\nSECOND\n"
+        );
+        {
+            let mut f = open_safe_file(&atomic_file, OpenSafeFileMode::FreshTruncate).unwrap();
+            f.write_all(b"FRESH\n").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&atomic_file).unwrap(), "FRESH\n");
+        let dir_as_file = created_logs.join("is_a_dir");
+        std::fs::create_dir(&dir_as_file).unwrap();
+        assert_eq!(
+            open_safe_file(&dir_as_file, OpenSafeFileMode::Append)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
         drop(guard);
     }
