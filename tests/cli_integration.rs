@@ -1276,6 +1276,22 @@ unsafe extern "system" {
     ) -> *mut std::ffi::c_void;
     fn ResumeThread(h_thread: *mut std::ffi::c_void) -> u32;
     fn TerminateProcess(h_process: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+    fn InitializeProcThreadAttributeList(
+        lp_attribute_list: *mut std::ffi::c_void,
+        dw_attribute_count: u32,
+        dw_flags: u32,
+        lp_size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        lp_attribute_list: *mut std::ffi::c_void,
+        dw_flags: u32,
+        attribute: usize,
+        lp_value: *const std::ffi::c_void,
+        cb_size: usize,
+        lp_previous_value: *mut std::ffi::c_void,
+        lp_return_size: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(lp_attribute_list: *mut std::ffi::c_void);
     fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
 }
 
@@ -1353,6 +1369,14 @@ fn spawn_suspended_in_job_and_collect(
     const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
     const OPEN_EXISTING: u32 = 3;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: STARTUPINFOW,
+        lp_attribute_list: *mut std::ffi::c_void,
+    }
 
     struct RawHandleGuard(*mut std::ffi::c_void);
     impl Drop for RawHandleGuard {
@@ -1426,12 +1450,64 @@ fn spawn_suspended_in_job_and_collect(
     let mut cmd_line_w: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
     let env_block = build_clean_unicode_env_block(extra_env);
 
-    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul_in.0;
-    si.hStdOutput = stdout_w.0;
-    si.hStdError = stderr_w.0;
+    // 显式使用 STARTUPINFOEXW + PROC_THREAD_ATTRIBUTE_HANDLE_LIST，
+    // 严格只放行 nul_in / stdout_w / stderr_w 这 3 个标准句柄给子进程，杜绝继承测试宿主中的其他句柄。
+    let mut attr_size: usize = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+    }
+    assert!(
+        attr_size > 0,
+        "InitializeProcThreadAttributeList size query failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let mut attr_storage = vec![0usize; attr_size.div_ceil(std::mem::size_of::<usize>())];
+    let attr_list_ptr: *mut std::ffi::c_void = attr_storage.as_mut_ptr().cast();
+    let init_ok = unsafe { InitializeProcThreadAttributeList(attr_list_ptr, 1, 0, &mut attr_size) };
+    assert_ne!(
+        init_ok,
+        0,
+        "InitializeProcThreadAttributeList failed: {}",
+        std::io::Error::last_os_error()
+    );
+    struct AttrListGuard(*mut std::ffi::c_void);
+    impl Drop for AttrListGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.0);
+                }
+            }
+        }
+    }
+    let _attr_guard = AttrListGuard(attr_list_ptr);
+
+    let inherit_handles = [nul_in.0, stdout_w.0, stderr_w.0];
+    let upd_ok = unsafe {
+        UpdateProcThreadAttribute(
+            attr_list_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            inherit_handles.as_ptr().cast(),
+            std::mem::size_of_val(&inherit_handles),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        upd_ok,
+        0,
+        "UpdateProcThreadAttribute(HANDLE_LIST) failed: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let mut si_ex: StartupInfoExW = unsafe { std::mem::zeroed() };
+    si_ex.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+    si_ex.startup_info.dwFlags = STARTF_USESTDHANDLES;
+    si_ex.startup_info.hStdInput = nul_in.0;
+    si_ex.startup_info.hStdOutput = stdout_w.0;
+    si_ex.startup_info.hStdError = stderr_w.0;
+    si_ex.lp_attribute_list = attr_list_ptr;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
     let created = unsafe {
@@ -1440,20 +1516,25 @@ fn spawn_suspended_in_job_and_collect(
             cmd_line_w.as_mut_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-            1, // bInheritHandles = TRUE（仅继承标准句柄，读端已清除 HANDLE_FLAG_INHERIT）
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            1, // bInheritHandles = TRUE，且受 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 严格白名单限制
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
             env_block.as_ptr().cast::<std::ffi::c_void>(),
             std::ptr::null(),
-            &si,
+            (&si_ex as *const StartupInfoExW).cast::<STARTUPINFOW>(),
             &mut pi,
         )
     };
     assert_ne!(
         created,
         0,
-        "CreateProcessW(CREATE_SUSPENDED) failed: {}",
+        "CreateProcessW(CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT) failed: {}",
         std::io::Error::last_os_error()
     );
+    drop(_attr_guard);
+    drop(attr_storage);
     let _proc_guard = RawHandleGuard(pi.hProcess);
     let _thread_guard = RawHandleGuard(pi.hThread);
 
@@ -1475,6 +1556,7 @@ fn spawn_suspended_in_job_and_collect(
     if resumed == u32::MAX {
         let err = std::io::Error::last_os_error();
         unsafe {
+            let _ = TerminateJobObject(job as *mut std::ffi::c_void, 1);
             let _ = TerminateProcess(pi.hProcess, 1);
         }
         panic!("ResumeThread failed after job assignment: {err}");
@@ -1494,7 +1576,9 @@ fn spawn_suspended_in_job_and_collect(
     let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
     let rc = unsafe { WaitForSingleObject(pi.hProcess, wait_ms) };
     if rc != WAIT_OBJECT_0 {
+        // 超时时先终止整棵 Job 树（包含任何可能继承或派生出的孙进程），再 join 管道读线程，避免永久阻塞
         unsafe {
+            let _ = TerminateJobObject(job as *mut std::ffi::c_void, 1);
             let _ = TerminateProcess(pi.hProcess, 1);
         }
         let _ = out_reader.join();
