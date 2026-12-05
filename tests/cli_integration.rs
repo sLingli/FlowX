@@ -2603,3 +2603,161 @@ async fn test_cli_autostart_and_stop_online_and_subprocess_contracts() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_cli_node_scan_offline_online_and_json_contract() {
+    let bin = env!("CARGO_BIN_EXE_flowx");
+
+    // 1. `--help` advertises `node scan`
+    let out_help = run_bin(bin, &["--help"], &[("FLOWX_API", "://poisoned-host-env")]).await;
+    assert!(out_help.status.success());
+    let help_text = String::from_utf8_lossy(&out_help.stdout);
+    assert!(
+        help_text.contains("node scan"),
+        "help output must mention `node scan`: {help_text}"
+    );
+
+    // 2. Offline `--json node scan` with a missing config file is strictly read-only and returns valid JSON
+    let missing_cfg = TempConfigGuard::new("flowx_cli_node_scan_missing");
+    let missing_cfg_str = missing_cfg.as_str();
+    assert!(!missing_cfg.path().exists());
+
+    let out_offline_json = run_bin(
+        bin,
+        &[
+            "--config",
+            &missing_cfg_str,
+            "--offline",
+            "--json",
+            "node",
+            "scan",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(
+        out_offline_json.status.success(),
+        "offline `node scan --json` failed: {}",
+        String::from_utf8_lossy(&out_offline_json.stderr)
+    );
+    assert!(
+        out_offline_json.stderr.is_empty(),
+        "offline `--json node scan` must keep stderr empty: {}",
+        String::from_utf8_lossy(&out_offline_json.stderr)
+    );
+    let offline_resp: flowx::control::DiscoverProxiesResponse =
+        serde_json::from_slice(&out_offline_json.stdout)
+            .expect("offline `node scan --json` must emit DiscoverProxiesResponse");
+    for p in &offline_resp.proxies {
+        assert_eq!(p.server_addr, format!("127.0.0.1:{}", p.port));
+        assert!(!p.suggested_name.is_empty());
+    }
+    assert!(
+        !missing_cfg.path().exists(),
+        "offline `node scan` must remain strictly read-only and never create missing XML"
+    );
+
+    // 3. Alias `node discover` in human-readable offline mode also succeeds without creating missing XML
+    let out_offline_text = run_bin(
+        bin,
+        &[
+            "--config",
+            &missing_cfg_str,
+            "--offline",
+            "node",
+            "discover",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(
+        out_offline_text.status.success(),
+        "offline `node discover` failed: {}",
+        String::from_utf8_lossy(&out_offline_text.stderr)
+    );
+    assert!(out_offline_text.stderr.is_empty());
+    assert!(!out_offline_text.stdout.is_empty());
+    assert!(!missing_cfg.path().exists());
+
+    // 3b. Existing corrupt XML under offline `node scan` must still fail rather than silently ignoring parse errors
+    let corrupt_cfg = TempConfigGuard::new("flowx_cli_node_scan_corrupt");
+    std::fs::write(corrupt_cfg.path(), "<BrokenXml").unwrap();
+    let corrupt_cfg_str = corrupt_cfg.as_str();
+    let out_corrupt = run_bin(
+        bin,
+        &[
+            "--config",
+            &corrupt_cfg_str,
+            "--offline",
+            "--json",
+            "node",
+            "scan",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert_eq!(out_corrupt.status.code(), Some(1));
+    assert!(out_corrupt.stderr.is_empty());
+    let corrupt_json: Value = serde_json::from_slice(&out_corrupt.stdout).unwrap();
+    assert_eq!(corrupt_json["ok"], Value::Bool(false));
+
+    // 4. Online `--api <addr> --json node scan` hits live GET /api/nodes/discover and excludes API self port
+    let mgr = Arc::new(ConnectionManager::new());
+    let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+    let nodes = Arc::new(RwLock::new(HashMap::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let api_port = api_addr.port();
+    let api_addr_str = api_addr.to_string();
+
+    let srv = ApiServer::new(api_addr, mgr, Arc::clone(&re), Arc::clone(&nodes))
+        .with_self_ports(vec![api_port, 40001, 1053]);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { srv.run(listener, shutdown_rx).await });
+
+    let out_online_json = run_bin(
+        bin,
+        &["--api", &api_addr_str, "--json", "node", "scan"],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(
+        out_online_json.status.success(),
+        "online `node scan --json` failed: {}",
+        String::from_utf8_lossy(&out_online_json.stderr)
+    );
+    assert!(out_online_json.stderr.is_empty());
+    let online_resp: flowx::control::DiscoverProxiesResponse =
+        serde_json::from_slice(&out_online_json.stdout)
+            .expect("online `node scan --json` must emit DiscoverProxiesResponse");
+    assert!(
+        !online_resp.proxies.iter().any(|p| p.port == api_port),
+        "online scan must never return the API server's own port"
+    );
+
+    // Online human-readable via in-process run_cli
+    run_cli(&[
+        "flowx".into(),
+        "--api".into(),
+        api_addr_str,
+        "node".into(),
+        "scan".into(),
+    ])
+    .await
+    .unwrap();
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
+
+    // 5. Unexpected extra arguments to `node scan` must fail strictly with non-zero JSON error
+    let out_bad = run_bin(
+        bin,
+        &["--offline", "--json", "node", "scan", "--unexpected"],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert_eq!(out_bad.status.code(), Some(1));
+    assert!(out_bad.stderr.is_empty());
+    let bad_json: Value = serde_json::from_slice(&out_bad.stdout).unwrap();
+    assert_eq!(bad_json["ok"], Value::Bool(false));
+}

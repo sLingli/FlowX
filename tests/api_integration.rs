@@ -2318,3 +2318,141 @@ async fn test_api_autostart_endpoints_security_and_graceful_shutdown() {
     let _ = srv2_stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv2_task).await;
 }
+
+#[tokio::test]
+async fn test_api_discover_nodes_endpoint_security_and_schema() {
+    let mgr = Arc::new(ConnectionManager::new());
+    let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+    let nodes = Arc::new(RwLock::new(HashMap::new()));
+
+    let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    let api_port = probe_addr.port();
+
+    let srv = ApiServer::new(probe_addr, mgr, Arc::clone(&re), Arc::clone(&nodes))
+        .with_self_ports(vec![api_port, 40001, 1053]);
+    let (shutdown_tx, rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { srv.run(probe_listener, rx).await });
+
+    // 1. Host / Origin / Sec-Fetch-Site security gates must protect GET /api/nodes/discover
+    let evil_host = raw_http(
+        probe_addr,
+        &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: evil.example:{api_port}\r\n\r\n"),
+    )
+    .await;
+    assert!(
+        evil_host.starts_with("HTTP/1.1 403 Forbidden"),
+        "evil Host must be rejected: {evil_host}"
+    );
+
+    let evil_origin = raw_http(
+        probe_addr,
+        &format!(
+            "GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nOrigin: https://evil.example\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        evil_origin.starts_with("HTTP/1.1 403 Forbidden"),
+        "cross-origin Origin must be rejected: {evil_origin}"
+    );
+
+    let evil_fetch = raw_http(
+        probe_addr,
+        &format!(
+            "GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        evil_fetch.starts_with("HTTP/1.1 403 Forbidden"),
+        "cross-site Sec-Fetch-Site must be rejected: {evil_fetch}"
+    );
+
+    // 2. Valid GET /api/nodes/discover returns 200 OK with valid DiscoverProxiesResponse JSON
+    let ok_resp = raw_http(
+        probe_addr,
+        &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n\r\n"),
+    )
+    .await;
+    assert!(
+        ok_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK for GET /api/nodes/discover: {ok_resp}"
+    );
+    assert!(ok_resp.contains("Content-Type: application/json"));
+    assert!(ok_resp.contains("X-Frame-Options: DENY"));
+
+    let body = ok_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+    let parsed: flowx::control::DiscoverProxiesResponse =
+        serde_json::from_str(body).expect("discover response must match DiscoverProxiesResponse");
+    for p in &parsed.proxies {
+        assert_ne!(p.port, api_port, "self API port must never be discovered");
+        assert_ne!(p.port, 40001, "self inbound port must never be discovered");
+        assert_ne!(p.port, 1053, "self DNS port must never be discovered");
+        assert_eq!(p.server_addr, format!("127.0.0.1:{}", p.port));
+        assert!(!p.suggested_name.is_empty());
+        assert!(
+            matches!(p.protocol.as_str(), "SOCKS5" | "HTTP" | "SOCKS4"),
+            "unexpected protocol: {}",
+            p.protocol
+        );
+        assert!(!p.supported_protocols.is_empty());
+    }
+
+    // 3. If a local proxy is active on this host, verify loopback existing-node tagging via localhost:<port>
+    if let Some(first_proxy) = parsed.proxies.first() {
+        let add_body = format!(
+            r#"{{"name":"LocalScanMatch","protocol":"{}","server_addr":"localhost:{}"}}"#,
+            first_proxy.protocol, first_proxy.port
+        );
+        let add_resp = raw_http(
+            probe_addr,
+            &format!(
+                "POST /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                add_body.len(),
+                add_body
+            ),
+        )
+        .await;
+        assert!(add_resp.starts_with("HTTP/1.1 200 OK"), "{add_resp}");
+        let created_id =
+            serde_json::from_str::<serde_json::Value>(add_resp.split("\r\n\r\n").nth(1).unwrap())
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap() as u32;
+
+        let ok_resp2 = raw_http(
+            probe_addr,
+            &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n\r\n"),
+        )
+        .await;
+        assert!(ok_resp2.starts_with("HTTP/1.1 200 OK"), "{ok_resp2}");
+        let parsed2: flowx::control::DiscoverProxiesResponse =
+            serde_json::from_str(ok_resp2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let matched = parsed2
+            .proxies
+            .iter()
+            .find(|p| p.port == first_proxy.port)
+            .expect("previously discovered local proxy should remain discoverable");
+        assert_eq!(matched.existing_node_id, Some(created_id));
+        assert_eq!(
+            matched.existing_node_name.as_deref(),
+            Some("LocalScanMatch")
+        );
+    }
+
+    // 4. Embedded Web UI serves proxy scan & rule recommendation hooks
+    let ui_resp = raw_http(
+        probe_addr,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n\r\n"),
+    )
+    .await;
+    assert!(ui_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(ui_resp.contains("btn-scan-proxies"));
+    assert!(ui_resp.contains("/api/nodes/discover"));
+    assert!(ui_resp.contains("rule-presets-wrap"));
+    assert!(ui_resp.contains("rule-proxy-recommend-wrap"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
