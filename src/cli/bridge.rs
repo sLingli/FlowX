@@ -54,6 +54,18 @@ pub(super) fn load_offline_runtime_readonly(config_path: &str) -> Result<Offline
     })
 }
 
+pub(super) fn load_offline_nodes_readonly_optional(
+    config_path: &str,
+) -> Result<RwLock<HashMap<u32, ProxyNodeEntry>>> {
+    let store = ConfigStore::new(config_path);
+    let nodes = store
+        .load_existing_opt(&DEFAULT_SELF_PORTS)
+        .with_context(|| format!("Failed to load configuration file: {}", config_path))?
+        .map(|rt| rt.proxy_nodes)
+        .unwrap_or_default();
+    Ok(RwLock::new(nodes))
+}
+
 pub(super) fn resolve_rule_id_from_views(rules: &[RuleView], id_or_index: u64) -> Option<u64> {
     if rules.iter().any(|r| r.id == id_or_index) {
         return Some(id_or_index);

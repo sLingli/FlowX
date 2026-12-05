@@ -728,6 +728,12 @@ impl ConfigStore {
         }
     }
 
+    /// 仅读取并解析已有配置文件；文件不存在时返回 `Ok(None)`，绝不新建或修改磁盘文件。
+    /// 若文件存在但解析/读取失败则直接报错。
+    pub fn load_existing_opt(&self, self_ports: &[u16]) -> Result<Option<RuntimeProfile>> {
+        self.read_existing_opt(self_ports)
+    }
+
     /// 仅读取并解析已有配置文件；文件不存在时直接报错，绝不新建或修改磁盘文件（供只读 CLI 命令使用）
     pub fn load_existing(&self, self_ports: &[u16]) -> Result<RuntimeProfile> {
         match self.read_existing_opt(self_ports)? {

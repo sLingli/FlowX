@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::cli::args::{ArgSpec, GlobalCliOpts, parse_flags_with_spec, resolve_id_arg};
 use crate::cli::bridge::{
-    DEFAULT_SELF_PORTS, control_err_to_cli, load_offline_runtime_readonly, mutate_offline_runtime,
+    DEFAULT_SELF_PORTS, control_err_to_cli, load_offline_nodes_readonly_optional,
+    load_offline_runtime_readonly, mutate_offline_runtime,
 };
 use crate::cli::http_client::{
     ApiTransportError, SilentExitError, api_request_or_offline, api_request_raw, ensure_api_ok,
@@ -342,8 +343,8 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 let v = ensure_api_ok(st, val)?;
                 serde_json::from_value(v)?
             } else {
-                let rt = load_offline_runtime_readonly(&opts.config_path)?;
-                discover_local_proxies(&rt.nodes, &DEFAULT_SELF_PORTS, None, opts.locale)
+                let nodes = load_offline_nodes_readonly_optional(&opts.config_path)?;
+                discover_local_proxies(&nodes, &DEFAULT_SELF_PORTS, None, opts.locale)
                     .await
                     .map_err(|e| control_err_to_cli(e, opts.locale))?
             };
