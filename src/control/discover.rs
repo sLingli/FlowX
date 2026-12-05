@@ -1,0 +1,1311 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+use crate::control::ControlError;
+use crate::i18n::{Locale, t};
+use crate::interceptor::dispatcher::ProxyNodeEntry;
+use crate::interceptor::process::{LocalTcpListener, ProcessTracker, list_local_tcp_listeners};
+use crate::outbound::TargetAddr;
+use crate::outbound::chain::parse_target_addr;
+
+const MAX_SCAN_CANDIDATES: usize = 48;
+const MAX_PROBE_PARALLELISM: usize = 16;
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(300);
+const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(200);
+const SENTINEL_MAX_ACCEPTS: usize = 128;
+
+static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 常见本地代理端口及默认应用提示（仅作为候选源与友好名称提示，最终以真实握手探测为准）。
+const COMMON_PROXY_PORTS: &[(u16, Option<&str>)] = &[
+    // Clash / Mihomo / Clash Verge / Nyanpasu / FlClash
+    (7890, Some("Clash / Mihomo")),
+    (7891, Some("Clash SOCKS5")),
+    (7892, Some("Clash / Mihomo")),
+    (7893, Some("Clash / Mihomo")),
+    (7897, Some("Clash Verge")),
+    (7898, Some("Clash / Mihomo")),
+    (7899, Some("Clash / Mihomo")),
+    // v2rayN / Xray / Qv2ray / Nekoray / Nekobox
+    (10808, Some("v2rayN")),
+    (10809, Some("v2rayN")),
+    (10810, Some("v2rayN")),
+    (10811, Some("v2rayN")),
+    (2080, Some("Nekoray / sing-box")),
+    (2081, Some("Nekoray / sing-box")),
+    (10800, Some("Local Proxy")),
+    (10801, Some("Local Proxy")),
+    (10802, Some("Local Proxy")),
+    // Shadowsocks / sing-box / v2rayA / Hiddify / Clash Party
+    (1080, Some("SOCKS Proxy")),
+    (1081, Some("Local Proxy")),
+    (1082, Some("Local Proxy")),
+    (1086, Some("Shadowsocks")),
+    (1088, Some("Local Proxy")),
+    (20170, Some("v2rayA")),
+    (20171, Some("v2rayA")),
+    (20172, Some("v2rayA")),
+    (12334, Some("Hiddify")),
+    (33210, Some("Clash Party")),
+    // Surge / Privoxy / Fiddler / Charles / Tor / Generic HTTP
+    (6152, Some("Surge / Local HTTP")),
+    (6153, Some("Surge / Local SOCKS5")),
+    (8118, Some("Privoxy")),
+    (8123, Some("Polipo")),
+    (8888, Some("Fiddler / Charles")),
+    (8889, Some("Local HTTP Proxy")),
+    (8080, None),
+    (8081, None),
+    (9050, Some("Tor")),
+    (9150, Some("Tor Browser")),
+];
+
+/// 当系统 TCP 监听表不可用时的精简降级端口集（控制总耗时在 3 秒预算内）。
+const FALLBACK_CORE_PORTS: &[u16] = &[
+    7890, 7897, 7891, 10808, 10809, 2080, 1080, 1081, 10800, 12334, 20170, 8888,
+];
+
+/// 已知本地代理客户端/内核进程名（不含 `.exe`，按 ASCII 大小写不敏感匹配）及友好品牌展示名。
+const KNOWN_PROXY_PROCESSES: &[(&str, &str)] = &[
+    ("verge-mihomo", "Clash Verge"),
+    ("clash-verge", "Clash Verge"),
+    ("clash-nyanpasu", "Clash Nyanpasu"),
+    ("nyanpasu", "Clash Nyanpasu"),
+    ("flclashcore", "FlClash"),
+    ("flclash", "FlClash"),
+    ("clash-party", "Clash Party"),
+    ("clashparty", "Clash Party"),
+    ("sparkle", "Sparkle"),
+    ("clash-meta", "Clash Meta"),
+    ("mihomo", "Mihomo"),
+    ("clash", "Clash"),
+    ("v2rayn", "v2rayN"),
+    ("v2raya", "v2rayA"),
+    ("wv2ray", "V2Ray"),
+    ("v2ray", "V2Ray"),
+    ("xray", "Xray"),
+    ("qv2ray", "Qv2ray"),
+    ("sing-box", "sing-box"),
+    ("singbox", "sing-box"),
+    ("hiddifycli", "Hiddify"),
+    ("hiddify", "Hiddify"),
+    ("nekobox_core", "NekoBox"),
+    ("nekobox", "NekoBox"),
+    ("nekoray_core", "Nekoray"),
+    ("nekoray", "Nekoray"),
+    ("throne", "Throne"),
+    ("sslocal", "Shadowsocks"),
+    ("ss-local", "Shadowsocks"),
+    ("shadowsocks", "Shadowsocks"),
+    ("shadowsocksr", "ShadowsocksR"),
+    ("trojan-go", "Trojan-Go"),
+    ("trojan", "Trojan"),
+    ("naive", "NaiveProxy"),
+    ("gost", "GOST"),
+    ("hysteria", "Hysteria"),
+    ("tuic", "TUIC"),
+    ("privoxy", "Privoxy"),
+    ("tor", "Tor"),
+    ("fiddler", "Fiddler"),
+    ("charles", "Charles"),
+    ("mitmproxy", "mitmproxy"),
+    ("mitmdump", "mitmproxy"),
+    ("mitmweb", "mitmproxy"),
+    ("whistle", "Whistle"),
+    ("proxyman", "Proxyman"),
+    ("ssh", "SSH Tunnel"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredProxy {
+    pub server_addr: String,
+    pub port: u16,
+    pub protocol: String,
+    pub supported_protocols: Vec<String>,
+    pub is_mixed: bool,
+    pub auth_required: bool,
+    pub suggested_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// `"both"` | `"proxy_process"` | `"common_port"`
+    pub source: String,
+    pub latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_node_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_node_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverProxiesResponse {
+    pub proxies: Vec<DiscoveredProxy>,
+    pub scanned_candidates: usize,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateSource {
+    Both,
+    ProxyProcess,
+    CommonPort,
+}
+
+impl CandidateSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::ProxyProcess => "proxy_process",
+            Self::CommonPort => "common_port",
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::Both => 0,
+            Self::ProxyProcess => 1,
+            Self::CommonPort => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScanCandidate {
+    pub(crate) port: u16,
+    pub(crate) probe_addrs: Vec<SocketAddr>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) process_name: Option<String>,
+    pub(crate) app_hint: Option<String>,
+    source: CandidateSource,
+}
+
+fn common_port_hint(port: u16) -> Option<Option<&'static str>> {
+    COMMON_PROXY_PORTS
+        .iter()
+        .find(|(p, _)| *p == port)
+        .map(|(_, hint)| *hint)
+}
+
+pub(crate) fn match_known_proxy_process(process_name: &str) -> Option<&'static str> {
+    let trimmed = process_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stem = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    for &(needle, label) in KNOWN_PROXY_PROCESSES {
+        if lower == needle || lower.starts_with(&format!("{needle}-")) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn listener_connect_targets(local_addr: SocketAddr) -> Option<Vec<SocketAddr>> {
+    let port = local_addr.port();
+    if port == 0 {
+        return None;
+    }
+    match local_addr.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() {
+                Some(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
+            } else if v4.is_loopback() {
+                Some(vec![SocketAddr::new(IpAddr::V4(v4), port)])
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                if mapped.is_unspecified() {
+                    Some(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)])
+                } else if mapped.is_loopback() {
+                    Some(vec![SocketAddr::new(IpAddr::V4(mapped), port)])
+                } else {
+                    None
+                }
+            } else if v6.is_unspecified() {
+                // 双栈 `[::]:port` 优先尝试 127.0.0.1（给出更通用的 IPv4 地址），若仅 V6 则回退 `[::1]`
+                Some(vec![
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port),
+                ])
+            } else if v6.is_loopback() {
+                Some(vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn format_server_addr(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => v4.to_string(),
+        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+    }
+}
+
+/// 将配置中已保存节点的 `server_addr` 规范化提取为本机回环端口号（便于识别 `127.0.0.1` / `localhost` / `[::1]` 等价配置）。
+pub(crate) fn extract_loopback_port(server_addr: &str) -> Option<u16> {
+    let parsed = parse_target_addr(server_addr.trim()).ok()?;
+    let port = parsed.port();
+    if port == 0 {
+        return None;
+    }
+    match parsed {
+        TargetAddr::Ip(sa) => match sa.ip() {
+            IpAddr::V4(v4) if v4.is_loopback() => Some(port),
+            IpAddr::V6(v6)
+                if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) =>
+            {
+                Some(port)
+            }
+            _ => None,
+        },
+        TargetAddr::Domain(domain, _) => {
+            let trimmed = domain.trim().trim_end_matches('.');
+            if trimmed.eq_ignore_ascii_case("localhost") {
+                Some(port)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn find_existing_node(
+    existing_nodes: &[(u32, String, String)],
+    server_addr: &str,
+    port: u16,
+) -> Option<(u32, String)> {
+    // 优先精确地址匹配，再按本机回环同端口匹配（按节点 ID 升序确保确定性）
+    if let Some((id, name, _)) = existing_nodes
+        .iter()
+        .find(|(_, _, addr)| addr.trim().eq_ignore_ascii_case(server_addr))
+    {
+        return Some((*id, name.clone()));
+    }
+    existing_nodes
+        .iter()
+        .find(|(_, _, addr)| extract_loopback_port(addr) == Some(port))
+        .map(|(id, name, _)| (*id, name.clone()))
+}
+
+fn collect_candidates_from_listeners(
+    listeners: &[LocalTcpListener],
+    self_ports: &HashSet<u16>,
+    self_pid: u32,
+) -> Vec<ScanCandidate> {
+    let tracker = ProcessTracker::new();
+    let mut pid_names: HashMap<u32, Option<String>> = HashMap::new();
+    let mut by_port: HashMap<u16, ScanCandidate> = HashMap::new();
+
+    for listener in listeners {
+        let port = listener.local_addr.port();
+        if port == 0 || self_ports.contains(&port) || listener.pid == self_pid {
+            continue;
+        }
+        let Some(targets) = listener_connect_targets(listener.local_addr) else {
+            continue;
+        };
+
+        let common_entry = common_port_hint(port);
+        let is_common = common_entry.is_some();
+
+        // 非常见端口：跳过系统内核进程（pid <= 4）与特权保留端口（< 1024）
+        if !is_common && (listener.pid <= 4 || port < 1024) {
+            continue;
+        }
+
+        let proc_name = if listener.pid > 4 {
+            pid_names
+                .entry(listener.pid)
+                .or_insert_with(|| tracker.resolve_pid(listener.pid).map(|info| info.name))
+                .clone()
+        } else {
+            None
+        };
+        let known_proc_hint = proc_name
+            .as_deref()
+            .and_then(match_known_proxy_process)
+            .map(ToString::to_string);
+
+        let source = match (is_common, known_proc_hint.is_some()) {
+            (true, true) => CandidateSource::Both,
+            (false, true) => CandidateSource::ProxyProcess,
+            (true, false) => CandidateSource::CommonPort,
+            (false, false) => continue,
+        };
+
+        let app_hint = known_proc_hint.or_else(|| common_entry.flatten().map(ToString::to_string));
+
+        match by_port.get_mut(&port) {
+            Some(existing) => {
+                // 合并同一端口的 IPv4/IPv6 监听地址，优先将 IPv4 放在前面
+                for addr in targets {
+                    if !existing.probe_addrs.contains(&addr) {
+                        if addr.is_ipv4() {
+                            existing.probe_addrs.insert(0, addr);
+                        } else {
+                            existing.probe_addrs.push(addr);
+                        }
+                    }
+                }
+                if source.priority() < existing.source.priority() {
+                    existing.source = source;
+                }
+                if existing.process_name.is_none() && proc_name.is_some() {
+                    existing.process_name = proc_name;
+                    existing.pid = (listener.pid > 4).then_some(listener.pid);
+                }
+                if existing.app_hint.is_none() && app_hint.is_some() {
+                    existing.app_hint = app_hint;
+                }
+            }
+            None => {
+                by_port.insert(
+                    port,
+                    ScanCandidate {
+                        port,
+                        probe_addrs: targets,
+                        pid: (listener.pid > 4).then_some(listener.pid),
+                        process_name: proc_name,
+                        app_hint,
+                        source,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut list: Vec<ScanCandidate> = by_port.into_values().collect();
+    list.sort_by_key(|c| (c.source.priority(), c.port));
+    list.truncate(MAX_SCAN_CANDIDATES);
+    list
+}
+
+fn collect_fallback_candidates(self_ports: &HashSet<u16>) -> Vec<ScanCandidate> {
+    FALLBACK_CORE_PORTS
+        .iter()
+        .copied()
+        .filter(|p| !self_ports.contains(p))
+        .map(|port| ScanCandidate {
+            port,
+            probe_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)],
+            pid: None,
+            process_name: None,
+            app_hint: common_port_hint(port).flatten().map(ToString::to_string),
+            source: CandidateSource::CommonPort,
+        })
+        .collect()
+}
+
+/// 扫描期内专属的本机回环回显哨兵：
+/// - 仅绑定 `127.0.0.1:0`，零外网出站流量；
+/// - 收到本次扫描唯一 8 字节挑战口令后回显对应 8 字节应答口令即关闭；
+/// - `Drop` 时立即中止后台接受任务并释放端口。
+struct LoopbackProbeSentinel {
+    port: u16,
+    challenge: [u8; 8],
+    ack: [u8; 8],
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl LoopbackProbeSentinel {
+    async fn start() -> Option<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let seq = SENTINEL_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mix = (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ nanos
+            ^ u64::from(std::process::id()).rotate_left(17)) as u32;
+        let nb = mix.to_le_bytes();
+        let challenge = [b'F', b'L', b'X', b'P', nb[0], nb[1], nb[2], nb[3]];
+        let ack = [b'F', b'L', b'X', b'A', !nb[0], !nb[1], !nb[2], !nb[3]];
+
+        let handle = tokio::spawn(async move {
+            for _ in 0..SENTINEL_MAX_ACCEPTS {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8];
+                    if tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.read_exact(&mut buf))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                        && buf == challenge
+                    {
+                        let _ = tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.write_all(&ack))
+                            .await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        Some(Self {
+            port,
+            challenge,
+            ack,
+            abort_handle: handle.abort_handle(),
+        })
+    }
+}
+
+impl Drop for LoopbackProbeSentinel {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtocolProbeHit {
+    None,
+    Confirmed { auth_required: bool },
+}
+
+async fn probe_socks5(addr: SocketAddr) -> ProtocolProbeHit {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+    else {
+        return ProtocolProbeHit::None;
+    };
+    let _ = stream.set_nodelay(true);
+    // RFC 1928 协商：VER=5, NMETHODS=2, METHODS=[NO_AUTH(0x00), USER_PASS(0x02)]
+    if !matches!(
+        tokio::time::timeout(
+            PROBE_IO_TIMEOUT,
+            stream.write_all(&[0x05, 0x02, 0x00, 0x02]),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
+        return ProtocolProbeHit::None;
+    }
+
+    let mut buf = [0u8; 4];
+    let Ok(Ok(first_n)) = tokio::time::timeout(PROBE_IO_TIMEOUT, stream.read(&mut buf)).await
+    else {
+        return ProtocolProbeHit::None;
+    };
+    let total_n = if first_n == 1 {
+        match tokio::time::timeout(PROBE_IO_TIMEOUT, stream.read(&mut buf[1..])).await {
+            Ok(Ok(more)) if more >= 1 => 1 + more,
+            _ => return ProtocolProbeHit::None,
+        }
+    } else {
+        first_n
+    };
+    // 严格要求恰好返回 2 字节方法选择响应，排除 echo 服务（回显 4 字节）与 HTTP/SSH 文本头
+    if total_n != 2 || buf[0] != 0x05 {
+        return ProtocolProbeHit::None;
+    }
+    match buf[1] {
+        0x00 => ProtocolProbeHit::Confirmed {
+            auth_required: false,
+        },
+        0x02 | 0xFF => ProtocolProbeHit::Confirmed {
+            auth_required: true,
+        },
+        _ => ProtocolProbeHit::None,
+    }
+}
+
+async fn read_http_response_head(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
+    let deadline = tokio::time::Instant::now() + PROBE_IO_TIMEOUT;
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    while buf.len() < 4096 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(end) = crate::outbound::find_http_header_end(&buf, 0) {
+                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                    let extra = buf[end..].to_vec();
+                    return Some((head, extra));
+                }
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+async fn probe_http_connect(
+    addr: SocketAddr,
+    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
+) -> ProtocolProbeHit {
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+    else {
+        return ProtocolProbeHit::None;
+    };
+    let _ = stream.set_nodelay(true);
+
+    let target = match sentinel {
+        Some((port, _, _)) => format!("127.0.0.1:{port}"),
+        None => "0.0.0.0:0".to_string(),
+    };
+    let req = format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Connection: keep-alive\r\n\r\n"
+    );
+    if !matches!(
+        tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(req.as_bytes())).await,
+        Ok(Ok(()))
+    ) {
+        return ProtocolProbeHit::None;
+    }
+
+    let Some((head, extra)) = read_http_response_head(&mut stream).await else {
+        return ProtocolProbeHit::None;
+    };
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or_default().trim();
+    if !(status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) {
+        return ProtocolProbeHit::None;
+    }
+    let after_ver = status_line[9..].trim_start();
+    let (code_str, reason) = match after_ver.split_once(' ') {
+        Some((c, r)) => (c, r.trim()),
+        None => (after_ver, ""),
+    };
+    let Ok(status_code) = code_str.parse::<u16>() else {
+        return ProtocolProbeHit::None;
+    };
+
+    let mut has_proxy_header = false;
+    let mut has_web_body_header = false;
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("proxy-authenticate:")
+            || lower.starts_with("proxy-agent:")
+            || lower.starts_with("via:")
+            || lower.starts_with("x-squid-error:")
+            || lower.starts_with("x-privoxy-")
+        {
+            has_proxy_header = true;
+        }
+        if lower.starts_with("content-type:") || lower.starts_with("transfer-encoding:") {
+            has_web_body_header = true;
+        }
+        if let Some(cl) = lower.strip_prefix("content-length:")
+            && cl.trim().parse::<usize>().is_ok_and(|n| n > 0)
+        {
+            has_web_body_header = true;
+        }
+    }
+
+    if status_code == 407 {
+        return ProtocolProbeHit::Confirmed {
+            auth_required: true,
+        };
+    }
+
+    if status_code == 200 {
+        // 先验证本地回环哨兵口令回显，证明该端口真正打通了 HTTP CONNECT 隧道
+        if let Some((_, challenge, ack)) = sentinel {
+            let mut matched = false;
+            if tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&challenge))
+                .await
+                .is_ok_and(|r| r.is_ok())
+            {
+                let mut resp = extra;
+                let deadline = tokio::time::Instant::now() + SENTINEL_CONN_TIMEOUT;
+                while resp.len() < ack.len() {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    let mut tmp = [0u8; 16];
+                    match tokio::time::timeout(left, stream.read(&mut tmp)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => resp.extend_from_slice(&tmp[..n]),
+                        _ => break,
+                    }
+                }
+                if resp.len() >= ack.len() && resp[..ack.len()] == ack {
+                    matched = true;
+                }
+            }
+            if matched {
+                return ProtocolProbeHit::Confirmed {
+                    auth_required: false,
+                };
+            }
+        }
+        // 兼容 Clash/Mihomo Global 模式：先返回标准 RFC 9110 `200 Connection Established` 且不带 Web 正文头
+        let reason_lower = reason.to_ascii_lowercase();
+        if !has_web_body_header && reason_lower.contains("connection established") {
+            return ProtocolProbeHit::Confirmed {
+                auth_required: false,
+            };
+        }
+        return ProtocolProbeHit::None;
+    }
+
+    if matches!(status_code, 403 | 502 | 503) && has_proxy_header {
+        return ProtocolProbeHit::Confirmed {
+            auth_required: false,
+        };
+    }
+
+    ProtocolProbeHit::None
+}
+
+async fn probe_socks4(
+    addr: SocketAddr,
+    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
+) -> ProtocolProbeHit {
+    let Some((sentinel_port, challenge, ack)) = sentinel else {
+        return ProtocolProbeHit::None;
+    };
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+    else {
+        return ProtocolProbeHit::None;
+    };
+    let _ = stream.set_nodelay(true);
+
+    let [p_hi, p_lo] = sentinel_port.to_be_bytes();
+    // SOCKS4 CONNECT 127.0.0.1:<sentinel_port>, empty userid
+    let req = [0x04, 0x01, p_hi, p_lo, 127, 0, 0, 1, 0x00];
+    if !matches!(
+        tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&req)).await,
+        Ok(Ok(()))
+    ) {
+        return ProtocolProbeHit::None;
+    }
+
+    let mut reply = [0u8; 8];
+    if !matches!(
+        tokio::time::timeout(PROBE_IO_TIMEOUT, stream.read_exact(&mut reply)).await,
+        Ok(Ok(_))
+    ) {
+        return ProtocolProbeHit::None;
+    }
+    if reply[0] != 0x00 || !matches!(reply[1], 0x5A..=0x5D) {
+        return ProtocolProbeHit::None;
+    }
+    if reply[1] == 0x5A {
+        if !matches!(
+            tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&challenge)).await,
+            Ok(Ok(()))
+        ) {
+            return ProtocolProbeHit::None;
+        }
+        let mut resp = [0u8; 8];
+        if tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.read_exact(&mut resp))
+            .await
+            .is_ok_and(|r| r.is_ok())
+            && resp == ack
+        {
+            return ProtocolProbeHit::Confirmed {
+                auth_required: false,
+            };
+        }
+        return ProtocolProbeHit::None;
+    }
+    ProtocolProbeHit::Confirmed {
+        auth_required: reply[1] != 0x5B,
+    }
+}
+
+fn build_suggested_name(
+    app_hint: Option<&str>,
+    protocol: &str,
+    is_mixed: bool,
+    port: u16,
+) -> String {
+    if let Some(hint) = app_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{hint} ({port})");
+    }
+    if is_mixed {
+        format!("Local Mixed ({port})")
+    } else {
+        format!("Local {protocol} ({port})")
+    }
+}
+
+async fn probe_single_candidate(
+    candidate: ScanCandidate,
+    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
+    existing_nodes: &[(u32, String, String)],
+) -> Option<DiscoveredProxy> {
+    let started = Instant::now();
+    for &addr in &candidate.probe_addrs {
+        // 并发探测 SOCKS5 与 HTTP CONNECT（同时兼容 Mixed 端口，单次往返 <5ms）
+        let (s5, http) = tokio::join!(probe_socks5(addr), probe_http_connect(addr, sentinel));
+
+        let mut supported = Vec::new();
+        let mut s5_auth: Option<bool> = None;
+        let mut http_auth: Option<bool> = None;
+
+        if let ProtocolProbeHit::Confirmed { auth_required } = s5 {
+            supported.push("SOCKS5".to_string());
+            s5_auth = Some(auth_required);
+        }
+        if let ProtocolProbeHit::Confirmed { auth_required } = http {
+            supported.push("HTTP".to_string());
+            http_auth = Some(auth_required);
+        }
+
+        let mut s4_auth: Option<bool> = None;
+        if supported.is_empty()
+            && let ProtocolProbeHit::Confirmed { auth_required } =
+                probe_socks4(addr, sentinel).await
+        {
+            supported.push("SOCKS4".to_string());
+            s4_auth = Some(auth_required);
+        }
+
+        if supported.is_empty() {
+            continue;
+        }
+
+        let is_mixed = s5_auth.is_some() && http_auth.is_some();
+        // 主协议推荐：Mixed 优先 SOCKS5；若仅其中一个免认证则优先免认证协议
+        let (protocol, auth_required) = match (s5_auth, http_auth, s4_auth) {
+            (Some(false), _, _) => ("SOCKS5".to_string(), false),
+            (Some(true), Some(false), _) => ("HTTP".to_string(), false),
+            (Some(true), _, _) => ("SOCKS5".to_string(), true),
+            (None, Some(auth), _) => ("HTTP".to_string(), auth),
+            (None, None, Some(auth)) => ("SOCKS4".to_string(), auth),
+            (None, None, None) => continue,
+        };
+
+        let server_addr = format_server_addr(addr);
+        let suggested_name = build_suggested_name(
+            candidate.app_hint.as_deref(),
+            &protocol,
+            is_mixed,
+            candidate.port,
+        );
+        let (existing_node_id, existing_node_name) =
+            match find_existing_node(existing_nodes, &server_addr, candidate.port) {
+                Some((id, name)) => (Some(id), Some(name)),
+                None => (None, None),
+            };
+
+        return Some(DiscoveredProxy {
+            server_addr,
+            port: candidate.port,
+            protocol,
+            supported_protocols: supported,
+            is_mixed,
+            auth_required,
+            suggested_name,
+            app_hint: candidate.app_hint,
+            process_name: candidate.process_name,
+            pid: candidate.pid,
+            source: candidate.source.as_str().to_string(),
+            latency_ms: started.elapsed().as_millis().max(1) as u64,
+            existing_node_id,
+            existing_node_name,
+        });
+    }
+    None
+}
+
+pub(crate) async fn discover_local_proxies_with_candidates(
+    candidates: Vec<ScanCandidate>,
+    proxy_nodes: &RwLock<HashMap<u32, ProxyNodeEntry>>,
+    warning: Option<String>,
+) -> DiscoverProxiesResponse {
+    let started = Instant::now();
+    let scanned_candidates = candidates.len();
+    if candidates.is_empty() {
+        return DiscoverProxiesResponse {
+            proxies: Vec::new(),
+            scanned_candidates: 0,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            warning,
+        };
+    }
+
+    let existing_nodes: Vec<(u32, String, String)> = {
+        let guard = proxy_nodes.read().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<(u32, String, String)> = guard
+            .values()
+            .map(|n| (n.id, n.name.clone(), n.server_addr.clone()))
+            .collect();
+        list.sort_by_key(|(id, _, _)| *id);
+        list
+    };
+    let existing_arc = std::sync::Arc::new(existing_nodes);
+
+    let sentinel_guard = LoopbackProbeSentinel::start().await;
+    let sentinel_meta = sentinel_guard
+        .as_ref()
+        .map(|s| (s.port, s.challenge, s.ack));
+
+    let concurrency = std::sync::Arc::new(Semaphore::new(MAX_PROBE_PARALLELISM));
+    let mut set = tokio::task::JoinSet::new();
+    for cand in candidates {
+        let sem = std::sync::Arc::clone(&concurrency);
+        let existing_ref = std::sync::Arc::clone(&existing_arc);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire_owned().await else {
+                return None;
+            };
+            probe_single_candidate(cand, sentinel_meta, &existing_ref).await
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + TOTAL_SCAN_TIMEOUT;
+    let mut proxies = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            set.abort_all();
+            break;
+        }
+        match tokio::time::timeout(remaining, set.join_next()).await {
+            Ok(Some(Ok(Some(found)))) => proxies.push(found),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                set.abort_all();
+                break;
+            }
+        }
+    }
+    drop(sentinel_guard);
+
+    proxies.sort_by_key(|p| {
+        let src_rank = match p.source.as_str() {
+            "both" => 0u8,
+            "proxy_process" => 1u8,
+            _ => 2u8,
+        };
+        (src_rank, p.port)
+    });
+
+    DiscoverProxiesResponse {
+        proxies,
+        scanned_candidates,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        warning,
+    }
+}
+
+/// 扫描本机常见代理端口及已知代理客户端进程监听的自定义端口，执行零外网协议握手探测并返回推荐列表。
+pub async fn discover_local_proxies(
+    proxy_nodes: &RwLock<HashMap<u32, ProxyNodeEntry>>,
+    self_ports: &[u16],
+    scan_semaphore: Option<&Semaphore>,
+    locale: Locale,
+) -> Result<DiscoverProxiesResponse, ControlError> {
+    let _permit = if let Some(sem) = scan_semaphore {
+        match sem.try_acquire() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return Err(ControlError::service_unavailable(
+                    "ERR_OVERLOADED",
+                    "error.scan_overloaded",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    let self_ports_set: HashSet<u16> = self_ports.iter().copied().collect();
+    let self_pid = std::process::id();
+
+    let (candidates, warning) =
+        tokio::task::spawn_blocking(move || match list_local_tcp_listeners() {
+            Some(listeners) => (
+                collect_candidates_from_listeners(&listeners, &self_ports_set, self_pid),
+                None,
+            ),
+            None => (
+                collect_fallback_candidates(&self_ports_set),
+                Some(t(locale, "warning.discover_tcp_table_fallback").to_string()),
+            ),
+        })
+        .await
+        .map_err(|e| {
+            ControlError::internal_with_detail(
+                "ERR_SCAN_FAILED",
+                "error.scan_failed",
+                e.to_string(),
+            )
+        })?;
+
+    Ok(discover_local_proxies_with_candidates(candidates, proxy_nodes, warning).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound::chain::ProxyNode;
+    use crate::outbound::socks5::Socks5Client;
+
+    async fn spawn_mock_socks5(auth_method: u8) -> (SocketAddr, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if s.read_exact(&mut hdr).await.is_ok() && hdr[0] == 0x05 {
+                        let mut methods = vec![0u8; hdr[1] as usize];
+                        if s.read_exact(&mut methods).await.is_ok() {
+                            let _ = s.write_all(&[0x05, auth_method]).await;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h.abort_handle())
+    }
+
+    async fn spawn_mock_http_connect(mode: &'static str) -> (SocketAddr, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let Ok(n) = s.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    match mode {
+                        "tunnel" => {
+                            if let Some(target) = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.strip_prefix("CONNECT "))
+                                .and_then(|r| r.split_whitespace().next())
+                                && let Ok(mut up) = TcpStream::connect(target).await
+                            {
+                                let _ = s
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                    .await;
+                                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                            }
+                        }
+                        "407" => {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"Proxy\"\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                        }
+                        "global_200_no_dial" => {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                        }
+                        "web_200_html" => {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nOK",
+                                )
+                                .await;
+                        }
+                        "web_405" => {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                                )
+                                .await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+        (addr, h.abort_handle())
+    }
+
+    async fn spawn_mock_mixed() -> (SocketAddr, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if s.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    if first[0] == 0x05 {
+                        let mut n_m = [0u8; 1];
+                        if s.read_exact(&mut n_m).await.is_ok() {
+                            let mut methods = vec![0u8; n_m[0] as usize];
+                            if s.read_exact(&mut methods).await.is_ok() {
+                                let _ = s.write_all(&[0x05, 0x00]).await;
+                            }
+                        }
+                    } else if first[0] == b'C' {
+                        let mut rest = [0u8; 1024];
+                        if let Ok(n) = s.read(&mut rest).await {
+                            let full = format!("C{}", String::from_utf8_lossy(&rest[..n]));
+                            if let Some(target) = full
+                                .lines()
+                                .next()
+                                .and_then(|l| l.strip_prefix("CONNECT "))
+                                .and_then(|r| r.split_whitespace().next())
+                                && let Ok(mut up) = TcpStream::connect(target).await
+                            {
+                                let _ = s
+                                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                    .await;
+                                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h.abort_handle())
+    }
+
+    async fn spawn_mock_socks4() -> (SocketAddr, tokio::task::AbortHandle) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = [0u8; 9];
+                    if s.read_exact(&mut req).await.is_ok() && req[0] == 0x04 && req[1] == 0x01 {
+                        let port = u16::from_be_bytes([req[2], req[3]]);
+                        let ip = Ipv4Addr::new(req[4], req[5], req[6], req[7]);
+                        if let Ok(mut up) =
+                            TcpStream::connect(SocketAddr::new(IpAddr::V4(ip), port)).await
+                        {
+                            let _ = s.write_all(&[0x00, 0x5A, 0, 0, 0, 0, 0, 0]).await;
+                            let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, h.abort_handle())
+    }
+
+    fn make_candidate(
+        addr: SocketAddr,
+        proc_name: Option<&str>,
+        hint: Option<&str>,
+        source: CandidateSource,
+    ) -> ScanCandidate {
+        ScanCandidate {
+            port: addr.port(),
+            probe_addrs: vec![addr],
+            pid: Some(12345),
+            process_name: proc_name.map(ToString::to_string),
+            app_hint: hint.map(ToString::to_string),
+            source,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_discover_probes_all_protocols_and_rejects_web_servers() {
+        let (s5_addr, g1) = spawn_mock_socks5(0x00).await;
+        let (s5_auth_addr, g2) = spawn_mock_socks5(0x02).await;
+        let (http_addr, g3) = spawn_mock_http_connect("tunnel").await;
+        let (http_407_addr, g4) = spawn_mock_http_connect("407").await;
+        let (http_global_addr, g5) = spawn_mock_http_connect("global_200_no_dial").await;
+        let (mixed_addr, g6) = spawn_mock_mixed().await;
+        let (s4_addr, g7) = spawn_mock_socks4().await;
+        let (web_html_addr, g8) = spawn_mock_http_connect("web_200_html").await;
+        let (web_405_addr, g9) = spawn_mock_http_connect("web_405").await;
+
+        let mut existing = HashMap::new();
+        existing.insert(
+            7,
+            ProxyNodeEntry {
+                id: 7,
+                name: "MyClash".to_string(),
+                protocol: "SOCKS5".to_string(),
+                server_addr: format!("localhost:{}", mixed_addr.port()),
+                username: None,
+                client: ProxyNode::Socks5(Socks5Client::new(format!(
+                    "localhost:{}",
+                    mixed_addr.port()
+                ))),
+            },
+        );
+        let nodes = RwLock::new(existing);
+
+        let candidates = vec![
+            make_candidate(
+                s5_addr,
+                Some("v2ray.exe"),
+                Some("V2Ray"),
+                CandidateSource::CommonPort,
+            ),
+            make_candidate(s5_auth_addr, None, None, CandidateSource::CommonPort),
+            make_candidate(
+                http_addr,
+                Some("privoxy.exe"),
+                Some("Privoxy"),
+                CandidateSource::ProxyProcess,
+            ),
+            make_candidate(http_407_addr, None, None, CandidateSource::CommonPort),
+            make_candidate(
+                http_global_addr,
+                Some("mihomo.exe"),
+                Some("Mihomo"),
+                CandidateSource::Both,
+            ),
+            make_candidate(
+                mixed_addr,
+                Some("verge-mihomo.exe"),
+                Some("Clash Verge"),
+                CandidateSource::Both,
+            ),
+            make_candidate(s4_addr, None, None, CandidateSource::CommonPort),
+            make_candidate(web_html_addr, None, None, CandidateSource::CommonPort),
+            make_candidate(web_405_addr, None, None, CandidateSource::CommonPort),
+        ];
+
+        let res = discover_local_proxies_with_candidates(candidates, &nodes, None).await;
+        assert_eq!(res.scanned_candidates, 9);
+        assert_eq!(
+            res.proxies.len(),
+            7,
+            "web servers must be rejected: {:?}",
+            res.proxies
+        );
+
+        let by_port: HashMap<u16, &DiscoveredProxy> =
+            res.proxies.iter().map(|p| (p.port, p)).collect();
+
+        let p_s5 = by_port[&s5_addr.port()];
+        assert_eq!(p_s5.protocol, "SOCKS5");
+        assert!(!p_s5.auth_required);
+        assert!(!p_s5.is_mixed);
+
+        let p_s5_auth = by_port[&s5_auth_addr.port()];
+        assert_eq!(p_s5_auth.protocol, "SOCKS5");
+        assert!(p_s5_auth.auth_required);
+
+        let p_http = by_port[&http_addr.port()];
+        assert_eq!(p_http.protocol, "HTTP");
+        assert!(!p_http.auth_required);
+        assert_eq!(p_http.source, "proxy_process");
+
+        let p_http_407 = by_port[&http_407_addr.port()];
+        assert_eq!(p_http_407.protocol, "HTTP");
+        assert!(p_http_407.auth_required);
+
+        let p_http_global = by_port[&http_global_addr.port()];
+        assert_eq!(p_http_global.protocol, "HTTP");
+        assert!(!p_http_global.auth_required);
+
+        let p_mixed = by_port[&mixed_addr.port()];
+        assert_eq!(p_mixed.protocol, "SOCKS5");
+        assert!(p_mixed.is_mixed);
+        assert_eq!(p_mixed.supported_protocols, vec!["SOCKS5", "HTTP"]);
+        assert_eq!(p_mixed.existing_node_id, Some(7));
+        assert_eq!(p_mixed.existing_node_name.as_deref(), Some("MyClash"));
+        assert_eq!(
+            p_mixed.suggested_name,
+            format!("Clash Verge ({})", mixed_addr.port())
+        );
+
+        let p_s4 = by_port[&s4_addr.port()];
+        assert_eq!(p_s4.protocol, "SOCKS4");
+        assert!(!p_s4.auth_required);
+
+        assert!(!by_port.contains_key(&web_html_addr.port()));
+        assert!(!by_port.contains_key(&web_405_addr.port()));
+
+        for g in [g1, g2, g3, g4, g5, g6, g7, g8, g9] {
+            g.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_discover_self_port_self_pid_and_semaphore_guards() {
+        let self_ports: HashSet<u16> = [40080, 1080, 7890].into_iter().collect();
+        let self_pid = std::process::id();
+        let listeners = vec![
+            LocalTcpListener {
+                local_addr: "127.0.0.1:7890".parse().unwrap(),
+                pid: 999999, // excluded by self_ports
+            },
+            LocalTcpListener {
+                local_addr: "127.0.0.1:7897".parse().unwrap(),
+                pid: self_pid, // excluded by self_pid
+            },
+            LocalTcpListener {
+                local_addr: "192.168.1.10:10808".parse().unwrap(),
+                pid: 999999, // non-loopback LAN-only binding skipped
+            },
+            LocalTcpListener {
+                local_addr: "0.0.0.0:10808".parse().unwrap(),
+                pid: 999999, // wildcard included as 127.0.0.1:10808
+            },
+            LocalTcpListener {
+                local_addr: "[::]:10808".parse().unwrap(),
+                pid: 999999, // deduplicated onto port 10808
+            },
+        ];
+        let cands = collect_candidates_from_listeners(&listeners, &self_ports, self_pid);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].port, 10808);
+        assert_eq!(
+            cands[0].probe_addrs[0],
+            "127.0.0.1:10808".parse::<SocketAddr>().unwrap()
+        );
+
+        assert_eq!(
+            match_known_proxy_process("verge-mihomo.exe"),
+            Some("Clash Verge")
+        );
+        assert_eq!(match_known_proxy_process("SING-BOX.EXE"), Some("sing-box"));
+        assert_eq!(match_known_proxy_process("chrome.exe"), None);
+
+        assert_eq!(extract_loopback_port("127.0.0.1:7890"), Some(7890));
+        assert_eq!(extract_loopback_port("localhost.:7897"), Some(7897));
+        assert_eq!(extract_loopback_port("[::1]:10808"), Some(10808));
+        assert_eq!(extract_loopback_port("[::ffff:127.0.0.1]:2080"), Some(2080));
+        assert_eq!(extract_loopback_port("10.0.0.5:7890"), None);
+
+        // 并发扫描信号量耗尽时必须立刻返回 503 ERR_OVERLOADED
+        let sem = Semaphore::new(1);
+        let _held = sem.acquire().await.unwrap();
+        let nodes = RwLock::new(HashMap::new());
+        let err = discover_local_proxies(&nodes, &[40080], Some(&sem), Locale::En)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "ERR_OVERLOADED");
+        assert_eq!(
+            err.kind,
+            crate::control::ControlErrorKind::ServiceUnavailable
+        );
+    }
+}

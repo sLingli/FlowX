@@ -280,6 +280,13 @@ fn translate_zh(key: &str) -> &'static str {
         "error.autostart_apply_failed" => "应用 Windows 开机自启动配置失败",
         "error.shutdown_unavailable" => "当前服务实例未挂载优雅停机通道",
 
+        // Local proxy discovery
+        "error.scan_overloaded" => "本机代理扫描请求过于频繁，请稍后重试",
+        "error.scan_failed" => "本机代理扫描执行失败",
+        "warning.discover_tcp_table_fallback" => {
+            "无法读取系统 TCP 监听表，已降级为常见代理端口扫描"
+        }
+
         _ => "未知错误",
     }
 }
@@ -449,6 +456,15 @@ fn translate_en(key: &str) -> &'static str {
             "Graceful shutdown channel is unavailable on this server instance"
         }
 
+        // Local proxy discovery
+        "error.scan_overloaded" => {
+            "Local proxy discovery is already running at max concurrency, please retry shortly"
+        }
+        "error.scan_failed" => "Local proxy discovery failed",
+        "warning.discover_tcp_table_fallback" => {
+            "System TCP listener table was unavailable; fell back to probing common proxy ports"
+        }
+
         _ => "Unknown error",
     }
 }
@@ -546,6 +562,9 @@ mod tests {
             "error.autostart_status_failed",
             "error.autostart_apply_failed",
             "error.shutdown_unavailable",
+            "error.scan_overloaded",
+            "error.scan_failed",
+            "warning.discover_tcp_table_fallback",
         ] {
             assert_ne!(t(Locale::Zh, key), "未知错误", "missing zh key: {key}");
             assert_ne!(t(Locale::En, key), "Unknown error", "missing en key: {key}");

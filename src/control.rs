@@ -1,4 +1,5 @@
 pub mod autostart;
+pub mod discover;
 pub mod node;
 pub mod routing;
 pub mod rule;
@@ -7,6 +8,7 @@ pub mod transparent;
 use crate::i18n::{Locale, json_error, t};
 
 pub use autostart::AutostartUpdateRequest;
+pub use discover::{DiscoverProxiesResponse, DiscoveredProxy};
 
 pub use node::{
     AddNodeRequest, PatchNodeRequest, PingNodeRequest, PingResponse, ProxyNodeView,
