@@ -46,6 +46,7 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_MR_MID_NOT_FOUND: u32 = 317;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -1352,8 +1353,8 @@ const USER_SHELL_FOLDERS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 const HKLM_PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
-/// 严格校验字符串本身已是可信的本地磁盘绝对路径（绝不调用 `std::path::absolute()` 拼接进程 CWD），
-/// 同时拒绝任何残留 `%` 变量、`.`/`..` 遍历段（含 `\\?\` 逐字面形式）、UNC 与设备命名空间路径。
+/// 严格校验字符串本身已是含至少一级目录名的可信本地磁盘绝对路径（绝不调用 `std::path::absolute()` 拼接进程 CWD，
+/// 且拒绝裸驱动器根如 `C:\`），同时拒绝任何残留 `%` 变量、`.`/`..` 遍历段（含 `\\?\` 逐字面形式）、UNC 与设备命名空间路径。
 fn validate_strict_local_absolute_path(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.contains('%') {
         return None;
@@ -1364,21 +1365,31 @@ fn validate_strict_local_absolute_path(raw: &str) -> Option<PathBuf> {
     if !is_trusted_local_absolute_path(&cleaned) {
         return None;
     }
+    if !cleaned
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
     Some(cleaned)
 }
 
-/// 仅当 `input` 以 `token_lower`（不区分 ASCII 大小写）开头且紧跟路径分隔符与非空子路径时返回尾部（含前导分隔符）。
+/// 仅当 `input` 以 `token_lower`（不区分 ASCII 大小写）开头、紧跟单个路径分隔符且后续包含非分隔符有效子路径时返回尾部。
 fn strip_leading_token_with_sep<'a>(input: &'a str, token_lower: &str) -> Option<&'a str> {
     let prefix = input.get(..token_lower.len())?;
     if !prefix.eq_ignore_ascii_case(token_lower) {
         return None;
     }
     let rest = input.get(token_lower.len()..)?;
-    if (rest.starts_with('\\') || rest.starts_with('/')) && rest.len() > 1 {
-        Some(rest)
-    } else {
-        None
+    if !(rest.starts_with('\\') || rest.starts_with('/')) {
+        return None;
     }
+    let tail = &rest[1..];
+    if tail.is_empty() || tail.starts_with(['\\', '/']) || tail.trim_matches(['\\', '/']).is_empty()
+    {
+        return None;
+    }
+    Some(rest)
 }
 
 /// 仅用 Win32 `GetSystemDirectoryW` 解析的系统盘符（如 `C:`）展开 `HKLM\...\ProfileList\<SID>\ProfileImagePath`
@@ -1577,25 +1588,6 @@ fn query_local_app_data_from_hklm_profile() -> io::Result<PathBuf> {
     Ok(fallback)
 }
 
-fn ensure_not_reparse_point(path: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "Refusing to access Windows reparse point / symlink '{}'",
-                        path.display()
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 #[repr(C)]
 struct UnicodeString {
     length: u16,
@@ -1740,11 +1732,11 @@ fn ntstatus_to_io_error(api: &NtdllFileApi, status: i32) -> io::Error {
         );
     }
     let dos = unsafe { (api.rtl_ntstatus_to_dos_error)(status) };
-    if dos != 0 {
+    if dos != 0 && dos != ERROR_MR_MID_NOT_FOUND {
         io::Error::from_raw_os_error(dos as i32)
     } else {
         io::Error::other(format!(
-            "NtCreateFile failed with NTSTATUS 0x{:08X}",
+            "NT file operation failed with NTSTATUS 0x{:08X}",
             status as u32
         ))
     }
@@ -2419,14 +2411,14 @@ fn register_elevated_task_xml(
     let dir = trusted_flowx_data_dir().map_err(|e| {
         AutostartError::BackendFailed(format!("Failed to resolve FlowX data directory: {e}"))
     })?;
-    let _ = ensure_safe_dir(&dir).map_err(|e| {
+    let (parent_dir, parent_final) = ensure_safe_dir_handle(&dir).map_err(|e| {
         AutostartError::BackendFailed(format!(
             "Unsafe FlowX data directory '{}': {e}",
             dir.display()
         ))
     })?;
 
-    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    let mut created: Option<(String, PathBuf, std::fs::File)> = None;
     let mut last_err: Option<io::Error> = None;
     for _ in 0..8 {
         let seq = BG_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2434,15 +2426,21 @@ fn register_elevated_task_xml(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let candidate = dir.join(format!(
+        let file_name = format!(
             ".autostart-task-{}-{}-{}.xml",
             std::process::id(),
             nonce,
             seq
-        ));
-        match open_safe_file(&candidate, OpenSafeFileMode::CreateNew) {
+        );
+        let candidate = dir.join(&file_name);
+        match open_safe_file_relative(
+            &parent_dir,
+            &parent_final,
+            &file_name,
+            OpenSafeFileMode::CreateNew,
+        ) {
             Ok(f) => {
-                created = Some((candidate, f));
+                created = Some((file_name, candidate, f));
                 break;
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -2455,7 +2453,7 @@ fn register_elevated_task_xml(
             }
         }
     }
-    let (tmp_xml, mut tmp_file) = created.ok_or_else(|| {
+    let (tmp_name, tmp_xml, mut tmp_file) = created.ok_or_else(|| {
         AutostartError::BackendFailed(format!(
             "Failed to create exclusive temporary scheduled task XML in '{}': {}",
             dir.display(),
@@ -2464,13 +2462,25 @@ fn register_elevated_task_xml(
                 .unwrap_or_else(|| "file collision".to_string())
         ))
     })?;
-    struct TempFileGuard(PathBuf);
+    struct TempFileGuard {
+        parent_dir: std::fs::File,
+        parent_final: String,
+        file_name: String,
+    }
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = delete_verified_file_by_handle_relative(
+                &self.parent_dir,
+                &self.parent_final,
+                &self.file_name,
+            );
         }
     }
-    let _guard = TempFileGuard(tmp_xml.clone());
+    let _guard = TempFileGuard {
+        parent_dir,
+        parent_final,
+        file_name: tmp_name,
+    };
 
     tmp_file
         .write_all(&xml_bytes)
@@ -3089,11 +3099,19 @@ fn list_dir_names_by_handle(parent_dir: &std::fs::File) -> io::Result<Vec<String
         }
         let base = buf.as_ptr().cast::<u8>();
         let mut offset = 0usize;
-        while offset + hdr_size <= valid_bytes {
+        while offset
+            .checked_add(hdr_size)
+            .is_some_and(|end| end <= valid_bytes)
+        {
             let hdr =
                 unsafe { std::ptr::read_unaligned(base.add(offset).cast::<FileNamesInfoHeader>()) };
             let name_bytes = hdr.file_name_length as usize;
-            if name_bytes.is_multiple_of(2) && offset + hdr_size + name_bytes <= valid_bytes {
+            if name_bytes.is_multiple_of(2)
+                && offset
+                    .checked_add(hdr_size)
+                    .and_then(|start| start.checked_add(name_bytes))
+                    .is_some_and(|end| end <= valid_bytes)
+            {
                 let units = name_bytes / 2;
                 let mut wide = Vec::with_capacity(units);
                 let name_ptr = unsafe { base.add(offset + hdr_size).cast::<u16>() };
@@ -3303,8 +3321,14 @@ fn rename_verified_file_by_handle_relative(
     let name_byte_len = u32::try_from(name_wide.len().saturating_mul(2))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target file name too long"))?;
     let name_offset = std::mem::offset_of!(FileRenameInfoPrefix, first_char);
-    let total_bytes =
-        (name_offset + name_wide.len() * 2).max(std::mem::size_of::<FileRenameInfoPrefix>());
+    let total_bytes = name_offset
+        .checked_add(name_wide.len().checked_mul(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target file name too long")
+        })?)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rename buffer overflow"))?
+        .max(std::mem::size_of::<FileRenameInfoPrefix>());
+    let total_bytes_u32 = u32::try_from(total_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "rename buffer too large"))?;
     let mut words = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
     let buf_bytes = words.as_mut_ptr().cast::<u8>();
     let mut iosb = IoStatusBlock {
@@ -3322,7 +3346,7 @@ fn rename_verified_file_by_handle_relative(
             file.as_raw_handle() as HANDLE,
             &mut iosb,
             buf_bytes.cast::<c_void>(),
-            total_bytes as u32,
+            total_bytes_u32,
             NT_FILE_RENAME_INFORMATION_CLASS,
         );
         if status < 0 {
@@ -3402,23 +3426,25 @@ fn safe_rotate_log_files(log_path: &Path, prev_path: &Path) -> io::Result<bool> 
     let (parent_dir, parent_final) =
         ensure_safe_dir_handle_with_access(parent, FILE_LIST_DIRECTORY)?;
 
-    // 尽力清理历史残留的 rotating / prev.bak 临时文件（直接基于已验 parent_dir 句柄枚举与相对删除）；
+    // 基于已验 parent_dir 句柄原子核验 log_name 与 prev_name 绝非重解析点或目录（即使 flowx.log 尚不存在）
+    ensure_child_not_reparse_relative(&parent_dir, &parent_final, log_name)?;
+    ensure_child_not_reparse_relative(&parent_dir, &parent_final, prev_name)?;
+
+    // 尽力清理历史残留的 rotating / prev.bak 临时文件（直接基于已验 parent_dir 句柄枚举与相对删除，不静默吞掉目录枚举失败）；
     // 若遇目录/重解析点占位必须立刻上抛安全策略错误，若旧 .bak 处于 STATUS_DELETE_PENDING（外部带 FILE_SHARE_DELETE 查看器未关闭）
     // 则跳过该旧名并继续使用本次唯一临时名，避免单次删除挂起锁死后续全部轮转。
-    if let Ok(entry_names) = list_dir_names_by_handle(&parent_dir) {
-        for name_str in entry_names {
-            if name_str == "flowx.log.rotating"
-                || name_str.starts_with("flowx.log.rotating.")
-                || name_str == "flowx.log.prev.bak"
-                || name_str.starts_with("flowx.log.prev.bak.")
-            {
-                match delete_verified_file_by_handle_relative(&parent_dir, &parent_final, &name_str)
-                {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) if is_security_policy_err(&e) => return Err(e),
-                    Err(_) => {}
-                }
+    let entry_names = list_dir_names_by_handle(&parent_dir)?;
+    for name_str in entry_names {
+        if name_str == "flowx.log.rotating"
+            || name_str.starts_with("flowx.log.rotating.")
+            || name_str == "flowx.log.prev.bak"
+            || name_str.starts_with("flowx.log.prev.bak.")
+        {
+            match delete_verified_file_by_handle_relative(&parent_dir, &parent_final, &name_str) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if is_security_policy_err(&e) => return Err(e),
+                Err(_) => {}
             }
         }
     }
@@ -3531,8 +3557,6 @@ impl RotatingLogFile {
         ensure_safe_dir(log_dir)?;
         let log_path = log_dir.join("flowx.log");
         let prev_path = log_dir.join("flowx.log.prev");
-        ensure_not_reparse_point(&log_path)?;
-        ensure_not_reparse_point(&prev_path)?;
         let rotated = safe_rotate_log_files(&log_path, &prev_path)?;
         let (file, current_bytes, next_rotate_retry_at) = if rotated || !log_path.exists() {
             let (f, bytes) = Self::open_fresh_file(&log_path)?;
@@ -5344,8 +5368,12 @@ mod tests {
             r"Users\Alice",
             r"\Users\Alice",
             r"C:Users\Alice",
+            r"C:\",
             r"%SystemDrive%",
             r"%SystemDrive%\",
+            r"%SystemDrive%\\",
+            r"%SystemDrive%\\\\",
+            r"%SystemDrive%\\Users\Alice",
             r"%SystemDrive%evil",
             r"C:\foo\%SystemDrive%\bar",
             r"\\?\C:\Users\..\Windows",
@@ -5385,8 +5413,11 @@ mod tests {
             r"AppData\Local",
             r"\AppData\Local",
             r"C:AppData\Local",
+            r"C:\",
             r"%USERPROFILE%",
             r"%USERPROFILE%\",
+            r"%USERPROFILE%\\",
+            r"%USERPROFILE%\\AppData\Local",
             r"%USERPROFILE%evil",
             r"C:\foo\%USERPROFILE%\bar",
             r"\\?\C:\Users\Alice\..\Local",
@@ -5397,6 +5428,11 @@ mod tests {
                 "expand_user_profile_token must reject '{bad}'"
             );
         }
+        assert_eq!(
+            expand_user_profile_token(r"%USERPROFILE%\AppData\Local", r"C:\"),
+            None,
+            "bare drive root hklm_profile_dir must be rejected"
+        );
         assert_eq!(
             expand_user_profile_token(r"%USERPROFILE%\AppData\Local", r"Users\Alice"),
             None,
