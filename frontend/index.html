@@ -1807,6 +1807,255 @@
       font-size: 0.8125rem;
     }
 
+    /* Local Proxy Discovery & Rule Recommendations */
+    .discover-panel {
+      margin-bottom: 16px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+      background: var(--bg-canvas);
+    }
+
+    .discover-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .discover-title {
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .discover-meta {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .discover-warn {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--warn);
+      background: var(--bg-raised);
+      color: var(--text-secondary);
+      font-size: 0.75rem;
+      line-height: 1.45;
+    }
+
+    .discover-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .discover-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+      background: var(--bg-surface);
+    }
+
+    .discover-row-info {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+      flex: 1 1 220px;
+    }
+
+    .discover-row-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .discover-row-name {
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .discover-row-sub {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .discover-row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .proto-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: var(--r-sm);
+      font-size: 0.6875rem;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--bg-raised);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .proto-badge.mixed {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .proto-badge.auth {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+
+    .proto-badge.added {
+      border-color: var(--pos);
+      color: var(--pos);
+    }
+
+    .modal-recommend-box {
+      margin-bottom: 16px;
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+      background: var(--bg-canvas);
+    }
+
+    .modal-recommend-box.compact-top {
+      margin-top: 10px;
+      margin-bottom: 0;
+    }
+
+    .modal-recommend-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+
+    .modal-recommend-title {
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .modal-recommend-status {
+      font-size: 0.75rem;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    .preset-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .preset-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-block-size: 32px;
+      padding: 4px 10px;
+      border-radius: var(--r-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 0.75rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 150ms var(--ease), background-color 150ms var(--ease), color 150ms var(--ease);
+    }
+
+    .preset-chip:hover {
+      border-color: var(--accent);
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+
+    .preset-chip[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--text-primary);
+    }
+
+    .preset-chip:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .inline-discover-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+      max-height: 184px;
+      overflow-y: auto;
+    }
+
+    .inline-discover-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      background: var(--bg-surface);
+    }
+
+    .inline-discover-item.selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .inline-discover-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1 1 180px;
+    }
+
+    .inline-discover-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .inline-discover-sub {
+      font-size: 0.6875rem;
+      color: var(--text-muted);
+    }
+
     /* Native Top-Layer Modal Dialogs */
     dialog.modal-dialog {
       margin: auto;
@@ -1824,6 +2073,10 @@
       transition-duration: 200ms;
       transition-timing-function: var(--ease);
       transition-behavior: allow-discrete;
+    }
+
+    dialog.modal-dialog.modal-wide {
+      width: min(560px, calc(100vw - 32px));
     }
 
     dialog.modal-dialog.modal-compact {
@@ -2721,6 +2974,7 @@
                 <p class="card-sub" data-i18n="proxies_sub">SOCKS5, HTTP CONNECT and SOCKS4a nodes persisted to configuration XML</p>
               </div>
               <div class="toolbar">
+                <button type="button" class="btn" onclick="scanLocalProxies({ openPanel: true, force: true })" id="btn-scan-proxies" data-i18n="btn_scan_proxies">Scan local proxies</button>
                 <button type="button" class="btn" onclick="pingAllNodes()" id="btn-ping-all" data-i18n="btn_ping_all">Ping all</button>
                 <button type="button" class="btn btn-primary" onclick="openAddNodeModal()">
                   <svg class="svg-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -2730,6 +2984,25 @@
                   <span data-i18n="btn_add_node">Add node</span>
                 </button>
               </div>
+            </div>
+            <div class="discover-panel" id="nodes-discover-panel" hidden>
+              <div class="discover-header">
+                <div>
+                  <div class="discover-title" data-i18n="discover_panel_title">Detected local proxy ports</div>
+                  <div class="discover-meta" id="nodes-discover-status" role="status" aria-live="polite"></div>
+                </div>
+                <div class="toolbar">
+                  <button type="button" class="btn btn-sm" id="btn-rescan-proxies" onclick="scanLocalProxies({ openPanel: true, force: true })" data-i18n="btn_rescan">Rescan</button>
+                  <button type="button" class="modal-close" onclick="closeDiscoverPanel()" aria-label="Close" data-i18n-aria-label="aria_close">
+                    <svg class="svg-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="18" y1="6" x2="6" y2="18"></line>
+                      <line x1="6" y1="6" x2="18" y2="18"></line>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="discover-warn" id="nodes-discover-warn" hidden></div>
+              <div class="discover-list" id="nodes-discover-list"></div>
             </div>
             <div class="nodes-grid" id="nodes-container">
               <div class="empty-state" data-i18n="nodes_loading">Loading proxy nodes</div>
@@ -2803,7 +3076,7 @@
   </div>
 
   <!-- Native Dialog: Add / Edit Node -->
-  <dialog class="modal-dialog" id="modal-node" closedby="any" aria-labelledby="modal-node-title">
+  <dialog class="modal-dialog modal-wide" id="modal-node" closedby="any" aria-labelledby="modal-node-title">
     <form class="modal-surface" id="form-node" onsubmit="event.preventDefault(); submitAddNode();" novalidate>
       <div class="modal-header">
         <h2 class="modal-title" id="modal-node-title" data-i18n="modal_add_node_title">Add proxy node</h2>
@@ -2815,6 +3088,14 @@
         </button>
       </div>
       <div class="modal-error" id="node-form-error" role="alert" hidden></div>
+      <div class="modal-recommend-box" id="node-modal-discover-wrap" hidden>
+        <div class="modal-recommend-head">
+          <span class="modal-recommend-title" data-i18n="node_discover_title">Detected local proxy ports (click to fill)</span>
+          <button type="button" class="btn btn-sm" id="btn-node-modal-rescan" onclick="scanLocalProxies({ force: true })" data-i18n="btn_rescan">Rescan</button>
+        </div>
+        <div class="modal-recommend-status" id="node-modal-discover-status" role="status" aria-live="polite"></div>
+        <div class="inline-discover-list" id="node-modal-discover-list"></div>
+      </div>
       <div class="form-group">
         <label class="form-label" for="node-name" data-i18n="form_node_name">Node name</label>
         <input type="text" class="form-input" id="node-name" autofocus data-i18n-placeholder="form_node_name_ph" placeholder="e.g. HK-Socks-01" autocomplete="off">
@@ -2857,7 +3138,7 @@
   </dialog>
 
   <!-- Native Dialog: Add / Edit Rule -->
-  <dialog class="modal-dialog" id="modal-rule" closedby="any" aria-labelledby="modal-rule-title">
+  <dialog class="modal-dialog modal-wide" id="modal-rule" closedby="any" aria-labelledby="modal-rule-title">
     <form class="modal-surface" id="form-rule" onsubmit="event.preventDefault(); submitAddRule();" novalidate>
       <div class="modal-header">
         <h2 class="modal-title" id="modal-rule-title" data-i18n="modal_add_rule_title">Create routing rule</h2>
@@ -2869,28 +3150,35 @@
         </button>
       </div>
       <div class="modal-error" id="rule-form-error" role="alert" hidden></div>
+      <div class="modal-recommend-box" id="rule-presets-wrap" hidden>
+        <div class="modal-recommend-head">
+          <span class="modal-recommend-title" data-i18n="rule_presets_title">Quick rule presets (click to fill)</span>
+        </div>
+        <div class="preset-grid" id="rule-presets-list"></div>
+        <div class="modal-recommend-status" id="rule-presets-status" role="status" aria-live="polite" style="margin-top:6px;" hidden></div>
+      </div>
       <div class="form-group">
         <label class="form-label" for="rule-name" data-i18n="form_rule_name">Rule name</label>
-        <input type="text" class="form-input" id="rule-name" autofocus data-i18n-placeholder="form_rule_name_ph" placeholder="e.g. BrowserProxy" autocomplete="off">
+        <input type="text" class="form-input" id="rule-name" autofocus oninput="onRuleFormManualInput()" data-i18n-placeholder="form_rule_name_ph" placeholder="e.g. BrowserProxy" autocomplete="off">
       </div>
       <div class="form-group">
         <label class="form-label" for="rule-apps" data-i18n="form_rule_apps">Application filter (semicolon-separated, wildcards supported)</label>
         <div class="form-hint" id="rule-apps-hint" style="margin-top:0; margin-bottom:6px;" data-i18n="form_rule_apps_hint">Leave empty for all processes; supports process names (with or without .exe) and Windows paths</div>
-        <input type="text" class="form-input mono" id="rule-apps" aria-describedby="rule-apps-hint" data-i18n-placeholder="form_rule_apps_ph" placeholder="chrome.exe; *edge*.exe; node.exe" autocomplete="off">
+        <input type="text" class="form-input mono" id="rule-apps" aria-describedby="rule-apps-hint" oninput="onRuleFormManualInput()" data-i18n-placeholder="form_rule_apps_ph" placeholder="chrome.exe; *edge*.exe; node.exe" autocomplete="off">
       </div>
       <div class="form-group">
         <label class="form-label" for="rule-targets" data-i18n="form_rule_targets">Target address filter (Domain / IP / CIDR, semicolon-separated)</label>
         <div class="form-hint" id="rule-targets-hint" style="margin-top:0; margin-bottom:6px;" data-i18n="form_rule_targets_hint">Leave empty to match all target destinations</div>
-        <input type="text" class="form-input mono" id="rule-targets" aria-describedby="rule-targets-hint" data-i18n-placeholder="form_rule_targets_ph" placeholder="*.github.com; 1.1.1.1/32; localhost" autocomplete="off">
+        <input type="text" class="form-input mono" id="rule-targets" aria-describedby="rule-targets-hint" oninput="onRuleFormManualInput()" data-i18n-placeholder="form_rule_targets_ph" placeholder="*.github.com; 1.1.1.1/32; localhost" autocomplete="off">
       </div>
       <div class="form-grid-2">
         <div class="form-group">
           <label class="form-label" for="rule-ports" data-i18n="form_rule_ports">Target port filter</label>
-          <input type="text" class="form-input mono" id="rule-ports" data-i18n-placeholder="form_rule_ports_ph" placeholder="80; 443; 8000-8080" autocomplete="off">
+          <input type="text" class="form-input mono" id="rule-ports" oninput="onRuleFormManualInput()" data-i18n-placeholder="form_rule_ports_ph" placeholder="80; 443; 8000-8080" autocomplete="off">
         </div>
         <div class="form-group">
           <label class="form-label" for="rule-action" data-i18n="form_rule_action">Action</label>
-          <select class="form-select" id="rule-action" onchange="onRuleActionChange()">
+          <select class="form-select" id="rule-action" onchange="onRuleFormManualInput(); onRuleActionChange()">
             <option value="Proxy" selected data-i18n="opt_action_proxy">Proxy (Forward via node)</option>
             <option value="Direct" data-i18n="opt_action_direct">Direct (Bypass)</option>
             <option value="Block" data-i18n="opt_action_block">Block (Drop)</option>
@@ -2899,7 +3187,15 @@
       </div>
       <div class="form-group" id="group-node-select">
         <label class="form-label" for="rule-node-id" data-i18n="form_rule_node">Target proxy node</label>
-        <select class="form-select" id="rule-node-id"></select>
+        <select class="form-select" id="rule-node-id" onchange="renderRuleProxyRecommendations()"></select>
+        <div class="modal-recommend-box compact-top" id="rule-proxy-recommend-wrap">
+          <div class="modal-recommend-head">
+            <span class="modal-recommend-title" data-i18n="rule_discover_title">Recommended local proxies</span>
+            <button type="button" class="btn btn-sm" id="btn-rule-modal-scan" onclick="scanLocalProxies({ force: true })" data-i18n="btn_scan_ports">Scan ports</button>
+          </div>
+          <div class="modal-recommend-status" id="rule-modal-discover-status" role="status" aria-live="polite"></div>
+          <div class="inline-discover-list" id="rule-modal-discover-list"></div>
+        </div>
       </div>
       <div class="modal-actions">
         <button type="button" class="btn" onclick="closeModal('modal-rule')" data-i18n="btn_cancel">Cancel</button>
@@ -3268,7 +3564,48 @@
         toast_as_synced: '已同步开机自启动配置与路径',
         toast_as_fail: '更新开机自启动配置失败',
         toast_core_stopping: '已发送停机指令，FlowX 核心正在清理网络并退出',
-        toast_core_stop_fail: '停止 FlowX 核心服务失败'
+        toast_core_stop_fail: '停止 FlowX 核心服务失败',
+
+        btn_scan_proxies: '扫描本机代理',
+        btn_scanning_proxies: '扫描中...',
+        btn_rescan: '重新扫描',
+        btn_scan_ports: '扫描端口',
+        discover_panel_title: '发现的本机代理端口',
+        node_discover_title: '本机常见代理端口（点击填充表单）',
+        rule_presets_title: '常用规则模板（点击填充）',
+        rule_discover_title: '推荐本机代理节点',
+        discover_summary_found: '发现 {count} 个可用本机代理（探测 {candidates} 个候选，耗时 {ms} ms）',
+        discover_summary_empty: '未发现正在监听的本机代理端口（探测 {candidates} 个候选，耗时 {ms} ms）',
+        discover_summary_idle: '点击「扫描端口」探测 Clash / v2rayN / sing-box / Fiddler 等本机代理端口',
+        discover_summary_error: '扫描失败：{error}',
+        discover_badge_auth: '需认证',
+        discover_badge_added: '已添加 #{id}',
+        discover_badge_selected: '已选中',
+        discover_btn_quick_add: '一键添加',
+        discover_btn_adding: '添加中...',
+        discover_btn_fill: '填充',
+        discover_btn_fill_auth: '填写认证',
+        discover_btn_use_node: '选用 #{id}',
+        discover_btn_add_select: '添加并选用',
+        discover_btn_config_auth: '配置认证',
+        discover_filled_node: '已填充 {name}（{protocol} · {addr}），确认后保存节点',
+        discover_selected_node: '已选中目标节点 #{id} {name}',
+        discover_added_and_selected: '已添加并选中本地代理 #{id} {name}',
+        toast_discover_added: '已一键添加本机代理节点「{name}」(#{id})',
+        toast_discover_fail: '扫描本机代理端口失败',
+        rule_preset_applied: '已填充模板「{name}」，可直接保存或按需微调',
+        preset_ai_tools_label: 'AI 工具',
+        preset_ai_tools_name: 'AI工具代理',
+        preset_dev_cli_label: '开发终端 / Git',
+        preset_dev_cli_name: '开发终端与Git',
+        preset_browsers_label: '常用浏览器',
+        preset_browsers_name: '常用浏览器代理',
+        preset_github_dev_label: 'GitHub 与包源',
+        preset_github_dev_name: 'GitHub与开发包源',
+        preset_chat_apps_label: 'Telegram / Discord',
+        preset_chat_apps_name: '即时通讯代理',
+        preset_lan_direct_label: '局域网直连',
+        preset_lan_direct_name: '局域网与回环直连'
       },
       'en-US': {
         app_title: 'FlowX — Transparent Proxy & Process Routing Console',
@@ -3606,7 +3943,48 @@
         toast_as_synced: 'Synchronized auto-start configuration and paths',
         toast_as_fail: 'Failed to update auto-start configuration',
         toast_core_stopping: 'Shutdown requested; FlowX core is flushing network state and exiting',
-        toast_core_stop_fail: 'Failed to stop FlowX core service'
+        toast_core_stop_fail: 'Failed to stop FlowX core service',
+
+        btn_scan_proxies: 'Scan local proxies',
+        btn_scanning_proxies: 'Scanning...',
+        btn_rescan: 'Rescan',
+        btn_scan_ports: 'Scan ports',
+        discover_panel_title: 'Detected local proxy ports',
+        node_discover_title: 'Detected local proxy ports (click to fill)',
+        rule_presets_title: 'Quick rule presets (click to fill)',
+        rule_discover_title: 'Recommended local proxies',
+        discover_summary_found: 'Found {count} local proxy port(s) ({candidates} probed in {ms} ms)',
+        discover_summary_empty: 'No active local proxy ports found ({candidates} probed in {ms} ms)',
+        discover_summary_idle: 'Click Scan ports to probe local proxies (Clash, v2rayN, sing-box, Fiddler, etc.)',
+        discover_summary_error: 'Scan failed: {error}',
+        discover_badge_auth: 'Auth',
+        discover_badge_added: 'Added #{id}',
+        discover_badge_selected: 'Selected',
+        discover_btn_quick_add: 'Quick add',
+        discover_btn_adding: 'Adding...',
+        discover_btn_fill: 'Fill',
+        discover_btn_fill_auth: 'Add with auth',
+        discover_btn_use_node: 'Use #{id}',
+        discover_btn_add_select: 'Add & select',
+        discover_btn_config_auth: 'Configure auth',
+        discover_filled_node: 'Filled {name} ({protocol} · {addr}) — review and save',
+        discover_selected_node: 'Selected node #{id} {name}',
+        discover_added_and_selected: 'Added and selected local proxy #{id} {name}',
+        toast_discover_added: 'Added local proxy node "{name}" (#{id})',
+        toast_discover_fail: 'Failed to scan local proxy ports',
+        rule_preset_applied: 'Applied preset "{name}" — review and save or customize',
+        preset_ai_tools_label: 'AI Tools',
+        preset_ai_tools_name: 'AI Tools',
+        preset_dev_cli_label: 'Dev CLI & Git',
+        preset_dev_cli_name: 'Dev CLI & Git',
+        preset_browsers_label: 'Browsers',
+        preset_browsers_name: 'Browsers',
+        preset_github_dev_label: 'GitHub & Registries',
+        preset_github_dev_name: 'GitHub & Registries',
+        preset_chat_apps_label: 'Telegram / Discord',
+        preset_chat_apps_name: 'Telegram & Discord',
+        preset_lan_direct_label: 'LAN Direct',
+        preset_lan_direct_name: 'LAN & Loopback Direct'
       }
     };
 
@@ -3654,6 +4032,20 @@
       asHiddenPref: true,
       coreStopping: false,
       coreStopPending: false,
+      discoveredProxies: [],
+      discoverScannedCandidates: 0,
+      discoverElapsedMs: 0,
+      discoverWarning: null,
+      discoverError: null,
+      discoverFetchedAt: 0,
+      discoverLoading: false,
+      discoverPanelOpen: false,
+      discoverSeq: 0,
+      addingDiscoveredPorts: {},
+      activeRulePresetId: null,
+      selectNewNodeInRule: false,
+      nodeModalDiscoverFeedback: null,
+      ruleModalDiscoverFeedback: null,
       chartHoverIdx: null,
       historyDown: new Array(MAX_HISTORY).fill(0),
       historyUp: new Array(MAX_HISTORY).fill(0)
@@ -3781,7 +4173,9 @@
       renderAutostartCard();
       renderConnections();
       renderNodes();
+      renderAllDiscoverViews();
       renderRules();
+      renderRulePresets();
       renderSimResult();
       renderChart();
 
@@ -5172,8 +5566,16 @@
           state.nodes = data;
           document.getElementById('nav-count-nodes').textContent = state.nodes.length;
           renderNodes();
+          renderAllDiscoverViews();
           renderDefaultActionControl();
           renderRules();
+          const ruleDlg = document.getElementById('modal-rule');
+          const ruleActionEl = document.getElementById('rule-action');
+          const ruleNodeEl = document.getElementById('rule-node-id');
+          if (ruleDlg && ruleDlg.open && ruleActionEl && ruleActionEl.value === 'Proxy' && ruleNodeEl) {
+            const currentId = parseInt(ruleNodeEl.value, 10);
+            onRuleActionChange(Number.isFinite(currentId) ? currentId : null);
+          }
         } else if (!res.ok) {
           showToast((data && data.error) || t('toast_load_nodes_fail'), 'error');
         }
@@ -5415,7 +5817,408 @@
       });
     }
 
-    function openAddNodeModal() {
+    /* Local Proxy Discovery */
+    const DISCOVER_CACHE_TTL_MS = 15000;
+
+    function normalizeLoopbackPort(addr) {
+      const s = String(addr || '').trim();
+      const m6 = s.match(/^\[([^\]]+)\]:(\d+)$/);
+      if (m6) {
+        const h = m6[1].toLowerCase();
+        if (h === '::1' || h === '0:0:0:0:0:0:0:1') return Number(m6[2]);
+        return null;
+      }
+      const idx = s.lastIndexOf(':');
+      if (idx <= 0 || s.indexOf(':') !== idx) return null;
+      const host = s.slice(0, idx).toLowerCase();
+      const port = Number(s.slice(idx + 1));
+      if (!Number.isInteger(port)) return null;
+      if (host === '127.0.0.1' || host === 'localhost') return port;
+      return null;
+    }
+
+    function findExistingNodeForDiscovered(proxy) {
+      if (!proxy) return null;
+      const targetPort = Number(proxy.port);
+      return state.nodes.find(n => normalizeLoopbackPort(n.server_addr) === targetPort) || null;
+    }
+
+    function syncDiscoverScanButtons() {
+      const busy = Boolean(state.discoverLoading);
+      const mappings = [
+        ['btn-scan-proxies', 'btn_scan_proxies'],
+        ['btn-rescan-proxies', 'btn_rescan'],
+        ['btn-node-modal-rescan', 'btn_rescan'],
+        ['btn-rule-modal-scan', 'btn_scan_ports']
+      ];
+      mappings.forEach(([id, idleKey]) => {
+        const btn = document.getElementById(id);
+        if (!btn) return;
+        btn.disabled = busy;
+        btn.textContent = busy ? t('btn_scanning_proxies') : t(idleKey);
+      });
+    }
+
+    function buildDiscoverSummaryText() {
+      if (state.discoverError) {
+        return t('discover_summary_error', { error: state.discoverError });
+      }
+      if (!state.discoverFetchedAt) {
+        return t('discover_summary_idle');
+      }
+      if (state.discoveredProxies.length > 0) {
+        return t('discover_summary_found', {
+          count: state.discoveredProxies.length,
+          candidates: state.discoverScannedCandidates,
+          ms: state.discoverElapsedMs
+        });
+      }
+      return t('discover_summary_empty', {
+        candidates: state.discoverScannedCandidates,
+        ms: state.discoverElapsedMs
+      });
+    }
+
+    function renderDiscoveredBadgesHtml(p, existing, isSelectedInRule = false) {
+      const badges = [];
+      if (p.is_mixed && Array.isArray(p.supported_protocols) && p.supported_protocols.length > 1) {
+        badges.push(`<span class="proto-badge mixed mono">Mixed · ${escapeHtml(p.supported_protocols.join(' / '))}</span>`);
+      } else {
+        badges.push(`<span class="proto-badge mono">${escapeHtml(p.protocol)}</span>`);
+      }
+      if (p.auth_required) {
+        badges.push(`<span class="proto-badge auth">${escapeHtml(t('discover_badge_auth'))}</span>`);
+      }
+      if (existing) {
+        badges.push(`<span class="proto-badge added">${escapeHtml(t('discover_badge_added', { id: existing.id }))}</span>`);
+      }
+      if (isSelectedInRule) {
+        badges.push(`<span class="proto-badge mixed">${escapeHtml(t('discover_badge_selected'))}</span>`);
+      }
+      return badges.join('');
+    }
+
+    function buildDiscoveredSubtext(p) {
+      const parts = [p.server_addr];
+      if (p.process_name) {
+        parts.push(p.pid ? `${p.process_name} (PID ${p.pid})` : p.process_name);
+      }
+      if (typeof p.latency_ms === 'number') {
+        parts.push(`${p.latency_ms} ms`);
+      }
+      return parts.join(' · ');
+    }
+
+    function closeDiscoverPanel() {
+      state.discoverPanelOpen = false;
+      const panel = document.getElementById('nodes-discover-panel');
+      if (panel) panel.hidden = true;
+    }
+
+    function renderProxiesDiscoverPanel() {
+      const panel = document.getElementById('nodes-discover-panel');
+      const statusEl = document.getElementById('nodes-discover-status');
+      const warnEl = document.getElementById('nodes-discover-warn');
+      const listEl = document.getElementById('nodes-discover-list');
+      if (!panel || !statusEl || !warnEl || !listEl) return;
+
+      panel.hidden = !state.discoverPanelOpen;
+      if (!state.discoverPanelOpen) return;
+
+      if (!state.discoverLoading) {
+        statusEl.textContent = buildDiscoverSummaryText();
+      }
+      if (state.discoverWarning) {
+        warnEl.textContent = state.discoverWarning;
+        warnEl.hidden = false;
+      } else {
+        warnEl.textContent = '';
+        warnEl.hidden = true;
+      }
+
+      if (!state.discoveredProxies.length) {
+        listEl.innerHTML = '';
+        return;
+      }
+
+      listEl.innerHTML = state.discoveredProxies.map(p => {
+        const existing = findExistingNodeForDiscovered(p);
+        const busy = Boolean(state.addingDiscoveredPorts[p.port]);
+        let actionBtn = '';
+        if (existing) {
+          actionBtn = `<button type="button" class="btn btn-sm" onclick="openEditNodeModal(${existing.id})">${escapeHtml(t('btn_edit'))} #${existing.id}</button>`;
+        } else if (p.auth_required) {
+          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port})">${escapeHtml(t('discover_btn_fill_auth'))}</button>`;
+        } else {
+          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port})" ${busy ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_quick_add'))}</button>`;
+        }
+        return `
+          <div class="discover-row">
+            <div class="discover-row-info">
+              <div class="discover-row-top">
+                <span class="discover-row-name">${escapeHtml(p.suggested_name)}</span>
+                ${renderDiscoveredBadgesHtml(p, existing)}
+              </div>
+              <div class="discover-row-sub mono">${escapeHtml(buildDiscoveredSubtext(p))}</div>
+            </div>
+            <div class="discover-row-actions">
+              ${actionBtn}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderNodeModalDiscover() {
+      const wrap = document.getElementById('node-modal-discover-wrap');
+      const statusEl = document.getElementById('node-modal-discover-status');
+      const listEl = document.getElementById('node-modal-discover-list');
+      if (!wrap || !statusEl || !listEl) return;
+
+      const isEdit = state.editingNodeId !== null && state.editingNodeId !== undefined;
+      wrap.hidden = isEdit;
+      if (isEdit) return;
+
+      if (!state.discoverLoading) {
+        statusEl.textContent = state.nodeModalDiscoverFeedback
+          ? t(state.nodeModalDiscoverFeedback.key, state.nodeModalDiscoverFeedback.params)
+          : buildDiscoverSummaryText();
+      }
+      if (!state.discoveredProxies.length) {
+        listEl.innerHTML = '';
+        return;
+      }
+
+      listEl.innerHTML = state.discoveredProxies.map(p => {
+        const existing = findExistingNodeForDiscovered(p);
+        return `
+          <div class="inline-discover-item">
+            <div class="inline-discover-meta">
+              <div class="inline-discover-title">
+                <span>${escapeHtml(p.suggested_name)}</span>
+                ${renderDiscoveredBadgesHtml(p, existing)}
+              </div>
+              <div class="inline-discover-sub mono">${escapeHtml(buildDiscoveredSubtext(p))}</div>
+            </div>
+            <button type="button" class="btn btn-sm" onclick="fillNodeFormFromDiscovered(${p.port})">${escapeHtml(t('discover_btn_fill'))}</button>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderRuleProxyRecommendations() {
+      const statusEl = document.getElementById('rule-modal-discover-status');
+      const listEl = document.getElementById('rule-modal-discover-list');
+      const selectEl = document.getElementById('rule-node-id');
+      if (!statusEl || !listEl) return;
+
+      const selectedNodeId = selectEl ? parseInt(selectEl.value, 10) : NaN;
+      if (!state.discoverLoading) {
+        statusEl.textContent = state.ruleModalDiscoverFeedback
+          ? t(state.ruleModalDiscoverFeedback.key, state.ruleModalDiscoverFeedback.params)
+          : buildDiscoverSummaryText();
+      }
+      if (!state.discoveredProxies.length) {
+        listEl.innerHTML = '';
+        return;
+      }
+
+      listEl.innerHTML = state.discoveredProxies.map(p => {
+        const existing = findExistingNodeForDiscovered(p);
+        const isSelected = Boolean(existing && Number.isFinite(selectedNodeId) && existing.id === selectedNodeId);
+        const busy = Boolean(state.addingDiscoveredPorts[p.port]);
+        let actionBtn = '';
+        if (existing) {
+          if (isSelected) {
+            actionBtn = `<button type="button" class="btn btn-sm" disabled>${escapeHtml(t('discover_badge_selected'))}</button>`;
+          } else {
+            actionBtn = `<button type="button" class="btn btn-sm" onclick="selectRuleNodeById(${existing.id})">${escapeHtml(t('discover_btn_use_node', { id: existing.id }))}</button>`;
+          }
+        } else if (p.auth_required) {
+          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port}, { fromRuleModal: true })">${escapeHtml(t('discover_btn_config_auth'))}</button>`;
+        } else {
+          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port}, { selectInRule: true })" ${busy ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_add_select'))}</button>`;
+        }
+        return `
+          <div class="inline-discover-item${isSelected ? ' selected' : ''}">
+            <div class="inline-discover-meta">
+              <div class="inline-discover-title">
+                <span>${escapeHtml(p.suggested_name)}</span>
+                ${renderDiscoveredBadgesHtml(p, existing, isSelected)}
+              </div>
+              <div class="inline-discover-sub mono">${escapeHtml(buildDiscoveredSubtext(p))}</div>
+            </div>
+            ${actionBtn}
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderAllDiscoverViews() {
+      syncDiscoverScanButtons();
+      renderProxiesDiscoverPanel();
+      renderNodeModalDiscover();
+      renderRuleProxyRecommendations();
+    }
+
+    async function scanLocalProxies({ openPanel = false, force = false, silent = false } = {}) {
+      if (openPanel) {
+        state.discoverPanelOpen = true;
+      }
+      if (!force && state.discoverFetchedAt > 0 && (Date.now() - state.discoverFetchedAt) <= DISCOVER_CACHE_TTL_MS && !state.discoverError) {
+        renderAllDiscoverViews();
+        return;
+      }
+      if (state.discoverLoading && !force) {
+        renderAllDiscoverViews();
+        return;
+      }
+
+      const mySeq = ++state.discoverSeq;
+      state.discoverLoading = true;
+      state.discoverError = null;
+      state.nodeModalDiscoverFeedback = null;
+      state.ruleModalDiscoverFeedback = null;
+      renderAllDiscoverViews();
+
+      try {
+        const res = await fetchWithTimeout('/api/nodes/discover', {}, 8000);
+        const data = await res.json().catch(() => null);
+        if (mySeq !== state.discoverSeq) return;
+        if (res.ok && data && Array.isArray(data.proxies)) {
+          state.discoveredProxies = data.proxies;
+          state.discoverScannedCandidates = Number(data.scanned_candidates) || 0;
+          state.discoverElapsedMs = Number(data.elapsed_ms) || 0;
+          state.discoverWarning = data.warning || null;
+          state.discoverFetchedAt = Date.now();
+          state.discoverError = null;
+        } else {
+          const msg = (data && data.error) || t('toast_discover_fail');
+          state.discoverError = msg;
+          if (!silent) showToast(msg, 'error');
+        }
+      } catch (e) {
+        if (mySeq !== state.discoverSeq) return;
+        const msg = netErrText(e);
+        state.discoverError = msg;
+        if (!silent) showToast(t('toast_req_fail', { error: msg }), 'error');
+      } finally {
+        if (mySeq === state.discoverSeq) {
+          state.discoverLoading = false;
+          renderAllDiscoverViews();
+        }
+      }
+    }
+
+    function fillNodeFormFromDiscovered(port) {
+      const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
+      if (!p) return;
+      document.getElementById('node-name').value = p.suggested_name || '';
+      document.getElementById('node-protocol').value = p.protocol || 'SOCKS5';
+      document.getElementById('node-addr').value = p.server_addr || '';
+      clearNodeFieldErrors();
+      syncNodeAuthControls();
+      state.nodeModalDiscoverFeedback = {
+        key: 'discover_filled_node',
+        params: {
+          name: p.suggested_name,
+          protocol: p.protocol,
+          addr: p.server_addr
+        }
+      };
+      renderNodeModalDiscover();
+    }
+
+    function openAddNodeModalWithDiscovered(port, { fromRuleModal = false } = {}) {
+      const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
+      openAddNodeModal({ skipAutoScan: true, focusFieldId: p && p.auth_required ? 'node-user' : 'node-name' });
+      state.selectNewNodeInRule = Boolean(fromRuleModal);
+      if (p) {
+        fillNodeFormFromDiscovered(port);
+      }
+    }
+
+    function selectRuleNodeById(nodeId) {
+      const node = state.nodes.find(n => n.id === Number(nodeId));
+      if (!node) return;
+      document.getElementById('rule-action').value = 'Proxy';
+      onRuleActionChange(node.id);
+      clearRuleFieldErrors();
+      state.ruleModalDiscoverFeedback = {
+        key: 'discover_selected_node',
+        params: { id: node.id, name: node.name }
+      };
+      renderRuleProxyRecommendations();
+    }
+
+    async function quickAddDiscoveredProxy(port, { selectInRule = false } = {}) {
+      const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
+      if (!p) return;
+      const existing = findExistingNodeForDiscovered(p);
+      if (existing) {
+        if (selectInRule) selectRuleNodeById(existing.id);
+        return;
+      }
+      if (p.auth_required) {
+        openAddNodeModalWithDiscovered(port, { fromRuleModal: selectInRule });
+        return;
+      }
+      if (state.addingDiscoveredPorts[port]) return;
+      state.addingDiscoveredPorts[port] = true;
+      renderAllDiscoverViews();
+      try {
+        const res = await fetchWithTimeout('/api/nodes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: p.suggested_name,
+            protocol: p.protocol,
+            server_addr: p.server_addr,
+            username: null,
+            password: null
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          const createdId = Number(data.id);
+          await loadNodes();
+          if (selectInRule && Number.isFinite(createdId)) {
+            document.getElementById('rule-action').value = 'Proxy';
+            onRuleActionChange(createdId);
+            clearRuleFieldErrors();
+            state.ruleModalDiscoverFeedback = {
+              key: 'discover_added_and_selected',
+              params: {
+                id: createdId,
+                name: p.suggested_name
+              }
+            };
+            renderRuleProxyRecommendations();
+          } else {
+            showToast(t('toast_discover_added', { name: p.suggested_name, id: createdId }));
+          }
+        } else {
+          const msg = data.error || t('toast_node_add_fail');
+          if (selectInRule) {
+            setInlineModalError('rule-form-error', msg);
+          } else {
+            showToast(msg, 'error');
+          }
+        }
+      } catch (e) {
+        const msg = t('toast_req_fail', { error: netErrText(e) });
+        if (selectInRule) {
+          setInlineModalError('rule-form-error', msg);
+        } else {
+          showToast(msg, 'error');
+        }
+      } finally {
+        delete state.addingDiscoveredPorts[port];
+        renderAllDiscoverViews();
+      }
+    }
+
+    function openAddNodeModal({ skipAutoScan = false, focusFieldId = 'node-name' } = {}) {
       state.editingNodeId = null;
       state.editingNodeOriginalUser = '';
       state.editingNodeHasPassword = false;
@@ -5423,6 +6226,8 @@
       state.editingNodeStashedUser = '';
       state.editingNodeStashedPass = '';
       state.editingNodeStashedClear = false;
+      state.selectNewNodeInRule = false;
+      state.nodeModalDiscoverFeedback = null;
       const titleEl = document.getElementById('modal-node-title');
       if (titleEl) titleEl.textContent = t('modal_add_node_title');
       document.getElementById('node-name').value = '';
@@ -5438,8 +6243,15 @@
       if (clearCheck) clearCheck.checked = false;
       clearNodeFieldErrors();
       syncNodeAuthControls();
+      renderNodeModalDiscover();
       openModal('modal-node');
-      requestAnimationFrame(() => document.getElementById('node-name').focus());
+      if (!skipAutoScan) {
+        void scanLocalProxies({ silent: true });
+      }
+      requestAnimationFrame(() => {
+        const focusEl = document.getElementById(focusFieldId) || document.getElementById('node-name');
+        if (focusEl) focusEl.focus();
+      });
     }
 
     function openEditNodeModal(id) {
@@ -5452,6 +6264,8 @@
       state.editingNodeStashedUser = '';
       state.editingNodeStashedPass = '';
       state.editingNodeStashedClear = false;
+      state.selectNewNodeInRule = false;
+      state.nodeModalDiscoverFeedback = null;
       const titleEl = document.getElementById('modal-node-title');
       if (titleEl) titleEl.textContent = t('modal_edit_node_title');
       document.getElementById('node-name').value = node.name || '';
@@ -5467,6 +6281,7 @@
       if (clearCheck) clearCheck.checked = false;
       clearNodeFieldErrors();
       syncNodeAuthControls();
+      renderNodeModalDiscover();
       openModal('modal-node');
       requestAnimationFrame(() => document.getElementById('node-name').focus());
     }
@@ -5567,9 +6382,25 @@
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok) {
+          const selectInRule = Boolean(state.selectNewNodeInRule);
+          const createdId = Number(data.id);
           await closeModal('modal-node');
-          showToast(t('toast_node_saved', { name }));
           await loadNodes();
+          if (selectInRule && Number.isFinite(createdId)) {
+            const ruleDlg = document.getElementById('modal-rule');
+            if (ruleDlg && ruleDlg.open) {
+              document.getElementById('rule-action').value = 'Proxy';
+              onRuleActionChange(createdId);
+              clearRuleFieldErrors();
+              state.ruleModalDiscoverFeedback = {
+                key: 'discover_added_and_selected',
+                params: { id: createdId, name }
+              };
+              renderRuleProxyRecommendations();
+            }
+          } else {
+            showToast(t('toast_node_saved', { name }));
+          }
         } else {
           setInlineModalError('node-form-error', data.error || t('toast_node_add_fail'));
         }
@@ -5806,19 +6637,134 @@
       });
     }
 
+    const RULE_PRESETS = [
+      {
+        id: 'ai_tools',
+        labelKey: 'preset_ai_tools_label',
+        nameKey: 'preset_ai_tools_name',
+        apps: 'claude.exe; codex.exe; cursor.exe; antigravity.exe; windsurf.exe; code.exe',
+        targets: '',
+        ports: '',
+        action: 'Proxy'
+      },
+      {
+        id: 'dev_cli',
+        labelKey: 'preset_dev_cli_label',
+        nameKey: 'preset_dev_cli_name',
+        apps: 'git.exe; git-remote-https.exe; gh.exe; ssh.exe; node.exe; cargo.exe; python.exe; curl.exe',
+        targets: '',
+        ports: '',
+        action: 'Proxy'
+      },
+      {
+        id: 'browsers',
+        labelKey: 'preset_browsers_label',
+        nameKey: 'preset_browsers_name',
+        apps: 'chrome.exe; msedge.exe; firefox.exe; brave.exe; arc.exe',
+        targets: '',
+        ports: '',
+        action: 'Proxy'
+      },
+      {
+        id: 'github_dev',
+        labelKey: 'preset_github_dev_label',
+        nameKey: 'preset_github_dev_name',
+        apps: '',
+        targets: '*.github.com; github.com; *.githubusercontent.com; *.npmjs.org; crates.io; pypi.org',
+        ports: '80; 443',
+        action: 'Proxy'
+      },
+      {
+        id: 'chat_apps',
+        labelKey: 'preset_chat_apps_label',
+        nameKey: 'preset_chat_apps_name',
+        apps: 'telegram.exe; discord.exe',
+        targets: '',
+        ports: '',
+        action: 'Proxy'
+      },
+      {
+        id: 'lan_direct',
+        labelKey: 'preset_lan_direct_label',
+        nameKey: 'preset_lan_direct_name',
+        apps: '',
+        targets: 'localhost; 127.0.0.0/8; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16',
+        ports: '',
+        action: 'Direct'
+      }
+    ];
+
+    function renderRulePresets() {
+      const wrap = document.getElementById('rule-presets-wrap');
+      const listEl = document.getElementById('rule-presets-list');
+      const statusEl = document.getElementById('rule-presets-status');
+      if (!wrap || !listEl || !statusEl) return;
+
+      const isEdit = state.editingRuleId !== null && state.editingRuleId !== undefined;
+      wrap.hidden = isEdit;
+      if (isEdit) {
+        statusEl.textContent = '';
+        statusEl.hidden = true;
+        return;
+      }
+
+      listEl.innerHTML = RULE_PRESETS.map(p => {
+        const active = state.activeRulePresetId === p.id;
+        return `<button type="button" class="preset-chip" aria-pressed="${active ? 'true' : 'false'}" onclick="applyRulePreset('${p.id}')">${escapeHtml(t(p.labelKey))}</button>`;
+      }).join('');
+
+      if (state.activeRulePresetId) {
+        const activePreset = RULE_PRESETS.find(p => p.id === state.activeRulePresetId);
+        if (activePreset) {
+          statusEl.textContent = t('rule_preset_applied', { name: t(activePreset.labelKey) });
+          statusEl.hidden = false;
+        }
+      } else {
+        statusEl.textContent = '';
+        statusEl.hidden = true;
+      }
+    }
+
+    function applyRulePreset(presetId) {
+      const preset = RULE_PRESETS.find(p => p.id === presetId);
+      if (!preset) return;
+      const selectEl = document.getElementById('rule-node-id');
+      const prevNodeId = selectEl ? parseInt(selectEl.value, 10) : NaN;
+      state.activeRulePresetId = preset.id;
+      document.getElementById('rule-name').value = t(preset.nameKey);
+      document.getElementById('rule-apps').value = preset.apps;
+      document.getElementById('rule-targets').value = preset.targets;
+      document.getElementById('rule-ports').value = preset.ports;
+      document.getElementById('rule-action').value = preset.action;
+      clearRuleFieldErrors();
+      onRuleActionChange(Number.isFinite(prevNodeId) ? prevNodeId : null);
+      renderRulePresets();
+    }
+
+    function onRuleFormManualInput() {
+      if (state.activeRulePresetId) {
+        state.activeRulePresetId = null;
+        renderRulePresets();
+      }
+    }
+
     async function openAddRuleModal() {
       if (state.nodes.length === 0) await loadNodes();
       state.editingRuleId = null;
+      state.activeRulePresetId = null;
+      state.ruleModalDiscoverFeedback = null;
       const titleEl = document.getElementById('modal-rule-title');
       if (titleEl) titleEl.textContent = t('modal_add_rule_title');
       document.getElementById('rule-name').value = '';
       document.getElementById('rule-apps').value = '';
       document.getElementById('rule-targets').value = '';
       document.getElementById('rule-ports').value = '';
-      document.getElementById('rule-action').value = state.nodes.length > 0 ? 'Proxy' : 'Direct';
+      document.getElementById('rule-action').value = 'Proxy';
       clearRuleFieldErrors();
+      renderRulePresets();
       onRuleActionChange();
       openModal('modal-rule');
+      void scanLocalProxies({ silent: true });
       requestAnimationFrame(() => document.getElementById('rule-name').focus());
     }
 
@@ -5827,6 +6773,8 @@
       if (!rule) return;
       if (state.nodes.length === 0) await loadNodes();
       state.editingRuleId = id;
+      state.activeRulePresetId = null;
+      state.ruleModalDiscoverFeedback = null;
       const titleEl = document.getElementById('modal-rule-title');
       if (titleEl) titleEl.textContent = t('modal_edit_rule_title');
       document.getElementById('rule-name').value = rule.name || '';
@@ -5835,8 +6783,12 @@
       document.getElementById('rule-ports').value = rule.ports || '';
       document.getElementById('rule-action').value = rule.action_type || 'Direct';
       clearRuleFieldErrors();
+      renderRulePresets();
       onRuleActionChange(rule.node_id);
       openModal('modal-rule');
+      if ((rule.action_type || 'Direct') === 'Proxy') {
+        void scanLocalProxies({ silent: true });
+      }
       requestAnimationFrame(() => document.getElementById('rule-name').focus());
     }
 
@@ -5855,6 +6807,11 @@
           if (selectedNodeId && state.nodes.some(n => n.id === selectedNodeId)) {
             select.value = String(selectedNodeId);
           }
+        }
+        renderRuleProxyRecommendations();
+        const ruleDlg = document.getElementById('modal-rule');
+        if (ruleDlg && ruleDlg.open && !state.discoverFetchedAt && !state.discoverLoading) {
+          void scanLocalProxies({ silent: true });
         }
       }
     }
@@ -6077,6 +7034,8 @@
         state.editingNodeStashedUser = '';
         state.editingNodeStashedPass = '';
         state.editingNodeStashedClear = false;
+        state.selectNewNodeInRule = false;
+        state.nodeModalDiscoverFeedback = null;
         const userEl = document.getElementById('node-user');
         const passEl = document.getElementById('node-pass');
         if (userEl) userEl.disabled = false;
@@ -6084,6 +7043,8 @@
         clearNodeFieldErrors();
       } else if (id === 'modal-rule') {
         state.editingRuleId = null;
+        state.activeRulePresetId = null;
+        state.ruleModalDiscoverFeedback = null;
         clearRuleFieldErrors();
       } else if (id === 'modal-confirm') {
         state.confirmContext = null;
