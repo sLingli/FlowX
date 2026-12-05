@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,45 @@ const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(200);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_SENTINEL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_SENTINEL_PORTS: LazyLock<Mutex<Vec<u16>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// 检查指定端口是否为当前进程内活跃的本机代理探测哨兵端口。
+/// 当无扫描进行时仅做单次 `Acquire` 原子读取，零锁开销；扫描期间供 `StreamDispatcher` 与直连出站同步拦截自环流量。
+pub(crate) fn is_active_probe_sentinel_port(port: u16) -> bool {
+    if ACTIVE_SENTINEL_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let guard = ACTIVE_SENTINEL_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.contains(&port)
+}
+
+struct ActiveSentinelPortGuard(u16);
+
+impl ActiveSentinelPortGuard {
+    fn register(port: u16) -> Self {
+        let mut guard = ACTIVE_SENTINEL_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(port);
+        ACTIVE_SENTINEL_COUNT.fetch_add(1, Ordering::Release);
+        Self(port)
+    }
+}
+
+impl Drop for ActiveSentinelPortGuard {
+    fn drop(&mut self) {
+        let mut guard = ACTIVE_SENTINEL_PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|&p| p == self.0) {
+            guard.swap_remove(pos);
+            ACTIVE_SENTINEL_COUNT.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
 
 /// 常见本地代理端口及默认应用提示（仅作为候选源与友好名称提示，最终以真实握手探测为准）。
 const COMMON_PROXY_PORTS: &[(u16, Option<&str>)] = &[
@@ -429,12 +468,15 @@ struct LoopbackProbeSentinel {
     challenge: [u8; 8],
     ack: [u8; 8],
     abort_handle: tokio::task::AbortHandle,
+    _port_guard: ActiveSentinelPortGuard,
 }
 
 impl LoopbackProbeSentinel {
     async fn start() -> Option<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
         let port = listener.local_addr().ok()?.port();
+        // 先注册活跃哨兵端口再启动 accept 任务，确保任何通过 FlowX 绕回的探测流均被自环防护立即拦截
+        let port_guard = ActiveSentinelPortGuard::register(port);
         let seq = SENTINEL_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -472,6 +514,7 @@ impl LoopbackProbeSentinel {
             challenge,
             ack,
             abort_handle: handle.abort_handle(),
+            _port_guard: port_guard,
         })
     }
 }
@@ -1307,5 +1350,139 @@ mod tests {
             err.kind,
             crate::control::ControlErrorKind::ServiceUnavailable
         );
+    }
+
+    #[tokio::test]
+    async fn test_p1_sentinel_port_blocked_by_dispatcher_prevents_loopback_false_positive_and_amplification()
+     {
+        use crate::dns::FakeIpPool;
+        use crate::interceptor::dispatcher::{DispatcherConfig, StreamDispatcher};
+        use crate::monitor::ConnectionManager;
+        use crate::outbound::http::HttpConnectClient;
+        use crate::router::{Action, RuleEngine};
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        // 1. Verify active sentinel registration lifecycle
+        let sentinel = LoopbackProbeSentinel::start().await.unwrap();
+        let sentinel_port = sentinel.port;
+        assert!(is_active_probe_sentinel_port(sentinel_port));
+        drop(sentinel);
+        assert!(!is_active_probe_sentinel_port(sentinel_port));
+
+        // 2. End-to-end test: a local HTTP proxy whose upstream forwards CONNECT to FlowX StreamDispatcher
+        //    must be rejected in BOTH Direct mode (no false positive) and Proxy-to-self mode (no loop amplification).
+        for proxy_loop_mode in [false, true] {
+            let disp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let disp_addr = disp_listener.local_addr().unwrap();
+
+            // Spawn upstream-looping mock HTTP proxy that chains CONNECT requests into `disp_addr`
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let proxy_hits = Arc::new(AtomicUsize::new(0));
+            let proxy_hits_srv = Arc::clone(&proxy_hits);
+            let proxy_task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut client, _)) = proxy_listener.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&proxy_hits_srv);
+                    tokio::spawn(async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let mut buf = [0u8; 1024];
+                        let Ok(n) = client.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some(first) = req.lines().next() else {
+                            return;
+                        };
+                        if !first.starts_with("CONNECT ") {
+                            return;
+                        }
+                        // Forward raw CONNECT request straight to FlowX inbound
+                        let Ok(mut upstream) = TcpStream::connect(disp_addr).await else {
+                            return;
+                        };
+                        if upstream.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    });
+                }
+            });
+
+            let nodes = Arc::new(RwLock::new(HashMap::new()));
+            let default_action = if proxy_loop_mode {
+                nodes.write().unwrap().insert(
+                    1,
+                    ProxyNodeEntry {
+                        id: 1,
+                        name: "LoopProxy".to_string(),
+                        protocol: "HTTP".to_string(),
+                        server_addr: proxy_addr.to_string(),
+                        username: None,
+                        client: ProxyNode::Http(HttpConnectClient::new(proxy_addr.to_string())),
+                    },
+                );
+                Action::Proxy(1)
+            } else {
+                Action::Direct
+            };
+
+            let cfg = DispatcherConfig {
+                bind_addr: disp_addr,
+                tracker: Arc::new(ProcessTracker::new()),
+                fake_ip_pool: Arc::new(FakeIpPool::new_default()),
+                upstream_dns: "223.5.5.5:53".parse().unwrap(),
+                rule_engine: Arc::new(RuleEngine::new(Vec::new(), default_action)),
+                monitor: Arc::new(ConnectionManager::new()),
+                proxy_nodes: Arc::clone(&nodes),
+                proxy_chains: Arc::new(HashMap::new()),
+                self_ports: vec![disp_addr.port()],
+                in_flight: None,
+            };
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let dispatcher = StreamDispatcher::new(cfg);
+            let disp_task = tokio::spawn(async move {
+                let _ = dispatcher.run(disp_listener, sd_rx).await;
+            });
+
+            let cands = vec![ScanCandidate {
+                port: proxy_addr.port(),
+                probe_addrs: vec![proxy_addr],
+                pid: Some(4242),
+                process_name: Some("loop-proxy.exe".to_string()),
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            }];
+
+            let started = Instant::now();
+            let resp = discover_local_proxies_with_candidates(cands, &nodes, None).await;
+            let elapsed = started.elapsed();
+
+            assert!(
+                resp.proxies.is_empty(),
+                "proxy chaining back into FlowX (proxy_loop_mode={proxy_loop_mode}) must NOT be detected as an independent proxy: {:?}",
+                resp.proxies
+            );
+            assert!(
+                proxy_hits.load(Ordering::Relaxed) <= 4,
+                "sentinel self-loop guard must prevent amplification loops (proxy_loop_mode={proxy_loop_mode}), hits={}",
+                proxy_hits.load(Ordering::Relaxed)
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "blocked loop probe should fail fast without hitting total timeout: {:?}",
+                elapsed
+            );
+
+            let _ = sd_tx.send(true);
+            proxy_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), disp_task).await;
+        }
     }
 }

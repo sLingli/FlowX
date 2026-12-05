@@ -326,9 +326,11 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// 判断目标是否指向 FlowX 自身的服务端口（防止自连回环）
+/// 判断目标是否指向 FlowX 自身的服务端口或活跃的本机探测哨兵端口（防止自连回环）
 fn is_self_target(target: &TargetAddr, server_addr: &SocketAddr, self_ports: &[u16]) -> bool {
-    if !self_ports.contains(&target.port()) {
+    let port = target.port();
+    if !self_ports.contains(&port) && !crate::control::discover::is_active_probe_sentinel_port(port)
+    {
         return false;
     }
     if target.is_loopback_or_unspecified() {

@@ -107,7 +107,7 @@ pub(crate) fn check_direct_ips_violation(
     }) {
         return Some(DirectIpViolation::FakeIp(fake_ip));
     }
-    if self_ports.contains(&port) {
+    if self_ports.contains(&port) || crate::control::discover::is_active_probe_sentinel_port(port) {
         let local_ips = local_interface_ips();
         if let Some(bad_ip) = ips
             .iter()
