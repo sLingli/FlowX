@@ -25,6 +25,12 @@ pub struct ProcessInfo {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTcpListener {
+    pub local_addr: SocketAddr,
+    pub pid: u32,
+}
+
 #[derive(Debug, Clone)]
 struct PidCacheEntry {
     info: ProcessInfo,
@@ -569,6 +575,138 @@ fn get_pid_by_udp_endpoint(local: SocketAddr) -> Option<u32> {
     }
 }
 
+fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> Option<Vec<Row>> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA, ERROR_NOT_SUPPORTED, NO_ERROR,
+    };
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            af,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first == ERROR_NO_DATA || first == ERROR_NOT_SUPPORTED || (first == NO_ERROR && size == 0) {
+        return Some(Vec::new());
+    }
+    if (first != ERROR_INSUFFICIENT_BUFFER && first != NO_ERROR) || size == 0 {
+        return None;
+    }
+
+    let word_size = size_of::<u32>();
+    let init_bytes = (size as usize).saturating_add(4096);
+    let mut buf: Vec<u32> = vec![0u32; init_bytes.div_ceil(word_size)];
+    let mut cap = u32::try_from(buf.len().checked_mul(word_size)?).ok()?;
+
+    for _ in 0..4 {
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut cap,
+                0,
+                af,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if rc == NO_ERROR {
+            let total_bytes = buf.len().checked_mul(word_size)?;
+            let valid_bytes = (cap as usize).min(total_bytes);
+            if valid_bytes < table_offset || valid_bytes < word_size {
+                return None;
+            }
+            let count = buf[0] as usize;
+            let row_size = size_of::<Row>();
+            if row_size == 0 {
+                return None;
+            }
+            let required = table_offset.checked_add(count.checked_mul(row_size)?)?;
+            if required > valid_bytes {
+                return None;
+            }
+            let base = buf.as_ptr().cast::<u8>();
+            let mut rows = Vec::with_capacity(count);
+            for idx in 0..count {
+                let offset = table_offset + idx * row_size;
+                // SAFETY: `offset + row_size <= required <= valid_bytes <= total_bytes`.
+                let row = unsafe { base.add(offset).cast::<Row>().read_unaligned() };
+                rows.push(row);
+            }
+            return Some(rows);
+        }
+        if rc == ERROR_NO_DATA || rc == ERROR_NOT_SUPPORTED {
+            return Some(Vec::new());
+        }
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            let needed = (cap as usize).saturating_add(4096);
+            buf.resize(needed.div_ceil(word_size), 0);
+            cap = u32::try_from(buf.len().checked_mul(word_size)?).ok()?;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// 枚举当前主机所有处于 LISTEN 状态的 IPv4/IPv6 TCP 监听套接字及归属 PID。
+/// 当且仅当 IPv4 与 IPv6 监听表均不可用时返回 `None`。
+pub fn list_local_tcp_listeners() -> Option<Vec<LocalTcpListener>> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let v4_opt = query_tcp_listener_rows::<MIB_TCPROW_OWNER_PID>(
+        AF_INET as u32,
+        std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+    );
+    let v6_opt = query_tcp_listener_rows::<MIB_TCP6ROW_OWNER_PID>(
+        AF_INET6 as u32,
+        std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+    );
+    if v4_opt.is_none() && v6_opt.is_none() {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    if let Some(rows) = v4_opt {
+        for row in rows {
+            let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            if port == 0 {
+                continue;
+            }
+            let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            out.push(LocalTcpListener {
+                local_addr: SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                pid: row.dwOwningPid,
+            });
+        }
+    }
+    if let Some(rows) = v6_opt {
+        for row in rows {
+            let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            if port == 0 {
+                continue;
+            }
+            let ip = Ipv6Addr::from(row.ucLocalAddr);
+            out.push(LocalTcpListener {
+                local_addr: SocketAddr::V6(SocketAddrV6::new(ip, port, 0, row.dwLocalScopeId)),
+                pid: row.dwOwningPid,
+            });
+        }
+    }
+    Some(out)
+}
+
 /// 透明代理在 `SocketPidTable` 未命中时的 OS 套接字表同步回退查询（Windows `GetExtendedTcpTable` / `GetExtendedUdpTable`）
 pub fn lookup_outbound_socket_pid(
     protocol: u8,
@@ -718,6 +856,34 @@ mod tests {
             .find_by_connection(peer, server)
             .expect("Should locate current IPv6 process");
         assert_eq!(info.pid, std::process::id());
+    }
+
+    #[test]
+    fn test_list_local_tcp_listeners_finds_bound_ipv4_and_ipv6_ports() {
+        let v4_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_addr = v4_listener.local_addr().unwrap();
+        let v6_listener = std::net::TcpListener::bind("[::1]:0").ok();
+        let v6_addr = v6_listener.as_ref().and_then(|l| l.local_addr().ok());
+
+        let listeners =
+            list_local_tcp_listeners().expect("GetExtendedTcpTable listener query must succeed");
+        let self_pid = std::process::id();
+        assert!(
+            listeners
+                .iter()
+                .any(|l| l.local_addr == v4_addr && l.pid == self_pid),
+            "expected IPv4 listener {v4_addr} (pid={self_pid}) in snapshot"
+        );
+        if let Some(addr6) = v6_addr {
+            assert!(
+                listeners.iter().any(|l| l.local_addr.port() == addr6.port()
+                    && l.local_addr.ip() == addr6.ip()
+                    && l.pid == self_pid),
+                "expected IPv6 listener {addr6} (pid={self_pid}) in snapshot"
+            );
+        }
+        drop(v4_listener);
+        drop(v6_listener);
     }
 
     #[tokio::test]
