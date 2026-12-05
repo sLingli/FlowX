@@ -656,8 +656,22 @@ fn query_tcp_listener_rows<Row: Copy>(af: u32, table_offset: usize) -> Option<Ve
     None
 }
 
+fn combine_tcp_listener_tables(
+    v4_opt: Option<Vec<LocalTcpListener>>,
+    v6_opt: Option<Vec<LocalTcpListener>>,
+) -> Option<Vec<LocalTcpListener>> {
+    // `query_tcp_listener_rows` 已将正常的 `ERROR_NO_DATA` / `ERROR_NOT_SUPPORTED`（如禁用 IPv6）
+    // 映射为 `Some(vec![])`；任一地址族返回 `None` 均代表真实系统表查询失败，必须 fail-closed
+    // 向上游暴露失败以触发核心端口回退与告警，避免单栈环境下掩盖异常并静默返回空列表。
+    let (Some(mut v4), Some(v6)) = (v4_opt, v6_opt) else {
+        return None;
+    };
+    v4.extend(v6);
+    Some(v4)
+}
+
 /// 枚举当前主机所有处于 LISTEN 状态的 IPv4/IPv6 TCP 监听套接字及归属 PID。
-/// 当且仅当 IPv4 与 IPv6 监听表均不可用时返回 `None`。
+/// 任一地址族触发非预期系统错误时返回 `None`（正常的无数据/未启用 IPv6 视为该族空列表）。
 pub fn list_local_tcp_listeners() -> Option<Vec<LocalTcpListener>> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
@@ -668,43 +682,42 @@ pub fn list_local_tcp_listeners() -> Option<Vec<LocalTcpListener>> {
     let v4_opt = query_tcp_listener_rows::<MIB_TCPROW_OWNER_PID>(
         AF_INET as u32,
         std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
-    );
+    )
+    .map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| {
+                let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+                if port == 0 {
+                    return None;
+                }
+                let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+                Some(LocalTcpListener {
+                    local_addr: SocketAddr::V4(SocketAddrV4::new(ip, port)),
+                    pid: row.dwOwningPid,
+                })
+            })
+            .collect()
+    });
     let v6_opt = query_tcp_listener_rows::<MIB_TCP6ROW_OWNER_PID>(
         AF_INET6 as u32,
         std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
-    );
-    if v4_opt.is_none() && v6_opt.is_none() {
-        return None;
-    }
-
-    let mut out = Vec::new();
-    if let Some(rows) = v4_opt {
-        for row in rows {
-            let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
-            if port == 0 {
-                continue;
-            }
-            let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
-            out.push(LocalTcpListener {
-                local_addr: SocketAddr::V4(SocketAddrV4::new(ip, port)),
-                pid: row.dwOwningPid,
-            });
-        }
-    }
-    if let Some(rows) = v6_opt {
-        for row in rows {
-            let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
-            if port == 0 {
-                continue;
-            }
-            let ip = Ipv6Addr::from(row.ucLocalAddr);
-            out.push(LocalTcpListener {
-                local_addr: SocketAddr::V6(SocketAddrV6::new(ip, port, 0, row.dwLocalScopeId)),
-                pid: row.dwOwningPid,
-            });
-        }
-    }
-    Some(out)
+    )
+    .map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| {
+                let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+                if port == 0 {
+                    return None;
+                }
+                let ip = Ipv6Addr::from(row.ucLocalAddr);
+                Some(LocalTcpListener {
+                    local_addr: SocketAddr::V6(SocketAddrV6::new(ip, port, 0, row.dwLocalScopeId)),
+                    pid: row.dwOwningPid,
+                })
+            })
+            .collect()
+    });
+    combine_tcp_listener_tables(v4_opt, v6_opt)
 }
 
 /// 透明代理在 `SocketPidTable` 未命中时的 OS 套接字表同步回退查询（Windows `GetExtendedTcpTable` / `GetExtendedUdpTable`）
@@ -1120,5 +1133,27 @@ mod tests {
                 Some(std::process::id())
             );
         }
+    }
+
+    #[test]
+    fn test_combine_tcp_listener_tables_does_not_mask_single_family_failure() {
+        let row_v4 = LocalTcpListener {
+            local_addr: "127.0.0.1:7890".parse().unwrap(),
+            pid: 1234,
+        };
+        let row_v6 = LocalTcpListener {
+            local_addr: "[::1]:7897".parse().unwrap(),
+            pid: 5678,
+        };
+        // 单栈环境下（例如禁用 IPv6 返回 Some(vec![])）若 IPv4 真实失败返回 None，必须向上暴露 None
+        assert!(combine_tcp_listener_tables(None, Some(Vec::new())).is_none());
+        assert!(combine_tcp_listener_tables(Some(vec![row_v4]), None).is_none());
+        assert!(combine_tcp_listener_tables(None, None).is_none());
+
+        let merged = combine_tcp_listener_tables(Some(vec![row_v4]), Some(vec![row_v6]))
+            .expect("both succeeded must merge rows");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0], row_v4);
+        assert_eq!(merged[1], row_v6);
     }
 }

@@ -356,8 +356,24 @@ fn collect_candidates_from_listeners(
     self_pid: u32,
 ) -> Vec<ScanCandidate> {
     let tracker = ProcessTracker::new();
+    collect_candidates_from_listeners_with_resolver(listeners, self_ports, self_pid, |pid| {
+        tracker.resolve_pid(pid).map(|info| info.name)
+    })
+}
+
+fn collect_candidates_from_listeners_with_resolver<F>(
+    listeners: &[LocalTcpListener],
+    self_ports: &HashSet<u16>,
+    self_pid: u32,
+    mut resolve_pid_name: F,
+) -> Vec<ScanCandidate>
+where
+    F: FnMut(u32) -> Option<String>,
+{
     let mut pid_names: HashMap<u32, Option<String>> = HashMap::new();
-    let mut by_port: HashMap<u16, ScanCandidate> = HashMap::new();
+    // 按 `(port, pid)` 分组：同一进程双栈监听（如 0.0.0.0 + [::]）合并为一个候选；
+    // 不同进程共享同一端口（如 IPv4 普通进程与 IPv6 代理进程）保持独立，杜绝归属与地址混用。
+    let mut by_port_pid: HashMap<(u16, Option<u32>), ScanCandidate> = HashMap::new();
 
     for listener in listeners {
         let port = listener.local_addr.port();
@@ -376,10 +392,11 @@ fn collect_candidates_from_listeners(
             continue;
         }
 
-        let proc_name = if listener.pid > 4 {
+        let pid_opt = (listener.pid > 4).then_some(listener.pid);
+        let proc_name = if let Some(pid) = pid_opt {
             pid_names
-                .entry(listener.pid)
-                .or_insert_with(|| tracker.resolve_pid(listener.pid).map(|info| info.name))
+                .entry(pid)
+                .or_insert_with(|| resolve_pid_name(pid))
                 .clone()
         } else {
             None
@@ -398,9 +415,9 @@ fn collect_candidates_from_listeners(
 
         let app_hint = known_proc_hint.or_else(|| common_entry.flatten().map(ToString::to_string));
 
-        match by_port.get_mut(&port) {
+        match by_port_pid.get_mut(&(port, pid_opt)) {
             Some(existing) => {
-                // 合并同一端口的 IPv4/IPv6 监听地址，优先将 IPv4 放在前面
+                // 合并同一进程在同一端口的 IPv4/IPv6 监听地址，优先将 IPv4 放在前面
                 for addr in targets {
                     if !existing.probe_addrs.contains(&addr) {
                         if addr.is_ipv4() {
@@ -412,22 +429,21 @@ fn collect_candidates_from_listeners(
                 }
                 if source.priority() < existing.source.priority() {
                     existing.source = source;
+                    existing.app_hint = app_hint;
+                } else if existing.app_hint.is_none() && app_hint.is_some() {
+                    existing.app_hint = app_hint;
                 }
                 if existing.process_name.is_none() && proc_name.is_some() {
                     existing.process_name = proc_name;
-                    existing.pid = (listener.pid > 4).then_some(listener.pid);
-                }
-                if existing.app_hint.is_none() && app_hint.is_some() {
-                    existing.app_hint = app_hint;
                 }
             }
             None => {
-                by_port.insert(
-                    port,
+                by_port_pid.insert(
+                    (port, pid_opt),
                     ScanCandidate {
                         port,
                         probe_addrs: targets,
-                        pid: (listener.pid > 4).then_some(listener.pid),
+                        pid: pid_opt,
                         process_name: proc_name,
                         app_hint,
                         source,
@@ -437,8 +453,8 @@ fn collect_candidates_from_listeners(
         }
     }
 
-    let mut list: Vec<ScanCandidate> = by_port.into_values().collect();
-    list.sort_by_key(|c| (c.source.priority(), c.port));
+    let mut list: Vec<ScanCandidate> = by_port_pid.into_values().collect();
+    list.sort_by_key(|c| (c.source.priority(), c.port, c.pid.unwrap_or(u32::MAX)));
     list.truncate(MAX_SCAN_CANDIDATES);
     list
 }
@@ -571,9 +587,11 @@ async fn probe_socks5(addr: SocketAddr) -> ProtocolProbeHit {
         0x00 => ProtocolProbeHit::Confirmed {
             auth_required: false,
         },
-        0x02 | 0xFF => ProtocolProbeHit::Confirmed {
+        0x02 => ProtocolProbeHit::Confirmed {
             auth_required: true,
         },
+        // 已同时提议 NO_AUTH(0x00) 与 USER_PASS(0x02)；若服务端仍回复 0xFF（NO ACCEPTABLE METHODS），
+        // 说明该端口需要 FlowX 不支持的认证方式（如 GSSAPI）或拒绝本机访问，不作为可用代理推荐。
         _ => ProtocolProbeHit::None,
     }
 }
@@ -645,17 +663,21 @@ async fn probe_http_connect(
         return ProtocolProbeHit::None;
     };
 
-    let mut has_proxy_header = false;
+    // 仅识别正向代理专属特征头；排除 RFC 9110 通用的 `Via:`（Envoy/Caddy/Varnish/Apache 等反向代理网关亦会返回），
+    // 防止把本机反向代理返回的 403/502/503 误报为 HTTP CONNECT 正向代理。
+    let mut has_forward_proxy_header = false;
+    let mut has_proxy_authenticate = false;
     let mut has_web_body_header = false;
     for line in lines {
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-authenticate:")
-            || lower.starts_with("proxy-agent:")
-            || lower.starts_with("via:")
+        if lower.starts_with("proxy-authenticate:") {
+            has_proxy_authenticate = true;
+            has_forward_proxy_header = true;
+        } else if lower.starts_with("proxy-agent:")
             || lower.starts_with("x-squid-error:")
             || lower.starts_with("x-privoxy-")
         {
-            has_proxy_header = true;
+            has_forward_proxy_header = true;
         }
         if lower.starts_with("content-type:") || lower.starts_with("transfer-encoding:") {
             has_web_body_header = true;
@@ -715,9 +737,9 @@ async fn probe_http_connect(
         return ProtocolProbeHit::None;
     }
 
-    if matches!(status_code, 403 | 502 | 503) && has_proxy_header {
+    if matches!(status_code, 403 | 502 | 503) && has_forward_proxy_header {
         return ProtocolProbeHit::Confirmed {
-            auth_required: false,
+            auth_required: has_proxy_authenticate,
         };
     }
 
@@ -943,14 +965,21 @@ pub(crate) async fn discover_local_proxies_with_candidates(
     }
     drop(sentinel_guard);
 
-    proxies.sort_by_key(|p| {
-        let src_rank = match p.source.as_str() {
+    proxies.sort_by(|a, b| {
+        let rank = |s: &str| match s {
             "both" => 0u8,
             "proxy_process" => 1u8,
             _ => 2u8,
         };
-        (src_rank, p.port)
+        (rank(&a.source), a.port, a.server_addr.as_str()).cmp(&(
+            rank(&b.source),
+            b.port,
+            b.server_addr.as_str(),
+        ))
     });
+    // 防止 SO_REUSEADDR 等罕见场景下同一 `server_addr` 重复出现（排序后保留优先级最高者）
+    let mut seen_addrs = HashSet::new();
+    proxies.retain(|p| seen_addrs.insert(p.server_addr.clone()));
 
     DiscoverProxiesResponse {
         proxies,
@@ -1483,6 +1512,276 @@ mod tests {
             let _ = sd_tx.send(true);
             proxy_task.abort();
             let _ = tokio::time::timeout(Duration::from_secs(1), disp_task).await;
+        }
+    }
+
+    async fn spawn_mock_server<F, Fut>(handler: F) -> (SocketAddr, tokio::task::AbortHandle)
+    where
+        F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = std::sync::Arc::new(handler);
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let cb = std::sync::Arc::clone(&handler);
+                tokio::spawn(async move {
+                    cb(s).await;
+                });
+            }
+        });
+        (addr, h.abort_handle())
+    }
+
+    #[tokio::test]
+    async fn test_p2_via_rejection_socks_edge_cases_custom_port_and_ipv6_isolation() {
+        // 1. Cross-process same-port isolation & ProxyProcess custom non-default port
+        let listeners = vec![
+            LocalTcpListener {
+                local_addr: "127.0.0.1:7890".parse().unwrap(),
+                pid: 1001, // ordinary process on IPv4 common port
+            },
+            LocalTcpListener {
+                local_addr: "[::1]:7890".parse().unwrap(),
+                pid: 2002, // mihomo.exe on IPv6 same port
+            },
+            LocalTcpListener {
+                local_addr: "127.0.0.1:19876".parse().unwrap(),
+                pid: 3003, // sing-box.exe on custom non-default port
+            },
+            LocalTcpListener {
+                local_addr: "0.0.0.0:19876".parse().unwrap(),
+                pid: 3003, // same PID deduplicates cleanly
+            },
+            LocalTcpListener {
+                local_addr: "127.0.0.1:19999".parse().unwrap(),
+                pid: 1001, // ordinary process on non-common port -> ignored
+            },
+        ];
+        let cands = collect_candidates_from_listeners_with_resolver(
+            &listeners,
+            &HashSet::new(),
+            std::process::id(),
+            |pid| match pid {
+                1001 => Some("envoy.exe".to_string()),
+                2002 => Some("mihomo.exe".to_string()),
+                3003 => Some("sing-box.exe".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(cands.len(), 3, "expected 3 isolated candidates: {cands:?}");
+        // Priority order: Both (mihomo:7890) -> ProxyProcess (sing-box:19876) -> CommonPort (envoy:7890)
+        assert_eq!(cands[0].port, 7890);
+        assert_eq!(cands[0].source, CandidateSource::Both);
+        assert_eq!(cands[0].pid, Some(2002));
+        assert_eq!(cands[0].process_name.as_deref(), Some("mihomo.exe"));
+        assert_eq!(
+            cands[0].probe_addrs,
+            vec!["[::1]:7890".parse::<SocketAddr>().unwrap()]
+        );
+
+        assert_eq!(cands[1].port, 19876);
+        assert_eq!(cands[1].source, CandidateSource::ProxyProcess);
+        assert_eq!(cands[1].pid, Some(3003));
+        assert_eq!(cands[1].process_name.as_deref(), Some("sing-box.exe"));
+        assert_eq!(cands[1].app_hint.as_deref(), Some("sing-box"));
+        assert_eq!(cands[1].probe_addrs.len(), 1);
+
+        assert_eq!(cands[2].port, 7890);
+        assert_eq!(cands[2].source, CandidateSource::CommonPort);
+        assert_eq!(cands[2].pid, Some(1001));
+        assert_eq!(cands[2].process_name.as_deref(), Some("envoy.exe"));
+        assert_eq!(
+            cands[2].probe_addrs,
+            vec!["127.0.0.1:7890".parse::<SocketAddr>().unwrap()]
+        );
+
+        // 2. Reverse proxy returning 403/502/503 + `Via:` MUST be rejected
+        let (addr_via_403, t_via_403) = spawn_mock_server(|mut s| async move {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nVia: 1.1 envoy\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        })
+        .await;
+        let (addr_via_502, t_via_502) = spawn_mock_server(|mut s| async move {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nVia: 1.1 caddy\r\n\r\n")
+                .await;
+        })
+        .await;
+
+        // 3. Genuine Squid forward proxy returning 403 + `X-Squid-Error:` IS accepted
+        let (addr_squid_403, t_squid_403) = spawn_mock_server(|mut s| async move {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nX-Squid-Error: ERR_ACCESS_DENIED 0\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        })
+        .await;
+
+        // 4. SOCKS5 returning 0xFF (no acceptable auth methods) MUST be rejected
+        let (addr_s5_ff, t_s5_ff) = spawn_mock_server(|mut s| async move {
+            let mut buf = [0u8; 16];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(&[0x05, 0xFF]).await;
+        })
+        .await;
+
+        // 5. Fake SOCKS4 returning 0x00 0x5A without relaying sentinel challenge/ack MUST be rejected
+        let (addr_s4_fake, t_s4_fake) = spawn_mock_server(|mut s| async move {
+            let mut req = [0u8; 9];
+            if s.read_exact(&mut req).await.is_ok() && req[0] == 0x04 {
+                let _ = s
+                    .write_all(&[0x00, 0x5A, req[2], req[3], 127, 0, 0, 1])
+                    .await;
+                let mut junk = [0u8; 8];
+                let _ = s.read(&mut junk).await;
+                let _ = s.write_all(b"NOT_ACK!").await;
+            }
+        })
+        .await;
+
+        let mut probe_cands = vec![
+            ScanCandidate {
+                port: addr_via_403.port(),
+                probe_addrs: vec![addr_via_403],
+                pid: Some(11),
+                process_name: Some("envoy.exe".to_string()),
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            },
+            ScanCandidate {
+                port: addr_via_502.port(),
+                probe_addrs: vec![addr_via_502],
+                pid: Some(12),
+                process_name: Some("caddy.exe".to_string()),
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            },
+            ScanCandidate {
+                port: addr_squid_403.port(),
+                probe_addrs: vec![addr_squid_403],
+                pid: Some(13),
+                process_name: Some("squid.exe".to_string()),
+                app_hint: Some("Squid".to_string()),
+                source: CandidateSource::Both,
+            },
+            ScanCandidate {
+                port: addr_s5_ff.port(),
+                probe_addrs: vec![addr_s5_ff],
+                pid: Some(14),
+                process_name: None,
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            },
+            ScanCandidate {
+                port: addr_s4_fake.port(),
+                probe_addrs: vec![addr_s4_fake],
+                pid: Some(15),
+                process_name: None,
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            },
+        ];
+
+        // 6. IPv6-only `[::1]` SOCKS5 proxy discovery + loopback existing-node match (when host supports IPv6 loopback)
+        let v6_mock = match TcpListener::bind("[::1]:0").await {
+            Ok(l) => {
+                let addr = l.local_addr().unwrap();
+                let t = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut s, _)) = l.accept().await else {
+                            break;
+                        };
+                        tokio::spawn(async move {
+                            let mut hdr = [0u8; 4];
+                            if s.read_exact(&mut hdr).await.is_ok() && hdr[0] == 0x05 {
+                                let _ = s.write_all(&[0x05, 0x00]).await;
+                            }
+                        });
+                    }
+                });
+                Some((addr, t))
+            }
+            Err(_) => None,
+        };
+
+        let nodes = RwLock::new(HashMap::new());
+        if let Some((v6_addr, _)) = &v6_mock {
+            probe_cands.push(ScanCandidate {
+                port: v6_addr.port(),
+                probe_addrs: vec![*v6_addr],
+                pid: Some(16),
+                process_name: Some("sing-box.exe".to_string()),
+                app_hint: Some("sing-box".to_string()),
+                source: CandidateSource::ProxyProcess,
+            });
+            nodes.write().unwrap().insert(
+                9,
+                ProxyNodeEntry {
+                    id: 9,
+                    name: "V6Node".to_string(),
+                    protocol: "SOCKS5".to_string(),
+                    server_addr: format!("[::1]:{}", v6_addr.port()),
+                    username: None,
+                    client: ProxyNode::Socks5(crate::outbound::socks5::Socks5Client::new(
+                        v6_addr.to_string(),
+                    )),
+                },
+            );
+        }
+
+        let resp = discover_local_proxies_with_candidates(probe_cands, &nodes, None).await;
+        let by_port: HashMap<u16, &DiscoveredProxy> =
+            resp.proxies.iter().map(|p| (p.port, p)).collect();
+
+        assert!(
+            !by_port.contains_key(&addr_via_403.port()),
+            "403 + Via reverse proxy must be rejected"
+        );
+        assert!(
+            !by_port.contains_key(&addr_via_502.port()),
+            "502 + Via reverse proxy must be rejected"
+        );
+        assert!(
+            !by_port.contains_key(&addr_s5_ff.port()),
+            "SOCKS5 0xFF rejection must not be reported"
+        );
+        assert!(
+            !by_port.contains_key(&addr_s4_fake.port()),
+            "SOCKS4 without sentinel ack echo must be rejected"
+        );
+        let squid = by_port
+            .get(&addr_squid_403.port())
+            .expect("Squid 403 + X-Squid-Error should be recognized as HTTP proxy");
+        assert_eq!(squid.protocol, "HTTP");
+        assert!(!squid.auth_required);
+
+        if let Some((v6_addr, t_v6)) = v6_mock {
+            let v6 = by_port
+                .get(&v6_addr.port())
+                .expect("IPv6 [::1] SOCKS5 proxy should be discovered");
+            assert_eq!(v6.server_addr, format!("[::1]:{}", v6_addr.port()));
+            assert_eq!(v6.protocol, "SOCKS5");
+            assert_eq!(v6.source, "proxy_process");
+            assert_eq!(v6.existing_node_id, Some(9));
+            assert_eq!(v6.existing_node_name.as_deref(), Some("V6Node"));
+            t_v6.abort();
+        }
+
+        for t in [t_via_403, t_via_502, t_squid_403, t_s5_ff, t_s4_fake] {
+            t.abort();
         }
     }
 }
