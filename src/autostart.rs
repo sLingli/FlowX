@@ -912,6 +912,7 @@ pub(crate) mod test_support {
     pub struct MockAutostartBackend {
         pub state: Mutex<RawAutostartState>,
         pub faults: Mutex<MockAutostartFaults>,
+        pub call_count: std::sync::atomic::AtomicUsize,
     }
 
     impl MockAutostartBackend {
@@ -923,12 +924,19 @@ pub(crate) mod test_support {
                     ..Default::default()
                 }),
                 faults: Mutex::new(MockAutostartFaults::default()),
+                call_count: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        pub fn total_calls(&self) -> usize {
+            self.call_count.load(std::sync::atomic::Ordering::Acquire)
         }
     }
 
     impl AutostartBackend for MockAutostartBackend {
         fn query_state(&self) -> Result<RawAutostartState, AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(err) = self.faults.lock().unwrap().fail_query_state.clone() {
                 return Err(err);
             }
@@ -936,6 +944,8 @@ pub(crate) mod test_support {
         }
 
         fn set_run_entry(&self, command_line: &str) -> Result<(), AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let delay = self.faults.lock().unwrap().apply_delay;
             if let Some(d) = delay {
                 std::thread::sleep(d);
@@ -950,6 +960,8 @@ pub(crate) mod test_support {
         }
 
         fn remove_run_entry(&self) -> Result<(), AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(err) = self.faults.lock().unwrap().fail_remove_run.clone() {
                 return Err(err);
             }
@@ -960,6 +972,8 @@ pub(crate) mod test_support {
         }
 
         fn clear_startup_approved(&self) -> Result<(), AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(err) = self.faults.lock().unwrap().fail_clear_approved.clone() {
                 return Err(err);
             }
@@ -971,6 +985,8 @@ pub(crate) mod test_support {
             &self,
             target: &AutostartConfigTarget,
         ) -> Result<(), AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let delay = self.faults.lock().unwrap().apply_delay;
             if let Some(d) = delay {
                 std::thread::sleep(d);
@@ -984,6 +1000,8 @@ pub(crate) mod test_support {
         }
 
         fn restore_elevated_task_xml(&self, raw_xml: &str) -> Result<(), AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let faults = self.faults.lock().unwrap();
             if let Some(err) = faults
                 .fail_restore_task
@@ -998,6 +1016,8 @@ pub(crate) mod test_support {
         }
 
         fn remove_elevated_task(&self) -> Result<(), AutostartError> {
+            self.call_count
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(err) = self.faults.lock().unwrap().fail_remove_task.clone() {
                 return Err(err);
             }

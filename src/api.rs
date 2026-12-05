@@ -1756,8 +1756,8 @@ mod tests {
                 let mgr = Arc::new(ConnectionManager::new());
                 let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
                 let nodes = Arc::new(RwLock::new(HashMap::new()));
-                let mock_backend: Arc<dyn AutostartBackend> =
-                    Arc::new(MockAutostartBackend::new(false, false));
+                let mock_backend = Arc::new(MockAutostartBackend::new(false, false));
+                let backend_for_req = Arc::clone(&mock_backend) as Arc<dyn AutostartBackend>;
                 let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let a = l.local_addr().unwrap();
                 let p = a.port();
@@ -1780,7 +1780,7 @@ mod tests {
                         Arc::new(Mutex::new(())),
                         Arc::new(Mutex::new(())),
                         Arc::new(AtomicU8::new(lifecycle_val)),
-                        Some(mock_backend),
+                        Some(backend_for_req),
                         None,
                         Duration::from_secs(1),
                         Instant::now(),
@@ -1806,93 +1806,117 @@ mod tests {
                     resp.contains("ERR_SERVER_SHUTTING_DOWN"),
                     "[{combo_label}] {method} {endpoint} missing ERR_SERVER_SHUTTING_DOWN: {resp}"
                 );
+                assert_eq!(
+                    mock_backend.total_calls(),
+                    0,
+                    "[{combo_label}] {method} {endpoint} must not invoke autostart backend after shutdown"
+                );
             }
         }
 
-        // 4) 锁后复检分支：请求进入时未停机，但在等待 mutation_lock / autostart_lock 期间收到停机信号
-        //    （即便同时处于 LIFECYCLE_ELEVATING），拿到锁后必须立即返回 503 ERR_SERVER_SHUTTING_DOWN 且不执行写入
-        for &(endpoint, body, use_autostart_lock) in &[
-            ("/api/rules/default", r#"{"action":"Block"}"#, false),
-            ("/api/autostart", r#"{"enabled":false}"#, true),
-        ] {
-            use crate::autostart::test_support::MockAutostartBackend;
+        // 4) 锁后复检分支：请求进入时未停机，但在等待 mutation_lock / autostart_lock 期间收到停机信号：
+        //    - 分支 A：LIFECYCLE_ELEVATING 下经 watch(sd_tx.send(true)) 触发停机；
+        //    - 分支 B：LIFECYCLE_IDLE 下仅由 HTTP shutdown CAS 置位 LIFECYCLE_SHUTTING_DOWN（watch 尚未广播）；
+        //    拿到锁后均必须先释放锁再返回 503 ERR_SERVER_SHUTTING_DOWN，且后端调用次数与状态均严格保持零变更。
+        let post_lock_triggers: &[(&str, u8, bool)] = &[
+            ("watch_shutdown_while_elevating", LIFECYCLE_ELEVATING, true),
+            ("lifecycle_idle_to_shutting_down", LIFECYCLE_IDLE, false),
+        ];
+        for &(trigger_label, initial_lifecycle, trigger_via_watch) in post_lock_triggers {
+            for &(endpoint, body, use_autostart_lock) in &[
+                ("/api/rules/default", r#"{"action":"Block"}"#, false),
+                ("/api/autostart", r#"{"enabled":false}"#, true),
+            ] {
+                use crate::autostart::test_support::MockAutostartBackend;
 
-            let mgr = Arc::new(ConnectionManager::new());
-            let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
-            let nodes = Arc::new(RwLock::new(HashMap::new()));
-            let mock_backend = Arc::new(MockAutostartBackend::new(false, false));
-            {
-                let mut st = mock_backend.state.lock().unwrap();
-                st.run_value_exists = true;
-                st.run_command = Some(r#""C:\FlowX\flowx.exe" serve --background"#.to_string());
+                let mgr = Arc::new(ConnectionManager::new());
+                let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+                let nodes = Arc::new(RwLock::new(HashMap::new()));
+                let mock_backend = Arc::new(MockAutostartBackend::new(false, false));
+                {
+                    let mut st = mock_backend.state.lock().unwrap();
+                    st.run_value_exists = true;
+                    st.run_command = Some(r#""C:\FlowX\flowx.exe" serve --background"#.to_string());
+                }
+                let (sd_tx, _sd_rx) = watch::channel(false);
+                let mut_lock = Arc::new(Mutex::new(()));
+                let as_lock = Arc::new(Mutex::new(()));
+                let lifecycle = Arc::new(AtomicU8::new(initial_lifecycle));
+                let lock_wait_notify = Arc::new(tokio::sync::Notify::new());
+                let held_guard = if use_autostart_lock {
+                    as_lock.clone().lock_owned().await
+                } else {
+                    mut_lock.clone().lock_owned().await
+                };
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let a = l.local_addr().unwrap();
+                let p = a.port();
+                let tx_clone = sd_tx.clone();
+                let re_check = Arc::clone(&re);
+                let lifecycle_for_req = Arc::clone(&lifecycle);
+                let backend_for_req = Arc::clone(&mock_backend) as Arc<dyn AutostartBackend>;
+                let notify_for_req = Arc::clone(&lock_wait_notify);
+                let h = tokio::spawn(async move {
+                    let (stream, _) = l.accept().await.unwrap();
+                    routes::handle_api_request_with_lock_wait_notify(
+                        stream,
+                        p,
+                        Arc::new(vec![p]),
+                        mgr,
+                        re,
+                        nodes,
+                        None,
+                        None,
+                        None,
+                        Some(tx_clone),
+                        Arc::new(Semaphore::new(4)),
+                        Arc::new(Semaphore::new(4)),
+                        mut_lock,
+                        as_lock,
+                        lifecycle_for_req,
+                        Some(backend_for_req),
+                        None,
+                        Duration::from_secs(2),
+                        Instant::now(),
+                        notify_for_req,
+                    )
+                    .await
+                    .unwrap();
+                });
+                let req = format!(
+                    "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let client_task = tokio::spawn(async move { raw_http(a, &req).await });
+                // 确定性等待服务端穿过锁前 503 检查并进入锁等待点（彻底消除 sleep(40ms) 竞态）
+                tokio::time::timeout(Duration::from_secs(5), lock_wait_notify.notified())
+                    .await
+                    .expect("handler must pass pre-lock shutdown check and reach lock wait");
+                tokio::task::yield_now().await;
+                if trigger_via_watch {
+                    let _ = sd_tx.send(true);
+                } else {
+                    lifecycle.store(LIFECYCLE_SHUTTING_DOWN, Ordering::Release);
+                }
+                drop(held_guard);
+                let resp = client_task.await.unwrap();
+                h.await.unwrap();
+                assert!(
+                    resp.starts_with("HTTP/1.1 503 Service Unavailable"),
+                    "[post-lock/{trigger_label}] POST {endpoint} must return 503 after shutdown during lock wait: {resp}"
+                );
+                assert!(resp.contains("ERR_SERVER_SHUTTING_DOWN"));
+                assert_eq!(re_check.default_action(), Action::Direct);
+                assert_eq!(
+                    mock_backend.total_calls(),
+                    0,
+                    "[post-lock/{trigger_label}] POST {endpoint} must not call MockAutostartBackend"
+                );
+                assert!(
+                    mock_backend.state.lock().unwrap().run_command.is_some(),
+                    "[post-lock/{trigger_label}] POST {endpoint} must not mutate MockAutostartBackend after shutdown"
+                );
             }
-            let (sd_tx, _sd_rx) = watch::channel(false);
-            let mut_lock = Arc::new(Mutex::new(()));
-            let as_lock = Arc::new(Mutex::new(()));
-            let lock_wait_notify = Arc::new(tokio::sync::Notify::new());
-            let held_guard = if use_autostart_lock {
-                as_lock.clone().lock_owned().await
-            } else {
-                mut_lock.clone().lock_owned().await
-            };
-            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = l.local_addr().unwrap();
-            let p = a.port();
-            let tx_clone = sd_tx.clone();
-            let re_check = Arc::clone(&re);
-            let backend_for_req = Arc::clone(&mock_backend) as Arc<dyn AutostartBackend>;
-            let notify_for_req = Arc::clone(&lock_wait_notify);
-            let h = tokio::spawn(async move {
-                let (stream, _) = l.accept().await.unwrap();
-                routes::handle_api_request_with_lock_wait_notify(
-                    stream,
-                    p,
-                    Arc::new(vec![p]),
-                    mgr,
-                    re,
-                    nodes,
-                    None,
-                    None,
-                    None,
-                    Some(tx_clone),
-                    Arc::new(Semaphore::new(4)),
-                    Arc::new(Semaphore::new(4)),
-                    mut_lock,
-                    as_lock,
-                    Arc::new(AtomicU8::new(LIFECYCLE_ELEVATING)),
-                    Some(backend_for_req),
-                    None,
-                    Duration::from_secs(2),
-                    Instant::now(),
-                    notify_for_req,
-                )
-                .await
-                .unwrap();
-            });
-            let req = format!(
-                "POST {endpoint} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let client_task = tokio::spawn(async move { raw_http(a, &req).await });
-            // 确定性等待服务端穿过锁前 503 检查并进入锁等待点（彻底消除 sleep(40ms) 竞态）
-            tokio::time::timeout(Duration::from_secs(5), lock_wait_notify.notified())
-                .await
-                .expect("handler must pass pre-lock shutdown check and reach lock wait");
-            tokio::task::yield_now().await;
-            let _ = sd_tx.send(true);
-            drop(held_guard);
-            let resp = client_task.await.unwrap();
-            h.await.unwrap();
-            assert!(
-                resp.starts_with("HTTP/1.1 503 Service Unavailable"),
-                "[post-lock] POST {endpoint} must return 503 after shutdown during lock wait: {resp}"
-            );
-            assert!(resp.contains("ERR_SERVER_SHUTTING_DOWN"));
-            assert_eq!(re_check.default_action(), Action::Direct);
-            assert!(
-                mock_backend.state.lock().unwrap().run_command.is_some(),
-                "[post-lock] POST {endpoint} must not mutate MockAutostartBackend after shutdown"
-            );
         }
     }
 }

@@ -627,6 +627,7 @@ async fn handle_api_request_impl(
         if lifecycle_state.load(Ordering::Acquire) == LIFECYCLE_SHUTTING_DOWN
             || shutdown_tx.as_ref().is_some_and(|tx| *tx.borrow())
         {
+            drop(_as_guard);
             send_http_response(
                 &mut stream,
                 "503 Service Unavailable",
