@@ -835,11 +835,12 @@ SUBCOMMANDS:
       Inspect WinDivert driver diagnostics, enable/disable/elevate transparent proxying, or configure DNS/QUIC/DLL options.
 
   node list
+  node scan
   node add --name <NAME> --addr <HOST:PORT> [--protocol <SOCKS5|HTTP|SOCKS4>] [--user <U>] [--pass <P>]
   node update <ID> [--name <NAME>] [--addr <HOST:PORT>] [--protocol <SOCKS5|HTTP|SOCKS4>] [--user <U> | --clear-user] [--pass <P> | --clear-password]
   node remove <ID>
   node ping <ID> | --all
-      Manage and probe proxy nodes (persists to XML automatically; syncs with live daemon when running).
+      Manage, scan local proxy ports, and probe proxy nodes (persists to XML automatically; syncs with live daemon when running).
 
   rule list [--search <TEXT>]
   rule add --name <NAME> --action <Direct|Block|Proxy[:NODE_ID]> [--node <NODE_ID>] [--apps <GLOB>] [--targets <HOSTS>] [--ports <PORTS>]

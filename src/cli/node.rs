@@ -10,8 +10,12 @@ use crate::cli::bridge::{
 use crate::cli::http_client::{
     ApiTransportError, SilentExitError, api_request_or_offline, api_request_raw, ensure_api_ok,
 };
+use crate::control::discover::discover_local_proxies;
 use crate::control::node::{add_node, delete_node, list_nodes, patch_node, ping_address};
-use crate::control::{AddNodeRequest, ControlError, PatchNodeRequest, PingResponse, ProxyNodeView};
+use crate::control::{
+    AddNodeRequest, ControlError, DiscoverProxiesResponse, PatchNodeRequest, PingResponse,
+    ProxyNodeView,
+};
 
 pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
     let sub = opts.rest.get(1).map(|s| s.as_str()).unwrap_or("list");
@@ -318,6 +322,85 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
             let _ = std::io::stdout().flush();
             if !res_val["ok"].as_bool().unwrap_or(false) {
                 return Err(anyhow::Error::new(SilentExitError { code: 1 }));
+            }
+            Ok(())
+        }
+        "scan" | "discover" => {
+            let _ = parse_flags_with_spec(
+                tail,
+                ArgSpec {
+                    cmd_label: "flowx node scan",
+                    value_flags: &[],
+                    bool_flags: &[],
+                    min_pos: 0,
+                    max_pos: 0,
+                },
+            )?;
+            let res: DiscoverProxiesResponse = if let Some((st, val)) =
+                api_request_or_offline(opts, "GET", "/api/nodes/discover", None).await?
+            {
+                let v = ensure_api_ok(st, val)?;
+                serde_json::from_value(v)?
+            } else {
+                let rt = load_offline_runtime_readonly(&opts.config_path)?;
+                discover_local_proxies(&rt.nodes, &DEFAULT_SELF_PORTS, None, opts.locale)
+                    .await
+                    .map_err(|e| control_err_to_cli(e, opts.locale))?
+            };
+
+            if opts.json_output {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                if let Some(ref warn) = res.warning {
+                    eprintln!("Warning: {}", warn);
+                }
+                if res.proxies.is_empty() {
+                    println!(
+                        "No local proxy ports detected (scanned {} candidates in {} ms).",
+                        res.scanned_candidates, res.elapsed_ms
+                    );
+                } else {
+                    println!(
+                        "{:<6} {:<18} {:<16} {:<5} {:<8} {:<16} {:<22} STATUS",
+                        "PORT",
+                        "ADDRESS",
+                        "PROTOCOL",
+                        "AUTH",
+                        "LATENCY",
+                        "PROCESS",
+                        "SUGGESTED NAME"
+                    );
+                    for p in &res.proxies {
+                        let proto = if p.is_mixed {
+                            format!("{} (Mixed)", p.protocol)
+                        } else {
+                            p.protocol.clone()
+                        };
+                        let auth = if p.auth_required { "yes" } else { "no" };
+                        let proc_name = p.process_name.as_deref().unwrap_or("-");
+                        let status = match p.existing_node_id {
+                            Some(id) => format!("configured (#{id})"),
+                            None => "new".to_string(),
+                        };
+                        println!(
+                            "{:<6} {:<18} {:<16} {:<5} {:<8} {:<16} {:<22} {}",
+                            p.port,
+                            p.server_addr,
+                            proto,
+                            auth,
+                            format!("{}ms", p.latency_ms),
+                            proc_name,
+                            p.suggested_name,
+                            status
+                        );
+                    }
+                    println!(
+                        "Found {} local proxy port(s) (scanned {} candidates in {} ms).",
+                        res.proxies.len(),
+                        res.scanned_candidates,
+                        res.elapsed_ms
+                    );
+                }
             }
             Ok(())
         }
