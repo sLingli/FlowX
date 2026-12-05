@@ -41,7 +41,8 @@ FlowX 是基于 Rust 的 Windows 进程级透明网络代理与分流引擎，�
    - 核对可用节点 ID、现有规则顺序以及 `system.transparent.running` 是否为 `true`。
    - **严禁环路**：记录承载本地节点端口（如 `10808`）的上游代理进程（如 `xray.exe`、`v2ray.exe`、`mihomo.exe`），绝不可将其配入指向该节点的 `Proxy` 规则。
 3. **准备并验证节点**
-   - 若用户给出新代理地址，用 `flowx node add` 创建；随后执行 `flowx node ping <ID> --json` 或 `flowx node ping --all --json` 验证可达（存在不可达节点时会先输出 JSON 再以退出码 `1` 退出）。
+   - 若用户尚未配置代理节点或不清楚本机代理端口，可先执行 `flowx node scan --json` 自动探测 Clash / v2rayN / sing-box / Fiddler 等本机监听端口（零外网流量握手探测，自动识别协议/Mixed/认证需求、归属进程与已有节点映射）。
+   - 若用户给出新代理地址或确认采用扫描结果，用 `flowx node add` 创建；随后执行 `flowx node ping <ID> --json` 或 `flowx node ping --all --json` 验证可达（存在不可达节点时会先输出 JSON 再以退出码 `1` 退出）。
 4. **编排规则与优先级**
    - 新增规则默认追加到末尾；用 `flowx rule add` / `flowx rule update` 写入或清空条件（`--clear-apps` / `--clear-targets` / `--clear-ports`）。
    - 若前方存在更宽泛规则，用 `flowx rule move <ID> <up|down|top|bottom>` 调整优先级，保持 `#1 LocalBypass` 始终在首位防回环。
@@ -70,7 +71,8 @@ flowx transparent config --dll-path "C:\tools\WinDivert.dll" --json
 flowx transparent config --clear-dll-path --json
 flowx transparent elevate --json
 
-# 2. 代理节点（SOCKS5 / HTTP / SOCKS4）
+# 2. 代理节点（SOCKS5 / HTTP / SOCKS4）与本机代理端口发现
+flowx node scan --json
 flowx node list --json
 flowx node add --name "HK-Socks" --addr "127.0.0.1:10808" --protocol SOCKS5 --json
 flowx node update 101 --addr "127.0.0.1:10809" --json

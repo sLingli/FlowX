@@ -25,6 +25,7 @@
 | WinDivert 驱动诊断与统计计数器 | `flowx transparent status` / `doctor` | `GET /api/transparent/status` | 是 |
 | 连接监控列表 / 动作标签 / 搜索筛选 | `flowx conn list [--filter ALL\|PROXY\|DIRECT\|BLOCK] [--search <TEXT>]` | `GET /api/connections` | 否 |
 | 断开单条活跃连接 (`Kill`) | `flowx conn kill <ID>` | `POST /api/connections/kill?id=<ID>` | 否 |
+| 扫描本机代理端口 / 规则与节点推荐 (`Scan local proxies`) | `flowx node scan`（别名 `discover`） | `GET /api/nodes/discover` | 是（纯只读；无 `flowx.xml` 亦可扫描且不建文件） |
 | 代理节点列表 / 新增节点 | `flowx node list` / `add ...` | `GET` / `POST /api/nodes` | 是 |
 | 编辑节点 / 清空用户名或密码 | `flowx node update <ID> ... [--clear-user] [--clear-password]` | `PUT` / `PATCH /api/nodes` | 是 |
 | 删除节点 | `flowx node remove <ID>` | `DELETE /api/nodes?id=<ID>` | 是 |
@@ -45,7 +46,7 @@
 - **在线模式（Online）**：CLI 默认连接 `127.0.0.1:40080`（可通过 `--api <ADDR>` 或 `$env:FLOWX_API` 覆盖），直接同步内存状态并原子持久化到 `flowx.xml`。
 - **显式离线模式（`--offline`）**：不连接守护进程，直接校验并原子读写 `--config` / `$env:FLOWX_CONFIG`（未设置或空白时回落至 `.\flowx.xml`）。
   - `flowx conn`、`flowx transparent elevate` 与 `flowx stop` 要求守护进程在线，`--offline` 下直接报错退出。
-  - 只读命令在配置文件缺失时直接报错，绝不新建空白配置。
+  - 只读命令在配置文件缺失时直接报错，绝不新建空白配置（例外：`flowx node scan` 仅以已有配置做回环节点标注，配置文件缺失时按空节点表只读扫描且不建文件；若文件存在但损坏仍报错）。
   - 变更命令若参数或规则校验失败，不会在磁盘提前生成或破坏配置文件。
 - **默认地址离线回退**：仅当未显式指定 `--api` / `$env:FLOWX_API` 且连接默认 `127.0.0.1:40080` 返回 `ConnectionRefused` 时，`status` / `autostart` / `transparent` / `node` / `rule` / `default` / `sim` 会回退离线模式（其中 `autostart` 直读/改本机注册表或计划任务，其余读写本地 XML）；若自定义 `--api` 连接失败、请求超时或服务端返回 HTTP 错误，CLI 直接报错，防止配置分脑。
 - **全局参数与语言协商**：CLI 支持 `--` 选项终止符分隔位置参数，并按 `FLOWX_LANG` → `LC_ALL` → `LC_MESSAGES` → `LANG`（默认英文）协商本地化语言及请求头 `Accept-Language`。
@@ -82,6 +83,10 @@
 
 ## 返回结构与退出码约定
 
+- **`node scan --json` / `GET /api/nodes/discover`**：
+  - 通过 Windows `GetExtendedTcpTable` 枚举本机常见代理端口及已知代理客户端进程的非默认端口，并发执行零外网流量的 SOCKS5 / HTTP CONNECT / SOCKS4 握手验证（哨兵端口同步纳入 `StreamDispatcher` 自环拦截），自动排除 FlowX 自身端口与自身 PID。
+  - 返回 `proxies[]`（含 `server_addr`、`port`、`protocol`、`supported_protocols`、`is_mixed`、`auth_required`、`suggested_name`、`app_hint`、`process_name`、`pid`、`source`、`latency_ms`、`existing_node_id`、`existing_node_name`）、`scanned_candidates`、`elapsed_ms` 与可选 `warning`。
+  - 在线 API 对 `/api/nodes/discover` 配置独立并发上限（最多 2 路并发，超限返回 `503 Service Unavailable` / `ERR_OVERLOADED`），不阻塞常规节点与规则读写。
 - **`node list --json`**：
   - `password_configured`：仅 `HTTP`/`SOCKS5` 已存密码时为 `true`。
   - `auth_configured`：`SOCKS4` 下表示是否配置了 `UserID`，`HTTP`/`SOCKS5` 下表示用户名与密码是否已成对配置。
