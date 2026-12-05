@@ -662,17 +662,22 @@ fn check_local_tcp_listeners_closed_sync(addrs: &[std::net::SocketAddr]) -> Opti
     check_local_tcp_listeners_closed_with_tables(addrs, v4_query, v6_query)
 }
 
-async fn probe_socket_addrs_closed_concurrent(
+async fn probe_socket_addrs_closed_with<F, Fut>(
     resolved: &[std::net::SocketAddr],
     deadline: tokio::time::Instant,
-) -> PortProbeResult {
+    mut connect_fn: F,
+) -> PortProbeResult
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+{
     if resolved.is_empty() {
         return PortProbeResult::Inconclusive;
     }
 
     let mut set = tokio::task::JoinSet::new();
     for addr in resolved.iter().copied() {
-        set.spawn(async move { tokio::net::TcpStream::connect(addr).await });
+        set.spawn(connect_fn(addr));
     }
 
     let mut closed_count = 0usize;
@@ -686,8 +691,7 @@ async fn probe_socket_addrs_closed_concurrent(
             return PortProbeResult::Inconclusive;
         }
         match tokio::time::timeout(remaining, set.join_next()).await {
-            Ok(Some(Ok(Ok(stream)))) => {
-                drop(stream);
+            Ok(Some(Ok(Ok(())))) => {
                 set.abort_all();
                 return PortProbeResult::StillOpen;
             }
@@ -712,6 +716,16 @@ async fn probe_socket_addrs_closed_concurrent(
     } else {
         PortProbeResult::Inconclusive
     }
+}
+
+async fn probe_socket_addrs_closed_concurrent(
+    resolved: &[std::net::SocketAddr],
+    deadline: tokio::time::Instant,
+) -> PortProbeResult {
+    probe_socket_addrs_closed_with(resolved, deadline, |addr| async move {
+        tokio::net::TcpStream::connect(addr).await.map(drop)
+    })
+    .await
 }
 
 /// 解析目标地址的所有套接字（例如 `localhost:40080` 同时解析出 `[::1]:40080` 与 `127.0.0.1:40080`）并**并发**探测：
@@ -1182,20 +1196,94 @@ mod tests {
         );
         assert_eq!(parse_tcp_listener_rows::<u32>(&buf, 2, 4), None);
 
-        // 3) probe_socket_addrs_closed_concurrent 遇单个地址返回非关闭错误（如 0.0.0.0:0）时，
-        //    不得中止其余仍在进行的地址探测，仍应准确识出同级地址的 StillOpen
+        // 3) 确定性验证 saw_inconclusive 非关闭错误分支（绝不依赖 Winsock 对 0.0.0.0:0 返回 AddrNotAvailable）：
+        //    - 先断言单地址 [bad_sibling] 返回 Inconclusive；
+        //    - 再令 bad_sibling 在 0ms 率先返回非关闭错误（NetworkUnreachable），而真实监听的 open_sock 延迟 30ms 完成，
+        //      断言 [bad_sibling, open_sock] 绝不提前 abort 同级任务且准确报出 StillOpen；
+        //    - 再断言 [bad_sibling, closed_sock] 严格返回 Inconclusive（绝不误判 Closed）。
+        let non_closed_err = || {
+            std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "simulated non-closed network error",
+            )
+        };
+        assert!(
+            !is_port_closed_io_error(&non_closed_err()),
+            "NetworkUnreachable must NOT be classified as a port-closed error"
+        );
         let open_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let open_sock = open_listener.local_addr().unwrap();
-        let bad_sibling: SocketAddr = "0.0.0.0:0".parse().unwrap();
-        let res = probe_socket_addrs_closed_concurrent(
-            &[bad_sibling, open_sock],
-            tokio::time::Instant::now() + Duration::from_secs(2),
-        )
-        .await;
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_sock = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let bad_sibling: SocketAddr = "198.51.100.1:40080".parse().unwrap();
+
+        let connect_deterministic = move |addr: SocketAddr| async move {
+            if addr == bad_sibling {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NetworkUnreachable,
+                    "simulated non-closed network error",
+                ))
+            } else if addr == open_sock {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::net::TcpStream::connect(addr).await.map(drop)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "simulated closed port",
+                ))
+            }
+        };
+
         assert_eq!(
-            res,
+            probe_socket_addrs_closed_with(
+                &[bad_sibling],
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                connect_deterministic,
+            )
+            .await,
+            PortProbeResult::Inconclusive,
+            "single non-closed error address must return Inconclusive"
+        );
+        assert_eq!(
+            probe_socket_addrs_closed_with(
+                &[bad_sibling, open_sock],
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                connect_deterministic,
+            )
+            .await,
             PortProbeResult::StillOpen,
-            "non-closed error on sibling address must not abort concurrent StillOpen detection"
+            "immediate non-closed error on bad_sibling must not abort delayed real StillOpen sibling"
+        );
+        assert_eq!(
+            probe_socket_addrs_closed_with(
+                &[bad_sibling, closed_sock],
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                connect_deterministic,
+            )
+            .await,
+            PortProbeResult::Inconclusive,
+            "[non-closed error, closed port] must return Inconclusive and never falsely claim Closed"
+        );
+        assert_eq!(
+            probe_socket_addrs_closed_with(
+                &[closed_sock],
+                tokio::time::Instant::now() + Duration::from_secs(2),
+                connect_deterministic,
+            )
+            .await,
+            PortProbeResult::Closed
+        );
+        // 同步验证真实 TcpStream::connect 并发路径中超时地址不阻断同级 StillOpen
+        let blackhole_addr: SocketAddr = "192.0.2.1:40080".parse().unwrap();
+        assert_eq!(
+            probe_socket_addrs_closed_concurrent(
+                &[blackhole_addr, open_sock],
+                tokio::time::Instant::now() + Duration::from_millis(500),
+            )
+            .await,
+            PortProbeResult::StillOpen,
+            "real concurrent connect must return StillOpen immediately alongside blackhole sibling"
         );
         drop(open_listener);
 
