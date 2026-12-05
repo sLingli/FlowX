@@ -1928,4 +1928,81 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn test_p2_discover_concurrency_limit_and_auto_actual_port_exclusion() {
+        let mgr = Arc::new(ConnectionManager::new());
+        let re = Arc::new(RuleEngine::new(Vec::new(), Action::Direct));
+        let nodes = Arc::new(RwLock::new(HashMap::new()));
+
+        // Intentionally bind 127.0.0.1:0 WITHOUT calling with_self_ports so self.self_ports starts as [0]
+        let srv = ApiServer::new("127.0.0.1:0".parse().unwrap(), mgr, re, nodes);
+        let scan_sem = Arc::clone(&srv.scan_semaphore);
+        let listener = srv.bind().await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let actual_port = addr.port();
+        assert_ne!(actual_port, 0);
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let server_task = tokio::spawn(async move { srv.run(listener, sd_rx).await });
+
+        // 1. Exhaust all MAX_SCAN_CONCURRENCY (2) scan permits -> GET /api/nodes/discover MUST return 503 ERR_OVERLOADED
+        let held = scan_sem
+            .acquire_many(MAX_SCAN_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let overloaded = raw_http(
+            addr,
+            &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{actual_port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            overloaded.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected 503 when >{MAX_SCAN_CONCURRENCY} scans run concurrently: {overloaded}"
+        );
+        assert!(
+            overloaded.contains("ERR_OVERLOADED"),
+            "expected ERR_OVERLOADED code: {overloaded}"
+        );
+        drop(held);
+
+        // 2. Once permits are released, GET /api/nodes/discover returns 200 OK and excludes auto-added actual_port
+        let ok_resp = raw_http(
+            addr,
+            &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{actual_port}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            ok_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK after releasing scan permits: {ok_resp}"
+        );
+        let body = ok_resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: crate::control::DiscoverProxiesResponse = serde_json::from_str(body).unwrap();
+        assert!(
+            !parsed.proxies.iter().any(|p| p.port == actual_port),
+            "ApiServer::run must auto-exclude bound actual_port from discover results"
+        );
+
+        // 3. Verify auto-added actual_port is also enforced in self_ports for POST /api/nodes
+        let self_node_body = format!(
+            r#"{{"name":"SelfPortCheck","protocol":"HTTP","server_addr":"127.0.0.1:{actual_port}"}}"#
+        );
+        let self_node_resp = raw_http(
+            addr,
+            &format!(
+                "POST /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{actual_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                self_node_body.len(),
+                self_node_body
+            ),
+        )
+        .await;
+        assert!(
+            self_node_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "auto-added actual_port must block self-loop node registration: {self_node_resp}"
+        );
+        assert!(self_node_resp.contains("ERR_NODE_SELF_LOOP"));
+
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
 }

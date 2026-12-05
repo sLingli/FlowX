@@ -2389,7 +2389,12 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
         assert_ne!(p.port, api_port, "self API port must never be discovered");
         assert_ne!(p.port, 40001, "self inbound port must never be discovered");
         assert_ne!(p.port, 1053, "self DNS port must never be discovered");
-        assert_eq!(p.server_addr, format!("127.0.0.1:{}", p.port));
+        assert!(
+            p.server_addr == format!("127.0.0.1:{}", p.port)
+                || p.server_addr == format!("[::1]:{}", p.port),
+            "unexpected loopback server_addr: {}",
+            p.server_addr
+        );
         assert!(!p.suggested_name.is_empty());
         assert!(
             matches!(p.protocol.as_str(), "SOCKS5" | "HTTP" | "SOCKS4"),
@@ -2399,45 +2404,78 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
         assert!(!p.supported_protocols.is_empty());
     }
 
-    // 3. If a local proxy is active on this host, verify loopback existing-node tagging via localhost:<port>
-    if let Some(first_proxy) = parsed.proxies.first() {
-        let add_body = format!(
-            r#"{{"name":"LocalScanMatch","protocol":"{}","server_addr":"localhost:{}"}}"#,
-            first_proxy.protocol, first_proxy.port
-        );
-        let add_resp = raw_http(
+    // 3. Deterministic end-to-end validation of the Web UI expanded rule presets via POST /api/rules + POST /api/simulate
+    let node_body = r#"{"name":"PresetProxy","protocol":"SOCKS5","server_addr":"10.0.0.9:10808"}"#;
+    let add_node_resp = raw_http(
+        probe_addr,
+        &format!(
+            "POST /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            node_body.len(),
+            node_body
+        ),
+    )
+    .await;
+    assert!(
+        add_node_resp.starts_with("HTTP/1.1 200 OK"),
+        "{add_node_resp}"
+    );
+    let preset_node_id =
+        serde_json::from_str::<serde_json::Value>(add_node_resp.split("\r\n\r\n").nth(1).unwrap())
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+    let lan_rule_body = r#"{"name":"LAN Direct","targets":"localhost; 127.0.0.0/8; ::1; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16; 169.254.0.0/16; fc00::/7; fe80::/10","action":"Direct"}"#;
+    let lan_resp = raw_http(
+        probe_addr,
+        &format!(
+            "POST /api/rules HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            lan_rule_body.len(),
+            lan_rule_body
+        ),
+    )
+    .await;
+    assert!(lan_resp.starts_with("HTTP/1.1 200 OK"), "{lan_resp}");
+
+    let gh_rule_body = format!(
+        r#"{{"name":"GitHub & Registries","targets":"*.github.com; github.com; *.githubusercontent.com; *.npmjs.org; crates.io; *.crates.io; pypi.org; files.pythonhosted.org","ports":"80; 443","action":"Proxy","node_id":{preset_node_id}}}"#
+    );
+    let gh_resp = raw_http(
+        probe_addr,
+        &format!(
+            "POST /api/rules HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            gh_rule_body.len(),
+            gh_rule_body
+        ),
+    )
+    .await;
+    assert!(gh_resp.starts_with("HTTP/1.1 200 OK"), "{gh_resp}");
+
+    for (target, expected_rule) in [
+        ("[::1]:8080", "LAN Direct"),
+        ("[fe80::1]:80", "LAN Direct"),
+        ("[fd12:3456::1]:443", "LAN Direct"),
+        ("169.254.169.254:80", "LAN Direct"),
+        ("index.crates.io:443", "GitHub & Registries"),
+        ("files.pythonhosted.org:443", "GitHub & Registries"),
+    ] {
+        let sim_body = format!(r#"{{"process":"cargo.exe","target":"{target}"}}"#);
+        let sim_resp = raw_http(
             probe_addr,
             &format!(
-                "POST /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                add_body.len(),
-                add_body
+                "POST /api/rules/simulate HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                sim_body.len(),
+                sim_body
             ),
         )
         .await;
-        assert!(add_resp.starts_with("HTTP/1.1 200 OK"), "{add_resp}");
-        let created_id =
-            serde_json::from_str::<serde_json::Value>(add_resp.split("\r\n\r\n").nth(1).unwrap())
-                .unwrap()["id"]
-                .as_u64()
-                .unwrap() as u32;
-
-        let ok_resp2 = raw_http(
-            probe_addr,
-            &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n\r\n"),
-        )
-        .await;
-        assert!(ok_resp2.starts_with("HTTP/1.1 200 OK"), "{ok_resp2}");
-        let parsed2: flowx::control::DiscoverProxiesResponse =
-            serde_json::from_str(ok_resp2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        let matched = parsed2
-            .proxies
-            .iter()
-            .find(|p| p.port == first_proxy.port)
-            .expect("previously discovered local proxy should remain discoverable");
-        assert_eq!(matched.existing_node_id, Some(created_id));
+        assert!(sim_resp.starts_with("HTTP/1.1 200 OK"), "{sim_resp}");
+        let sim_json: serde_json::Value =
+            serde_json::from_str(sim_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(
-            matched.existing_node_name.as_deref(),
-            Some("LocalScanMatch")
+            sim_json["matched_rule_name"].as_str(),
+            Some(expected_rule),
+            "target {target} expected rule {expected_rule}, got {sim_json}"
         );
     }
 

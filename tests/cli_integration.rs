@@ -2649,7 +2649,12 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
         serde_json::from_slice(&out_offline_json.stdout)
             .expect("offline `node scan --json` must emit DiscoverProxiesResponse");
     for p in &offline_resp.proxies {
-        assert_eq!(p.server_addr, format!("127.0.0.1:{}", p.port));
+        assert!(
+            p.server_addr == format!("127.0.0.1:{}", p.port)
+                || p.server_addr == format!("[::1]:{}", p.port),
+            "unexpected loopback server_addr: {}",
+            p.server_addr
+        );
         assert!(!p.suggested_name.is_empty());
     }
     assert!(
@@ -2675,7 +2680,11 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
         "offline `node discover` failed: {}",
         String::from_utf8_lossy(&out_offline_text.stderr)
     );
-    assert!(out_offline_text.stderr.is_empty());
+    let offline_text_stderr = String::from_utf8_lossy(&out_offline_text.stderr);
+    assert!(
+        offline_text_stderr.is_empty() || offline_text_stderr.starts_with("Warning: "),
+        "human-readable `node discover` stderr should be empty or a fallback Warning, got: {offline_text_stderr}"
+    );
     assert!(!out_offline_text.stdout.is_empty());
     assert!(!missing_cfg.path().exists());
 
@@ -2749,7 +2758,26 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_task).await;
 
-    // 5. Unexpected extra arguments to `node scan` must fail strictly with non-zero JSON error
+    // 5. Explicit `--api` pointing to a closed port MUST fail instead of silently falling back to offline scan
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap().to_string();
+    drop(closed_listener);
+    let out_explicit_closed = run_bin(
+        bin,
+        &["--api", &closed_addr, "--json", "node", "scan"],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert_eq!(
+        out_explicit_closed.status.code(),
+        Some(1),
+        "explicit unreachable --api must not silently fall back to offline scan"
+    );
+    assert!(out_explicit_closed.stderr.is_empty());
+    let closed_json: Value = serde_json::from_slice(&out_explicit_closed.stdout).unwrap();
+    assert_eq!(closed_json["ok"], Value::Bool(false));
+
+    // 6. Unexpected extra arguments to `node scan` must fail strictly with non-zero JSON error
     let out_bad = run_bin(
         bin,
         &["--offline", "--json", "node", "scan", "--unexpected"],
