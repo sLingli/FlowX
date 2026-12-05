@@ -353,7 +353,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
                 if let Some(ref warn) = res.warning {
-                    eprintln!("Warning: {}", warn);
+                    eprintln!("Warning: {}", sanitize_terminal_text(warn));
                 }
                 if res.proxies.is_empty() {
                     println!(
@@ -362,38 +362,17 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                     );
                 } else {
                     println!(
-                        "{:<6} {:<18} {:<16} {:<5} {:<8} {:<16} {:<22} STATUS",
-                        "PORT",
-                        "ADDRESS",
-                        "PROTOCOL",
-                        "AUTH",
-                        "LATENCY",
-                        "PROCESS",
-                        "SUGGESTED NAME"
+                        "{} {} {} {} {} {} {} STATUS",
+                        fit_terminal_cell("PORT", 6),
+                        fit_terminal_cell("ADDRESS", 21),
+                        fit_terminal_cell("PROTOCOL", 16),
+                        fit_terminal_cell("AUTH", 5),
+                        fit_terminal_cell("LATENCY", 8),
+                        fit_terminal_cell("PROCESS", 20),
+                        fit_terminal_cell("SUGGESTED NAME", 24),
                     );
                     for p in &res.proxies {
-                        let proto = if p.is_mixed {
-                            format!("{} (Mixed)", p.protocol)
-                        } else {
-                            p.protocol.clone()
-                        };
-                        let auth = if p.auth_required { "yes" } else { "no" };
-                        let proc_name = p.process_name.as_deref().unwrap_or("-");
-                        let status = match p.existing_node_id {
-                            Some(id) => format!("configured (#{id})"),
-                            None => "new".to_string(),
-                        };
-                        println!(
-                            "{:<6} {:<18} {:<16} {:<5} {:<8} {:<16} {:<22} {}",
-                            p.port,
-                            p.server_addr,
-                            proto,
-                            auth,
-                            format!("{}ms", p.latency_ms),
-                            proc_name,
-                            p.suggested_name,
-                            status
-                        );
+                        println!("{}", format_discover_table_row(p));
                     }
                     println!(
                         "Found {} local proxy port(s) (scanned {} candidates in {} ms).",
@@ -549,4 +528,170 @@ async fn ping_all_nodes(opts: &GlobalCliOpts) -> Result<()> {
         return Err(anyhow::Error::new(SilentExitError { code: 1 }));
     }
     Ok(())
+}
+
+/// 过滤终端控制字符（C0/C1/DEL）以及 Unicode 双向排版控制符与行分隔符，防止恶意进程名触发终端转义或文本欺骗。
+fn sanitize_terminal_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect()
+}
+
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// 清洗并按固定终端显示列宽截断/填充单元格，超宽时追加 `...` 且绝不突破列宽边界。
+fn fit_terminal_cell(input: &str, col_width: usize) -> String {
+    let clean = sanitize_terminal_text(input);
+    let total_w = str_display_width(&clean);
+    if total_w <= col_width {
+        let mut out = clean;
+        for _ in 0..(col_width - total_w) {
+            out.push(' ');
+        }
+        return out;
+    }
+
+    let suffix = if col_width >= 3 { "..." } else { "" };
+    let budget = col_width.saturating_sub(suffix.len());
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in clean.chars() {
+        let cw = char_display_width(c);
+        if used + cw > budget {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    out.push_str(suffix);
+    used += suffix.len();
+    for _ in 0..col_width.saturating_sub(used) {
+        out.push(' ');
+    }
+    out
+}
+
+fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
+    let proto = if p.is_mixed {
+        format!("{} (Mixed)", p.protocol)
+    } else {
+        p.protocol.clone()
+    };
+    let auth = if p.auth_required { "yes" } else { "no" };
+    let proc_raw = p.process_name.as_deref().unwrap_or("-");
+    let proc_clean = sanitize_terminal_text(proc_raw);
+    let proc_display = if proc_clean.is_empty() {
+        "-"
+    } else {
+        proc_clean.as_str()
+    };
+    let status = match p.existing_node_id {
+        Some(id) => format!("configured (#{id})"),
+        None => "new".to_string(),
+    };
+    format!(
+        "{} {} {} {} {} {} {} {}",
+        fit_terminal_cell(&p.port.to_string(), 6),
+        fit_terminal_cell(&p.server_addr, 21),
+        fit_terminal_cell(&proto, 16),
+        fit_terminal_cell(auth, 5),
+        fit_terminal_cell(&format!("{}ms", p.latency_ms), 8),
+        fit_terminal_cell(proc_display, 20),
+        fit_terminal_cell(&p.suggested_name, 24),
+        status
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::DiscoveredProxy;
+
+    #[test]
+    fn test_discover_table_sanitizes_control_bidi_and_bounds_column_widths() {
+        let malicious = "\x1b[31mclash\u{202E}exe.txt\r\n\u{0085}\x7f_very_long_process_name.exe";
+        let clean = sanitize_terminal_text(malicious);
+        assert!(!clean.chars().any(|c| c.is_control()));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\n'));
+
+        let fitted_proc = fit_terminal_cell(malicious, 20);
+        assert_eq!(str_display_width(&fitted_proc), 20);
+        assert!(fitted_proc.ends_with("..."));
+
+        // 内置较长建议名与常见代理进程名均应整齐落入列宽且不溢出
+        let fitted_fiddler = fit_terminal_cell("Fiddler / Charles (8888)", 24);
+        assert_eq!(fitted_fiddler, "Fiddler / Charles (8888)");
+        assert_eq!(str_display_width(&fitted_fiddler), 24);
+
+        let fitted_nyan = fit_terminal_cell("clash-nyanpasu.exe", 20);
+        assert_eq!(str_display_width(&fitted_nyan), 20);
+        assert!(fitted_nyan.starts_with("clash-nyanpasu.exe"));
+
+        // CJK 双宽字符截断后总显示宽度精确等于目标列宽，绝不撑破表格
+        let fitted_cjk = fit_terminal_cell("超级代理客户端测试程序名称.exe", 20);
+        assert_eq!(str_display_width(&fitted_cjk), 20);
+        assert!(fitted_cjk.trim_end().ends_with("..."));
+
+        let row = format_discover_table_row(&DiscoveredProxy {
+            server_addr: "[::1]:8888".to_string(),
+            port: 8888,
+            protocol: "SOCKS5".to_string(),
+            supported_protocols: vec!["SOCKS5".to_string(), "HTTP".to_string()],
+            is_mixed: true,
+            auth_required: false,
+            suggested_name: "Fiddler / Charles (8888) VeryLongSuffix".to_string(),
+            app_hint: Some("Fiddler / Charles".to_string()),
+            process_name: Some("\x1b[2J\u{202E}evil\nproxy.exe".to_string()),
+            pid: Some(4242),
+            source: "both".to_string(),
+            latency_ms: 12,
+            existing_node_id: Some(7),
+            existing_node_name: Some("Existing".to_string()),
+        });
+        assert!(!row.chars().any(|c| c.is_control()));
+        assert!(!row.contains('\u{202E}'));
+        assert!(row.ends_with("configured (#7)"));
+        // 前 7 列固定显示宽度：6+1+21+1+16+1+5+1+8+1+20+1+24 = 106，加 1 空格后紧跟 STATUS
+        let prefix = row.strip_suffix("configured (#7)").unwrap();
+        assert_eq!(str_display_width(prefix), 107);
+    }
 }
