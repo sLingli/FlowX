@@ -3591,6 +3591,8 @@
         discover_filled_node: '已填充 {name}（{protocol} · {addr}），确认后保存节点',
         discover_selected_node: '已选中目标节点 #{id} {name}',
         discover_added_and_selected: '已添加并选中本地代理 #{id} {name}',
+        discover_added_reload_fail: '节点「{name}」(#{id}) 已添加，但刷新节点列表失败，请重试刷新后再选择',
+        discover_added_reload_missing: '节点「{name}」(#{id}) 已添加，但当前列表中未找到该节点，请手动刷新后选择',
         toast_discover_added: '已一键添加本机代理节点「{name}」(#{id})',
         toast_discover_fail: '扫描本机代理端口失败',
         rule_preset_applied: '已填充模板「{name}」，可直接保存或按需微调',
@@ -3970,6 +3972,8 @@
         discover_filled_node: 'Filled {name} ({protocol} · {addr}) — review and save',
         discover_selected_node: 'Selected node #{id} {name}',
         discover_added_and_selected: 'Added and selected local proxy #{id} {name}',
+        discover_added_reload_fail: 'Added node "{name}" (#{id}), but reloading the node list failed; refresh before selecting it',
+        discover_added_reload_missing: 'Added node "{name}" (#{id}), but it was not found in the refreshed list; refresh and select it manually',
         toast_discover_added: 'Added local proxy node "{name}" (#{id})',
         toast_discover_fail: 'Failed to scan local proxy ports',
         rule_preset_applied: 'Applied preset "{name}" — review and save or customize',
@@ -4553,6 +4557,7 @@
         if (wasStopping) {
           state.coreStopping = false;
           renderAutostartCard();
+          renderAllDiscoverViews();
         }
         if (wasOffline || wasStopping) {
           void loadAutostart();
@@ -4560,6 +4565,7 @@
       } else {
         pill.classList.add('offline');
         txt.textContent = t('health_offline');
+        resetDiscoverState();
       }
     }
 
@@ -4968,6 +4974,7 @@
     async function elevateTransparentProxy() {
       if (state.tpBusy || state.tpElevating) return;
       state.tpElevating = true;
+      resetDiscoverState();
       renderTransparentCard(state.system.transparent);
       renderAutostartCard();
       showToast(t('toast_tp_elevating'), 'info');
@@ -5021,6 +5028,7 @@
         state.tpElevating = false;
         renderTransparentCard(state.system.transparent);
         renderAutostartCard();
+        renderAllDiscoverViews();
       }
     }
 
@@ -5254,6 +5262,7 @@
           state.coreStopPending = true;
           state.pollSeq += 1;
           state.pendingForcedPoll = false;
+          resetDiscoverState();
           renderAutostartCard();
           try {
             const res = await fetchWithTimeout('/api/system/shutdown', {
@@ -5272,12 +5281,14 @@
               state.coreStopPending = false;
               state.coreStopping = false;
               renderAutostartCard();
+              renderAllDiscoverViews();
               showToast(data.error || t('toast_core_stop_fail'), 'error');
             }
           } catch (e) {
             state.coreStopPending = false;
             state.coreStopping = false;
             renderAutostartCard();
+            renderAllDiscoverViews();
             showToast(t('toast_req_fail', { error: netErrText(e) }), 'error');
           }
         }
@@ -5561,7 +5572,7 @@
       try {
         const res = await fetchWithTimeout('/api/nodes');
         const data = await res.json().catch(() => null);
-        if (mySeq !== state.nodesSeq) return;
+        if (mySeq !== state.nodesSeq) return false;
         if (res.ok && Array.isArray(data)) {
           state.nodes = data;
           document.getElementById('nav-count-nodes').textContent = state.nodes.length;
@@ -5576,13 +5587,15 @@
             const currentId = parseInt(ruleNodeEl.value, 10);
             onRuleActionChange(Number.isFinite(currentId) ? currentId : null);
           }
+          return true;
         } else if (!res.ok) {
           showToast((data && data.error) || t('toast_load_nodes_fail'), 'error');
         }
       } catch (e) {
-        if (mySeq !== state.nodesSeq) return;
+        if (mySeq !== state.nodesSeq) return false;
         showToast(t('toast_load_nodes_fail'), 'error');
       }
+      return false;
     }
 
     function formatHostPort(host, port) {
@@ -5820,17 +5833,36 @@
     /* Local Proxy Discovery */
     const DISCOVER_CACHE_TTL_MS = 15000;
 
+    function isCoreLifecycleBlocked() {
+      return Boolean(state.coreStopping || state.coreStopPending || state.tpElevating);
+    }
+
+    function resetDiscoverState() {
+      state.discoverSeq += 1;
+      state.discoveredProxies = [];
+      state.discoverScannedCandidates = 0;
+      state.discoverElapsedMs = 0;
+      state.discoverWarning = null;
+      state.discoverError = null;
+      state.discoverFetchedAt = 0;
+      state.discoverLoading = false;
+      state.addingDiscoveredPorts = {};
+      state.nodeModalDiscoverFeedback = null;
+      state.ruleModalDiscoverFeedback = null;
+      renderAllDiscoverViews();
+    }
+
     function normalizeLoopbackPort(addr) {
       const s = String(addr || '').trim();
       const m6 = s.match(/^\[([^\]]+)\]:(\d+)$/);
       if (m6) {
         const h = m6[1].toLowerCase();
-        if (h === '::1' || h === '0:0:0:0:0:0:0:1') return Number(m6[2]);
+        if (h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '::ffff:127.0.0.1') return Number(m6[2]);
         return null;
       }
       const idx = s.lastIndexOf(':');
       if (idx <= 0 || s.indexOf(':') !== idx) return null;
-      const host = s.slice(0, idx).toLowerCase();
+      const host = s.slice(0, idx).toLowerCase().replace(/\.$/, '');
       const port = Number(s.slice(idx + 1));
       if (!Number.isInteger(port)) return null;
       if (host === '127.0.0.1' || host === 'localhost') return port;
@@ -5845,6 +5877,7 @@
 
     function syncDiscoverScanButtons() {
       const busy = Boolean(state.discoverLoading);
+      const blocked = isCoreLifecycleBlocked();
       const mappings = [
         ['btn-scan-proxies', 'btn_scan_proxies'],
         ['btn-rescan-proxies', 'btn_rescan'],
@@ -5854,7 +5887,7 @@
       mappings.forEach(([id, idleKey]) => {
         const btn = document.getElementById(id);
         if (!btn) return;
-        btn.disabled = busy;
+        btn.disabled = busy || blocked;
         btn.textContent = busy ? t('btn_scanning_proxies') : t(idleKey);
       });
     }
@@ -5944,13 +5977,14 @@
       listEl.innerHTML = state.discoveredProxies.map(p => {
         const existing = findExistingNodeForDiscovered(p);
         const busy = Boolean(state.addingDiscoveredPorts[p.port]);
+        const blocked = isCoreLifecycleBlocked();
         let actionBtn = '';
         if (existing) {
-          actionBtn = `<button type="button" class="btn btn-sm" onclick="openEditNodeModal(${existing.id})">${escapeHtml(t('btn_edit'))} #${existing.id}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm" onclick="openEditNodeModal(${existing.id})" ${blocked ? 'disabled' : ''}>${escapeHtml(t('btn_edit'))} #${existing.id}</button>`;
         } else if (p.auth_required) {
-          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port})">${escapeHtml(t('discover_btn_fill_auth'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port})" ${blocked ? 'disabled' : ''}>${escapeHtml(t('discover_btn_fill_auth'))}</button>`;
         } else {
-          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port})" ${busy ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_quick_add'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port})" ${(busy || blocked) ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_quick_add'))}</button>`;
         }
         return `
           <div class="discover-row">
@@ -6027,6 +6061,7 @@
         const existing = findExistingNodeForDiscovered(p);
         const isSelected = Boolean(existing && Number.isFinite(selectedNodeId) && existing.id === selectedNodeId);
         const busy = Boolean(state.addingDiscoveredPorts[p.port]);
+        const blocked = isCoreLifecycleBlocked();
         let actionBtn = '';
         if (existing) {
           if (isSelected) {
@@ -6035,9 +6070,9 @@
             actionBtn = `<button type="button" class="btn btn-sm" onclick="selectRuleNodeById(${existing.id})">${escapeHtml(t('discover_btn_use_node', { id: existing.id }))}</button>`;
           }
         } else if (p.auth_required) {
-          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port}, { fromRuleModal: true })">${escapeHtml(t('discover_btn_config_auth'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port}, { fromRuleModal: true })" ${blocked ? 'disabled' : ''}>${escapeHtml(t('discover_btn_config_auth'))}</button>`;
         } else {
-          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port}, { selectInRule: true })" ${busy ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_add_select'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port}, { selectInRule: true })" ${(busy || blocked) ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_add_select'))}</button>`;
         }
         return `
           <div class="inline-discover-item${isSelected ? ' selected' : ''}">
@@ -6065,6 +6100,10 @@
       if (openPanel) {
         state.discoverPanelOpen = true;
       }
+      if (isCoreLifecycleBlocked()) {
+        renderAllDiscoverViews();
+        return;
+      }
       if (!force && state.discoverFetchedAt > 0 && (Date.now() - state.discoverFetchedAt) <= DISCOVER_CACHE_TTL_MS && !state.discoverError) {
         renderAllDiscoverViews();
         return;
@@ -6084,7 +6123,7 @@
       try {
         const res = await fetchWithTimeout('/api/nodes/discover', {}, 8000);
         const data = await res.json().catch(() => null);
-        if (mySeq !== state.discoverSeq) return;
+        if (mySeq !== state.discoverSeq || isCoreLifecycleBlocked()) return;
         if (res.ok && data && Array.isArray(data.proxies)) {
           state.discoveredProxies = data.proxies;
           state.discoverScannedCandidates = Number(data.scanned_candidates) || 0;
@@ -6152,11 +6191,13 @@
     }
 
     async function quickAddDiscoveredProxy(port, { selectInRule = false } = {}) {
+      if (isCoreLifecycleBlocked()) return;
       const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
       if (!p) return;
       const existing = findExistingNodeForDiscovered(p);
       if (existing) {
-        if (selectInRule) selectRuleNodeById(existing.id);
+        const ruleDlg = document.getElementById('modal-rule');
+        if (selectInRule && ruleDlg && ruleDlg.open) selectRuleNodeById(existing.id);
         return;
       }
       if (p.auth_required) {
@@ -6179,27 +6220,40 @@
           })
         });
         const data = await res.json().catch(() => ({}));
+        const ruleDlg = document.getElementById('modal-rule');
+        const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
         if (res.ok) {
           const createdId = Number(data.id);
-          await loadNodes();
-          if (selectInRule && Number.isFinite(createdId)) {
-            document.getElementById('rule-action').value = 'Proxy';
-            onRuleActionChange(createdId);
-            clearRuleFieldErrors();
-            state.ruleModalDiscoverFeedback = {
-              key: 'discover_added_and_selected',
-              params: {
-                id: createdId,
-                name: p.suggested_name
-              }
-            };
-            renderRuleProxyRecommendations();
+          const reloaded = await loadNodes();
+          const ruleOpenAfterLoad = Boolean(selectInRule && ruleDlg && ruleDlg.open);
+          const hasCreatedNode = Number.isFinite(createdId) && state.nodes.some(n => n.id === createdId);
+          if (ruleOpenAfterLoad) {
+            if (hasCreatedNode) {
+              document.getElementById('rule-action').value = 'Proxy';
+              onRuleActionChange(createdId);
+              clearRuleFieldErrors();
+              state.ruleModalDiscoverFeedback = {
+                key: 'discover_added_and_selected',
+                params: {
+                  id: createdId,
+                  name: p.suggested_name
+                }
+              };
+              renderRuleProxyRecommendations();
+            } else {
+              setInlineModalError(
+                'rule-form-error',
+                reloaded
+                  ? t('discover_added_reload_missing', { id: createdId, name: p.suggested_name })
+                  : t('discover_added_reload_fail', { id: createdId, name: p.suggested_name })
+              );
+            }
           } else {
             showToast(t('toast_discover_added', { name: p.suggested_name, id: createdId }));
           }
         } else {
           const msg = data.error || t('toast_node_add_fail');
-          if (selectInRule) {
+          if (ruleStillOpen) {
             setInlineModalError('rule-form-error', msg);
           } else {
             showToast(msg, 'error');
@@ -6207,7 +6261,8 @@
         }
       } catch (e) {
         const msg = t('toast_req_fail', { error: netErrText(e) });
-        if (selectInRule) {
+        const ruleDlg = document.getElementById('modal-rule');
+        if (selectInRule && ruleDlg && ruleDlg.open) {
           setInlineModalError('rule-form-error', msg);
         } else {
           showToast(msg, 'error');
@@ -6385,10 +6440,11 @@
           const selectInRule = Boolean(state.selectNewNodeInRule);
           const createdId = Number(data.id);
           await closeModal('modal-node');
-          await loadNodes();
-          if (selectInRule && Number.isFinite(createdId)) {
-            const ruleDlg = document.getElementById('modal-rule');
-            if (ruleDlg && ruleDlg.open) {
+          const reloaded = await loadNodes();
+          const ruleDlg = document.getElementById('modal-rule');
+          const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
+          if (ruleStillOpen && Number.isFinite(createdId)) {
+            if (state.nodes.some(n => n.id === createdId)) {
               document.getElementById('rule-action').value = 'Proxy';
               onRuleActionChange(createdId);
               clearRuleFieldErrors();
@@ -6397,6 +6453,13 @@
                 params: { id: createdId, name }
               };
               renderRuleProxyRecommendations();
+            } else {
+              setInlineModalError(
+                'rule-form-error',
+                reloaded
+                  ? t('discover_added_reload_missing', { id: createdId, name })
+                  : t('discover_added_reload_fail', { id: createdId, name })
+              );
             }
           } else {
             showToast(t('toast_node_saved', { name }));
@@ -6670,7 +6733,7 @@
         labelKey: 'preset_github_dev_label',
         nameKey: 'preset_github_dev_name',
         apps: '',
-        targets: '*.github.com; github.com; *.githubusercontent.com; *.npmjs.org; crates.io; pypi.org',
+        targets: '*.github.com; github.com; *.githubusercontent.com; *.npmjs.org; crates.io; *.crates.io; pypi.org; files.pythonhosted.org',
         ports: '80; 443',
         action: 'Proxy'
       },
@@ -6688,7 +6751,7 @@
         labelKey: 'preset_lan_direct_label',
         nameKey: 'preset_lan_direct_name',
         apps: '',
-        targets: 'localhost; 127.0.0.0/8; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16',
+        targets: 'localhost; 127.0.0.0/8; ::1; 10.0.0.0/8; 172.16.0.0/12; 192.168.0.0/16; 169.254.0.0/16; fc00::/7; fe80::/10',
         ports: '',
         action: 'Direct'
       }
@@ -7142,7 +7205,13 @@
     }
 
     async function refreshAll() {
-      await Promise.all([loadNodes(), loadRules(), loadAutostart(), pollRealtime({ force: true, recordHistory: false })]);
+      const keepPanelOpen = Boolean(state.discoverPanelOpen);
+      resetDiscoverState();
+      const tasks = [loadNodes(), loadRules(), loadAutostart(), pollRealtime({ force: true, recordHistory: false })];
+      if (keepPanelOpen && !isCoreLifecycleBlocked()) {
+        tasks.push(scanLocalProxies({ openPanel: true, force: true, silent: true }));
+      }
+      await Promise.all(tasks);
     }
 
     (async function bootstrap() {
