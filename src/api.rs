@@ -40,6 +40,7 @@ const CONFIG_PERSIST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_API_CONCURRENCY: usize = 128;
 const MAX_MUTATION_CONCURRENCY: usize = 16;
 const MAX_PING_CONCURRENCY: usize = 16;
+const MAX_SCAN_CONCURRENCY: usize = 2;
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 /// API 服务器生命周期原子状态机：`Idle` -> `Elevating`（UAC 提权中，取消可回退至 `Idle`）或 `ShuttingDown`（单向停机）
 pub(crate) const LIFECYCLE_IDLE: u8 = 0;
@@ -79,6 +80,7 @@ pub struct ApiServer {
     pub shutdown_tx: Option<watch::Sender<bool>>,
     conn_limit: Arc<Semaphore>,
     ping_semaphore: Arc<Semaphore>,
+    scan_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
     autostart_lock: Arc<Mutex<()>>,
@@ -110,6 +112,7 @@ impl ApiServer {
             shutdown_tx: None,
             conn_limit: Arc::new(Semaphore::new(MAX_API_CONCURRENCY)),
             ping_semaphore: Arc::new(Semaphore::new(MAX_PING_CONCURRENCY)),
+            scan_semaphore: Arc::new(Semaphore::new(MAX_SCAN_CONCURRENCY)),
             mutation_semaphore: Arc::new(Semaphore::new(MAX_MUTATION_CONCURRENCY)),
             mutation_lock: Arc::new(Mutex::new(())),
             autostart_lock: Arc::new(Mutex::new(())),
@@ -259,6 +262,7 @@ impl ApiServer {
             let transparent_manager = self.transparent_manager.clone();
             let shutdown_tx = self.shutdown_tx.clone();
             let ping_semaphore = Arc::clone(&self.ping_semaphore);
+            let scan_semaphore = Arc::clone(&self.scan_semaphore);
             let mutation_semaphore = Arc::clone(&self.mutation_semaphore);
             let mutation_lock = Arc::clone(&self.mutation_lock);
             let autostart_lock = Arc::clone(&self.autostart_lock);
@@ -289,6 +293,7 @@ impl ApiServer {
                     transparent_manager,
                     shutdown_tx,
                     ping_semaphore,
+                    scan_semaphore,
                     mutation_semaphore,
                     mutation_lock,
                     autostart_lock,
@@ -1255,6 +1260,7 @@ mod tests {
                 None,
                 Some(ctrl_c_tx),
                 ping_sem,
+                Arc::new(Semaphore::new(2)),
                 mut_sem,
                 mut_lock,
                 as_lock,
@@ -1717,6 +1723,7 @@ mod tests {
             ("GET", "/api/autostart/status", None),
             ("GET", "/api/transparent/status", None),
             ("GET", "/api/nodes", None),
+            ("GET", "/api/nodes/discover", None),
             ("GET", "/api/rules", None),
             ("POST", "/api/nodes/ping", Some(r#"{"id":101}"#)),
             (
@@ -1776,6 +1783,7 @@ mod tests {
                         None,
                         Some(tx_clone),
                         Arc::new(Semaphore::new(4)),
+                        Arc::new(Semaphore::new(2)),
                         Arc::new(Semaphore::new(4)),
                         Arc::new(Mutex::new(())),
                         Arc::new(Mutex::new(())),
@@ -1870,6 +1878,7 @@ mod tests {
                         None,
                         Some(tx_clone),
                         Arc::new(Semaphore::new(4)),
+                        Arc::new(Semaphore::new(2)),
                         Arc::new(Semaphore::new(4)),
                         mut_lock,
                         as_lock,

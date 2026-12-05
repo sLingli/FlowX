@@ -5,6 +5,7 @@ use tokio::sync::Semaphore;
 
 use crate::api::http::parse_query_param;
 use crate::api::{JSON_CONTENT_TYPE, control_error_to_http, serde_json_to_string};
+use crate::control::discover::discover_local_proxies;
 use crate::control::node::{
     add_node, delete_node, list_nodes, patch_node, ping_address_with_context, update_node,
 };
@@ -21,6 +22,18 @@ pub(super) fn handle_list_nodes(
 ) -> (&'static str, &'static str, String) {
     let list = list_nodes(proxy_nodes);
     ("200 OK", JSON_CONTENT_TYPE, serde_json_to_string(&list))
+}
+
+pub(super) async fn handle_discover_nodes(
+    proxy_nodes: &RwLock<HashMap<u32, ProxyNodeEntry>>,
+    self_ports: &[u16],
+    scan_semaphore: &Semaphore,
+    locale: Locale,
+) -> (&'static str, &'static str, String) {
+    match discover_local_proxies(proxy_nodes, self_ports, Some(scan_semaphore), locale).await {
+        Ok(res) => ("200 OK", JSON_CONTENT_TYPE, serde_json_to_string(&res)),
+        Err(err) => control_error_to_http(err, locale),
+    }
 }
 
 pub(super) fn handle_post_node(

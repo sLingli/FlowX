@@ -45,6 +45,7 @@ pub(super) async fn handle_api_request(
     transparent_manager: Option<Arc<TransparentManager>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     ping_semaphore: Arc<Semaphore>,
+    scan_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
     autostart_lock: Arc<Mutex<()>>,
@@ -66,6 +67,7 @@ pub(super) async fn handle_api_request(
         transparent_manager,
         shutdown_tx,
         ping_semaphore,
+        scan_semaphore,
         mutation_semaphore,
         mutation_lock,
         autostart_lock,
@@ -94,6 +96,7 @@ pub(super) async fn handle_api_request_with_lock_wait_notify(
     transparent_manager: Option<Arc<TransparentManager>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     ping_semaphore: Arc<Semaphore>,
+    scan_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
     autostart_lock: Arc<Mutex<()>>,
@@ -116,6 +119,7 @@ pub(super) async fn handle_api_request_with_lock_wait_notify(
         transparent_manager,
         shutdown_tx,
         ping_semaphore,
+        scan_semaphore,
         mutation_semaphore,
         mutation_lock,
         autostart_lock,
@@ -142,6 +146,7 @@ async fn handle_api_request_impl(
     transparent_manager: Option<Arc<TransparentManager>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     ping_semaphore: Arc<Semaphore>,
+    scan_semaphore: Arc<Semaphore>,
     mutation_semaphore: Arc<Semaphore>,
     mutation_lock: Arc<Mutex<()>>,
     autostart_lock: Arc<Mutex<()>>,
@@ -744,6 +749,9 @@ async fn handle_api_request_impl(
             system::handle_kill_connection(&monitor, query, req_body, locale)
         }
         ("GET", "/api/nodes") => nodes::handle_list_nodes(&proxy_nodes),
+        ("GET", "/api/nodes/discover") => {
+            nodes::handle_discover_nodes(&proxy_nodes, &self_ports, &scan_semaphore, locale).await
+        }
         ("POST", "/api/nodes") => nodes::handle_post_node(
             req_body,
             &proxy_nodes,
