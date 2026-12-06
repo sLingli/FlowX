@@ -547,7 +547,54 @@ enum ProtocolProbeHit {
     Confirmed { auth_required: bool },
 }
 
-async fn probe_socks5(addr: SocketAddr) -> ProtocolProbeHit {
+async fn read_socks5_connect_reply(stream: &mut TcpStream) -> Option<u8> {
+    let mut head = [0u8; 4];
+    tokio::time::timeout(PROBE_IO_TIMEOUT, stream.read_exact(&mut head))
+        .await
+        .ok()?
+        .ok()?;
+    if head[0] != 0x05 || head[2] != 0x00 {
+        return None;
+    }
+    let tail_len = match head[3] {
+        0x01 => 4 + 2,  // IPv4 + port
+        0x04 => 16 + 2, // IPv6 + port
+        0x03 => {
+            let mut len_b = [0u8; 1];
+            tokio::time::timeout(PROBE_IO_TIMEOUT, stream.read_exact(&mut len_b))
+                .await
+                .ok()?
+                .ok()?;
+            usize::from(len_b[0]) + 2
+        }
+        _ => return None,
+    };
+    let mut tail = vec![0u8; tail_len];
+    tokio::time::timeout(PROBE_IO_TIMEOUT, stream.read_exact(&mut tail))
+        .await
+        .ok()?
+        .ok()?;
+    Some(head[1])
+}
+
+async fn verify_sentinel_echo(stream: &mut TcpStream, challenge: [u8; 8], ack: [u8; 8]) -> bool {
+    if !matches!(
+        tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&challenge)).await,
+        Ok(Ok(()))
+    ) {
+        return false;
+    }
+    let mut resp = [0u8; 8];
+    tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.read_exact(&mut resp))
+        .await
+        .is_ok_and(|r| r.is_ok())
+        && resp == ack
+}
+
+async fn probe_socks5(
+    addr: SocketAddr,
+    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
+) -> ProtocolProbeHit {
     let Ok(Ok(mut stream)) =
         tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
     else {
@@ -584,9 +631,33 @@ async fn probe_socks5(addr: SocketAddr) -> ProtocolProbeHit {
         return ProtocolProbeHit::None;
     }
     match buf[1] {
-        0x00 => ProtocolProbeHit::Confirmed {
-            auth_required: false,
-        },
+        0x00 => {
+            // 免认证 SOCKS5 必须进一步通过 CONNECT 127.0.0.1:<sentinel_port> 哨兵口令回显验证，
+            // 既能排除仅响应 2 字节握手的伪端口，又能触发 FlowX `is_self_target` 拦截回连环路。
+            let Some((sentinel_port, challenge, ack)) = sentinel else {
+                return ProtocolProbeHit::None;
+            };
+            let [p_hi, p_lo] = sentinel_port.to_be_bytes();
+            let connect_req = [0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p_hi, p_lo];
+            if !matches!(
+                tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&connect_req)).await,
+                Ok(Ok(()))
+            ) {
+                return ProtocolProbeHit::None;
+            }
+            match read_socks5_connect_reply(&mut stream).await {
+                Some(0x00) => {
+                    if verify_sentinel_echo(&mut stream, challenge, ack).await {
+                        ProtocolProbeHit::Confirmed {
+                            auth_required: false,
+                        }
+                    } else {
+                        ProtocolProbeHit::None
+                    }
+                }
+                _ => ProtocolProbeHit::None,
+            }
+        }
         0x02 => ProtocolProbeHit::Confirmed {
             auth_required: true,
         },
@@ -777,30 +848,17 @@ async fn probe_socks4(
     ) {
         return ProtocolProbeHit::None;
     }
-    if reply[0] != 0x00 || !matches!(reply[1], 0x5A..=0x5D) {
+    if reply[0] != 0x00 || reply[1] != 0x5A {
+        // 严格要求 SOCKS4 成功建立隧道（0x5A）并完成哨兵挑战回显；
+        // 拒绝 0x5B（含 FlowX `is_self_target` 自环拒连）及 0x5C/0x5D，杜绝回环链路或拒连端口假阳性。
         return ProtocolProbeHit::None;
     }
-    if reply[1] == 0x5A {
-        if !matches!(
-            tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&challenge)).await,
-            Ok(Ok(()))
-        ) {
-            return ProtocolProbeHit::None;
+    if verify_sentinel_echo(&mut stream, challenge, ack).await {
+        ProtocolProbeHit::Confirmed {
+            auth_required: false,
         }
-        let mut resp = [0u8; 8];
-        if tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.read_exact(&mut resp))
-            .await
-            .is_ok_and(|r| r.is_ok())
-            && resp == ack
-        {
-            return ProtocolProbeHit::Confirmed {
-                auth_required: false,
-            };
-        }
-        return ProtocolProbeHit::None;
-    }
-    ProtocolProbeHit::Confirmed {
-        auth_required: reply[1] != 0x5B,
+    } else {
+        ProtocolProbeHit::None
     }
 }
 
@@ -828,7 +886,10 @@ async fn probe_single_candidate(
     let started = Instant::now();
     for &addr in &candidate.probe_addrs {
         // 并发探测 SOCKS5 与 HTTP CONNECT（同时兼容 Mixed 端口，单次往返 <5ms）
-        let (s5, http) = tokio::join!(probe_socks5(addr), probe_http_connect(addr, sentinel));
+        let (s5, http) = tokio::join!(
+            probe_socks5(addr, sentinel),
+            probe_http_connect(addr, sentinel)
+        );
 
         let mut supported = Vec::new();
         let mut s5_auth: Option<bool> = None;
@@ -1042,6 +1103,41 @@ mod tests {
     use crate::outbound::chain::ProxyNode;
     use crate::outbound::socks5::Socks5Client;
 
+    async fn relay_mock_socks5_connect(s: &mut TcpStream) {
+        let mut req_head = [0u8; 4];
+        if s.read_exact(&mut req_head).await.is_err()
+            || req_head[0] != 0x05
+            || req_head[1] != 0x01
+            || req_head[3] != 0x01
+        {
+            let _ = s
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return;
+        }
+        let mut dst = [0u8; 6];
+        if s.read_exact(&mut dst).await.is_err() {
+            return;
+        }
+        let ip = Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]);
+        let port = u16::from_be_bytes([dst[4], dst[5]]);
+        match TcpStream::connect(SocketAddr::new(IpAddr::V4(ip), port)).await {
+            Ok(mut up) => {
+                if s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::io::copy_bidirectional(s, &mut up).await;
+                }
+            }
+            Err(_) => {
+                let _ = s
+                    .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+            }
+        }
+    }
+
     async fn spawn_mock_socks5(auth_method: u8) -> (SocketAddr, tokio::task::AbortHandle) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1051,8 +1147,11 @@ mod tests {
                     let mut hdr = [0u8; 2];
                     if s.read_exact(&mut hdr).await.is_ok() && hdr[0] == 0x05 {
                         let mut methods = vec![0u8; hdr[1] as usize];
-                        if s.read_exact(&mut methods).await.is_ok() {
-                            let _ = s.write_all(&[0x05, auth_method]).await;
+                        if s.read_exact(&mut methods).await.is_ok()
+                            && s.write_all(&[0x05, auth_method]).await.is_ok()
+                            && auth_method == 0x00
+                        {
+                            relay_mock_socks5_connect(&mut s).await;
                         }
                     }
                 });
@@ -1135,8 +1234,10 @@ mod tests {
                         let mut n_m = [0u8; 1];
                         if s.read_exact(&mut n_m).await.is_ok() {
                             let mut methods = vec![0u8; n_m[0] as usize];
-                            if s.read_exact(&mut methods).await.is_ok() {
-                                let _ = s.write_all(&[0x05, 0x00]).await;
+                            if s.read_exact(&mut methods).await.is_ok()
+                                && s.write_all(&[0x05, 0x00]).await.is_ok()
+                            {
+                                relay_mock_socks5_connect(&mut s).await;
                             }
                         }
                     } else if first[0] == b'C' {
@@ -1405,7 +1506,8 @@ mod tests {
             let disp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let disp_addr = disp_listener.local_addr().unwrap();
 
-            // Spawn upstream-looping mock HTTP proxy that chains CONNECT requests into `disp_addr`
+            // Spawn upstream-looping mock mixed forwarder that chains ALL protocols (HTTP CONNECT, SOCKS5, SOCKS4)
+            // straight into FlowX inbound `disp_addr`
             let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let proxy_addr = proxy_listener.local_addr().unwrap();
             let proxy_hits = Arc::new(AtomicUsize::new(0));
@@ -1418,27 +1520,9 @@ mod tests {
                     let hits = Arc::clone(&proxy_hits_srv);
                     tokio::spawn(async move {
                         hits.fetch_add(1, Ordering::Relaxed);
-                        let mut buf = [0u8; 1024];
-                        let Ok(n) = client.read(&mut buf).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let Some(first) = req.lines().next() else {
-                            return;
-                        };
-                        if !first.starts_with("CONNECT ") {
-                            return;
-                        }
-                        // Forward raw CONNECT request straight to FlowX inbound
                         let Ok(mut upstream) = TcpStream::connect(disp_addr).await else {
                             return;
                         };
-                        if upstream.write_all(&buf[..n]).await.is_err() {
-                            return;
-                        }
                         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                     });
                 }
@@ -1652,6 +1736,31 @@ mod tests {
         })
         .await;
 
+        // 5b. Handshake-only SOCKS5 stub (replies [0x05, 0x00] then refuses/closes CONNECT) MUST be rejected
+        let (addr_s5_stub, t_s5_stub) = spawn_mock_server(|mut s| async move {
+            let mut hdr = [0u8; 4];
+            if s.read_exact(&mut hdr).await.is_ok() && hdr[0] == 0x05 {
+                let _ = s.write_all(&[0x05, 0x00]).await;
+                let mut req = [0u8; 10];
+                if s.read_exact(&mut req).await.is_ok() {
+                    // Reply 0x02 (ruleset rejected) — must be rejected
+                    let _ = s
+                        .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                }
+            }
+        })
+        .await;
+
+        // 5c. SOCKS4 returning 0x00 0x5B (generic/self-loop reject) MUST be rejected
+        let (addr_s4_reject, t_s4_reject) = spawn_mock_server(|mut s| async move {
+            let mut req = [0u8; 9];
+            if s.read_exact(&mut req).await.is_ok() && req[0] == 0x04 {
+                let _ = s.write_all(&[0x00, 0x5B, 0, 0, 0, 0, 0, 0]).await;
+            }
+        })
+        .await;
+
         let mut probe_cands = vec![
             ScanCandidate {
                 port: addr_via_403.port(),
@@ -1693,6 +1802,22 @@ mod tests {
                 app_hint: None,
                 source: CandidateSource::CommonPort,
             },
+            ScanCandidate {
+                port: addr_s5_stub.port(),
+                probe_addrs: vec![addr_s5_stub],
+                pid: Some(17),
+                process_name: None,
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            },
+            ScanCandidate {
+                port: addr_s4_reject.port(),
+                probe_addrs: vec![addr_s4_reject],
+                pid: Some(18),
+                process_name: None,
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            },
         ];
 
         // 6. IPv6-only `[::1]` SOCKS5 proxy discovery + loopback existing-node match (when host supports IPv6 loopback)
@@ -1706,8 +1831,11 @@ mod tests {
                         };
                         tokio::spawn(async move {
                             let mut hdr = [0u8; 4];
-                            if s.read_exact(&mut hdr).await.is_ok() && hdr[0] == 0x05 {
-                                let _ = s.write_all(&[0x05, 0x00]).await;
+                            if s.read_exact(&mut hdr).await.is_ok()
+                                && hdr[0] == 0x05
+                                && s.write_all(&[0x05, 0x00]).await.is_ok()
+                            {
+                                relay_mock_socks5_connect(&mut s).await;
                             }
                         });
                     }
@@ -1762,6 +1890,14 @@ mod tests {
             !by_port.contains_key(&addr_s4_fake.port()),
             "SOCKS4 without sentinel ack echo must be rejected"
         );
+        assert!(
+            !by_port.contains_key(&addr_s5_stub.port()),
+            "SOCKS5 handshake-only / CONNECT-refused stub must be rejected"
+        );
+        assert!(
+            !by_port.contains_key(&addr_s4_reject.port()),
+            "SOCKS4 0x5B rejection must not be confirmed as a working proxy"
+        );
         let squid = by_port
             .get(&addr_squid_403.port())
             .expect("Squid 403 + X-Squid-Error should be recognized as HTTP proxy");
@@ -1780,7 +1916,15 @@ mod tests {
             t_v6.abort();
         }
 
-        for t in [t_via_403, t_via_502, t_squid_403, t_s5_ff, t_s4_fake] {
+        for t in [
+            t_via_403,
+            t_via_502,
+            t_squid_403,
+            t_s5_ff,
+            t_s4_fake,
+            t_s5_stub,
+            t_s4_reject,
+        ] {
             t.abort();
         }
     }
