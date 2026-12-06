@@ -21,7 +21,9 @@ const MAX_PROBE_PARALLELISM: usize = 16;
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const PROBE_IO_TIMEOUT: Duration = Duration::from_millis(300);
 const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
-const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(200);
+/// 哨兵挑战回显超时：v2rayN/Xray/sing-box/Mihomo 默认开启入站协议嗅探，
+/// 对非 TLS/HTTP 载荷会等待 ~200ms 嗅探窗口后才转发，因此留出 450ms 裕量避免误超时。
+const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(450);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1761,6 +1763,42 @@ mod tests {
         })
         .await;
 
+        // 5d. Real-world Xray/v2rayN/sing-box proxy with ~220ms inbound sniffing delay before forwarding challenge MUST succeed
+        let (addr_s5_sniff_delay, t_s5_sniff_delay) = spawn_mock_server(|mut s| async move {
+            let mut hdr = [0u8; 4];
+            if s.read_exact(&mut hdr).await.is_ok()
+                && hdr[0] == 0x05
+                && s.write_all(&[0x05, 0x00]).await.is_ok()
+            {
+                let mut req = [0u8; 10];
+                if s.read_exact(&mut req).await.is_ok()
+                    && req[0] == 0x05
+                    && req[1] == 0x01
+                    && req[3] == 0x01
+                {
+                    let ip = Ipv4Addr::new(req[4], req[5], req[6], req[7]);
+                    let port = u16::from_be_bytes([req[8], req[9]]);
+                    if s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await
+                        .is_ok()
+                    {
+                        let mut challenge = [0u8; 8];
+                        if s.read_exact(&mut challenge).await.is_ok() {
+                            // 模拟 Xray/sing-box 默认 200ms 入站嗅探缓冲延迟后再转发至本地哨兵
+                            tokio::time::sleep(Duration::from_millis(220)).await;
+                            if let Ok(mut up) =
+                                TcpStream::connect(SocketAddr::new(IpAddr::V4(ip), port)).await
+                            {
+                                let _ = up.write_all(&challenge).await;
+                                let _ = tokio::io::copy_bidirectional(&mut s, &mut up).await;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+
         let mut probe_cands = vec![
             ScanCandidate {
                 port: addr_via_403.port(),
@@ -1817,6 +1855,14 @@ mod tests {
                 process_name: None,
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+            },
+            ScanCandidate {
+                port: addr_s5_sniff_delay.port(),
+                probe_addrs: vec![addr_s5_sniff_delay],
+                pid: Some(19),
+                process_name: Some("xray.exe".to_string()),
+                app_hint: Some("Xray".to_string()),
+                source: CandidateSource::Both,
             },
         ];
 
@@ -1904,6 +1950,12 @@ mod tests {
         assert_eq!(squid.protocol, "HTTP");
         assert!(!squid.auth_required);
 
+        let xray_delayed = by_port.get(&addr_s5_sniff_delay.port()).expect(
+            "SOCKS5 proxy with 220ms inbound sniffing delay must pass sentinel verification",
+        );
+        assert_eq!(xray_delayed.protocol, "SOCKS5");
+        assert!(!xray_delayed.auth_required);
+
         if let Some((v6_addr, t_v6)) = v6_mock {
             let v6 = by_port
                 .get(&v6_addr.port())
@@ -1924,6 +1976,7 @@ mod tests {
             t_s4_fake,
             t_s5_stub,
             t_s4_reject,
+            t_s5_sniff_delay,
         ] {
             t.abort();
         }
