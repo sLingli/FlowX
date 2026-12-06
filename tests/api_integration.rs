@@ -2319,6 +2319,168 @@ async fn test_api_autostart_endpoints_security_and_graceful_shutdown() {
     let _ = tokio::time::timeout(Duration::from_secs(2), srv2_task).await;
 }
 
+/// 供 `test_api_discover_nodes_endpoint_security_and_schema` 通过子进程方式派生的独立 PID 本地 SOCKS5 模拟服务。
+/// 常规 `cargo test` 下未设置 `FLOWX_TEST_MOCK_SOCKS5_PORT` 时立即无副作用返回。
+#[tokio::test]
+async fn test_helper_mock_socks5_child() {
+    use std::io::Write;
+    let Ok(port_str) = std::env::var("FLOWX_TEST_MOCK_SOCKS5_PORT") else {
+        return;
+    };
+    let Ok(port) = port_str.trim().parse::<u16>() else {
+        return;
+    };
+    let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            println!("MOCK_SOCKS5_BIND_ERR:{e}");
+            let _ = std::io::stdout().flush();
+            return;
+        }
+    };
+    println!("MOCK_SOCKS5_READY:{port}");
+    let _ = std::io::stdout().flush();
+
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = [0u8; 16];
+        while std::io::stdin().read(&mut buf).is_ok_and(|n| n > 0) {}
+        let _ = stop_tx.send(());
+    });
+
+    let deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            _ = &mut stop_rx => break,
+            res = listener.accept() => {
+                let Ok((mut client, _)) = res else { break; };
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 2];
+                    if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; hdr[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    let mut req_head = [0u8; 4];
+                    if client.read_exact(&mut req_head).await.is_err()
+                        || req_head[0] != 0x05
+                        || req_head[1] != 0x01
+                        || req_head[3] != 0x01
+                    {
+                        let _ = client.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                        return;
+                    }
+                    let mut dst = [0u8; 6];
+                    if client.read_exact(&mut dst).await.is_err() {
+                        return;
+                    }
+                    // 仅允许连接本机回环哨兵，零外网出站
+                    if dst[0] != 127 {
+                        let _ = client.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                        return;
+                    }
+                    let dst_ip = std::net::Ipv4Addr::new(dst[0], dst[1], dst[2], dst[3]);
+                    let dst_port = u16::from_be_bytes([dst[4], dst[5]]);
+                    match TcpStream::connect(SocketAddr::from((dst_ip, dst_port))).await {
+                        Ok(mut up) => {
+                            if client
+                                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                                .await
+                                .is_ok()
+                            {
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut up).await;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = client
+                                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+struct CrossProcMockSocks5 {
+    port: u16,
+    pid: u32,
+    child: std::process::Child,
+}
+
+impl CrossProcMockSocks5 {
+    async fn spawn_on_free_common_port() -> Self {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        const CANDIDATE_COMMON_PORTS: &[u16] = &[
+            10811, 10810, 7899, 7898, 2081, 8866, 9150, 9050, 1084, 1083, 1082, 7893, 7892, 2080,
+            10809, 10808, 7891, 7897, 7890,
+        ];
+        let exe = std::env::current_exe().expect("resolve current test binary");
+
+        for &port in CANDIDATE_COMMON_PORTS {
+            let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+                continue;
+            };
+            drop(probe);
+
+            let mut child = Command::new(&exe)
+                .args(["--exact", "test_helper_mock_socks5_child", "--nocapture"])
+                .env("FLOWX_TEST_MOCK_SOCKS5_PORT", port.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn cross-process mock SOCKS5 helper");
+            let pid = child.id();
+            let stdout = child.stdout.take().expect("piped stdout");
+
+            let ready = tokio::task::spawn_blocking(move || {
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let trimmed = line.trim();
+                    if trimmed == format!("MOCK_SOCKS5_READY:{port}") {
+                        return Ok(());
+                    }
+                    if trimmed.starts_with("MOCK_SOCKS5_BIND_ERR:") {
+                        return Err(trimmed.to_string());
+                    }
+                    line.clear();
+                }
+                Err("EOF before readiness marker".to_string())
+            });
+
+            match tokio::time::timeout(Duration::from_secs(5), ready).await {
+                Ok(Ok(Ok(()))) => return Self { port, pid, child },
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        panic!("no free common proxy port available to spawn cross-process mock SOCKS5 server");
+    }
+}
+
+impl Drop for CrossProcMockSocks5 {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[tokio::test]
 async fn test_api_discover_nodes_endpoint_security_and_schema() {
     let mgr = Arc::new(ConnectionManager::new());
@@ -2328,6 +2490,10 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let probe_addr = probe_listener.local_addr().unwrap();
     let api_port = probe_addr.port();
+
+    // 派生独立 OS 进程的本地 SOCKS5 模拟代理，保证在无任何宿主外部代理的干净环境下
+    // 亦能端到端覆盖真实 GetExtendedTcpTable 发现、SOCKS5 哨兵握手与在库节点映射断言。
+    let mock_proxy = CrossProcMockSocks5::spawn_on_free_common_port().await;
 
     let srv = ApiServer::new(probe_addr, mgr, Arc::clone(&re), Arc::clone(&nodes))
         .with_self_ports(vec![api_port, 40001, 1053]);
@@ -2369,7 +2535,7 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
         "cross-site Sec-Fetch-Site must be rejected: {evil_fetch}"
     );
 
-    // 2. Valid GET /api/nodes/discover returns 200 OK with valid DiscoverProxiesResponse JSON
+    // 2. Valid GET /api/nodes/discover returns 200 OK, discovers cross-process mock SOCKS5 with PID & unconfigured status
     let ok_resp = raw_http(
         probe_addr,
         &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n\r\n"),
@@ -2385,6 +2551,11 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     let body = ok_resp.split("\r\n\r\n").nth(1).unwrap_or("");
     let parsed: flowx::control::DiscoverProxiesResponse =
         serde_json::from_str(body).expect("discover response must match DiscoverProxiesResponse");
+    assert!(
+        !parsed.proxies.is_empty(),
+        "cross-process mock SOCKS5 on port {} must be discovered",
+        mock_proxy.port
+    );
     for p in &parsed.proxies {
         assert_ne!(p.port, api_port, "self API port must never be discovered");
         assert_ne!(p.port, 40001, "self inbound port must never be discovered");
@@ -2403,6 +2574,64 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
         );
         assert!(!p.supported_protocols.is_empty());
     }
+    let found_mock = parsed
+        .proxies
+        .iter()
+        .find(|p| p.port == mock_proxy.port)
+        .expect("discovered proxies must include cross-process mock SOCKS5 listener");
+    assert_eq!(
+        found_mock.server_addr,
+        format!("127.0.0.1:{}", mock_proxy.port)
+    );
+    assert_eq!(found_mock.protocol, "SOCKS5");
+    assert!(!found_mock.auth_required);
+    assert_eq!(found_mock.pid, Some(mock_proxy.pid));
+    assert_eq!(found_mock.existing_node_id, None);
+    assert_eq!(found_mock.existing_node_name, None);
+
+    // 2b. Add a node pointing to `localhost:<mock_port>` and re-discover -> must map existing_node_id & existing_node_name
+    let map_node_body = format!(
+        r#"{{"name":"CrossProcMatch","protocol":"SOCKS5","server_addr":"localhost:{}"}}"#,
+        mock_proxy.port
+    );
+    let map_node_resp = raw_http(
+        probe_addr,
+        &format!(
+            "POST /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            map_node_body.len(),
+            map_node_body
+        ),
+    )
+    .await;
+    assert!(
+        map_node_resp.starts_with("HTTP/1.1 200 OK"),
+        "{map_node_resp}"
+    );
+    let mapped_node_id =
+        serde_json::from_str::<serde_json::Value>(map_node_resp.split("\r\n\r\n").nth(1).unwrap())
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap() as u32;
+
+    let ok_resp2 = raw_http(
+        probe_addr,
+        &format!("GET /api/nodes/discover HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n\r\n"),
+    )
+    .await;
+    assert!(ok_resp2.starts_with("HTTP/1.1 200 OK"), "{ok_resp2}");
+    let parsed2: flowx::control::DiscoverProxiesResponse =
+        serde_json::from_str(ok_resp2.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let found_mock2 = parsed2
+        .proxies
+        .iter()
+        .find(|p| p.port == mock_proxy.port)
+        .expect("mock SOCKS5 must still be discovered after registering node");
+    assert_eq!(found_mock2.existing_node_id, Some(mapped_node_id));
+    assert_eq!(
+        found_mock2.existing_node_name.as_deref(),
+        Some("CrossProcMatch")
+    );
+    drop(mock_proxy);
 
     // 3. Deterministic end-to-end validation of the Web UI expanded rule presets via POST /api/rules + POST /api/simulate
     let node_body = r#"{"name":"PresetProxy","protocol":"SOCKS5","server_addr":"10.0.0.9:10808"}"#;
