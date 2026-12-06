@@ -2976,7 +2976,7 @@
               <div class="toolbar">
                 <button type="button" class="btn" onclick="scanLocalProxies({ openPanel: true, force: true })" id="btn-scan-proxies" data-i18n="btn_scan_proxies">Scan local proxies</button>
                 <button type="button" class="btn" onclick="pingAllNodes()" id="btn-ping-all" data-i18n="btn_ping_all">Ping all</button>
-                <button type="button" class="btn btn-primary" onclick="openAddNodeModal()">
+                <button type="button" class="btn btn-primary" id="btn-add-node" onclick="openAddNodeModal()">
                   <svg class="svg-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                     <line x1="12" y1="5" x2="12" y2="19"></line>
                     <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -3593,6 +3593,7 @@
         discover_added_and_selected: '已添加并选中本地代理 #{id} {name}',
         discover_added_reload_fail: '节点「{name}」(#{id}) 已添加，但刷新节点列表失败，请重试刷新后再选择',
         discover_added_reload_missing: '节点「{name}」(#{id}) 已添加，但当前列表中未找到该节点，请手动刷新后选择',
+        core_lifecycle_blocked: 'FlowX 核心正在停止或提权重启，暂不可修改节点',
         toast_discover_added: '已一键添加本机代理节点「{name}」(#{id})',
         toast_discover_fail: '扫描本机代理端口失败',
         rule_preset_applied: '已填充模板「{name}」，可直接保存或按需微调',
@@ -3974,6 +3975,7 @@
         discover_added_and_selected: 'Added and selected local proxy #{id} {name}',
         discover_added_reload_fail: 'Added node "{name}" (#{id}), but reloading the node list failed; refresh before selecting it',
         discover_added_reload_missing: 'Added node "{name}" (#{id}), but it was not found in the refreshed list; refresh and select it manually',
+        core_lifecycle_blocked: 'FlowX core is stopping or restarting; node changes are temporarily unavailable',
         toast_discover_added: 'Added local proxy node "{name}" (#{id})',
         toast_discover_fail: 'Failed to scan local proxy ports',
         rule_preset_applied: 'Applied preset "{name}" — review and save or customize',
@@ -4557,6 +4559,7 @@
         if (wasStopping) {
           state.coreStopping = false;
           renderAutostartCard();
+          renderNodes();
           renderAllDiscoverViews();
         }
         if (wasOffline || wasStopping) {
@@ -5028,6 +5031,7 @@
         state.tpElevating = false;
         renderTransparentCard(state.system.transparent);
         renderAutostartCard();
+        renderNodes();
         renderAllDiscoverViews();
       }
     }
@@ -5281,6 +5285,7 @@
               state.coreStopPending = false;
               state.coreStopping = false;
               renderAutostartCard();
+              renderNodes();
               renderAllDiscoverViews();
               showToast(data.error || t('toast_core_stop_fail'), 'error');
             }
@@ -5288,6 +5293,7 @@
             state.coreStopPending = false;
             state.coreStopping = false;
             renderAutostartCard();
+            renderNodes();
             renderAllDiscoverViews();
             showToast(t('toast_req_fail', { error: netErrText(e) }), 'error');
           }
@@ -5659,9 +5665,9 @@
                 <span>${escapeHtml(latText)}</span>
               </span>
               <div style="display:flex; gap:8px;">
-                <button type="button" class="btn btn-sm" aria-label="${escapeHtml(t('btn_ping_node_aria', { name: n.name }))}" onclick="pingNode(${n.id})" ${testing ? 'disabled' : ''}>${testing ? escapeHtml(t('node_latency_testing')) : escapeHtml(t('btn_ping'))}</button>
-                <button type="button" class="btn btn-sm" aria-label="${escapeHtml(t('btn_edit_node_aria', { name: n.name }))}" onclick="openEditNodeModal(${n.id})">${escapeHtml(t('btn_edit'))}</button>
-                <button type="button" class="btn btn-sm btn-danger-ghost" aria-label="${escapeHtml(t('btn_delete_node_aria', { name: n.name }))}" onclick="confirmDeleteNode(${n.id})">${escapeHtml(t('btn_delete'))}</button>
+                <button type="button" class="btn btn-sm" aria-label="${escapeHtml(t('btn_ping_node_aria', { name: n.name }))}" onclick="pingNode(${n.id})" ${(testing || isCoreLifecycleBlocked()) ? 'disabled' : ''}>${testing ? escapeHtml(t('node_latency_testing')) : escapeHtml(t('btn_ping'))}</button>
+                <button type="button" class="btn btn-sm" aria-label="${escapeHtml(t('btn_edit_node_aria', { name: n.name }))}" onclick="openEditNodeModal(${n.id})" ${isCoreLifecycleBlocked() ? 'disabled' : ''}>${escapeHtml(t('btn_edit'))}</button>
+                <button type="button" class="btn btn-sm btn-danger-ghost" aria-label="${escapeHtml(t('btn_delete_node_aria', { name: n.name }))}" onclick="confirmDeleteNode(${n.id})" ${isCoreLifecycleBlocked() ? 'disabled' : ''}>${escapeHtml(t('btn_delete'))}</button>
               </div>
             </div>
           </div>
@@ -5849,29 +5855,78 @@
       state.addingDiscoveredPorts = {};
       state.nodeModalDiscoverFeedback = null;
       state.ruleModalDiscoverFeedback = null;
+      renderNodes();
       renderAllDiscoverViews();
+    }
+
+    const IPV4_LOOPBACK_RE = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
+    function parseValidPortNumber(portStr) {
+      const trimmed = String(portStr || '').trim();
+      if (!/^\d{1,5}$/.test(trimmed)) return null;
+      const port = Number(trimmed);
+      return (port >= 1 && port <= 65535) ? port : null;
+    }
+
+    function isIpv6LoopbackHost(rawHost) {
+      const h = String(rawHost || '').trim().toLowerCase().split('%')[0];
+      if (!h) return false;
+      const mappedDec = h.match(/^(?:::|(?:0{1,4}:){5})ffff:(\d+\.\d+\.\d+\.\d+)$/);
+      if (mappedDec) {
+        return IPV4_LOOPBACK_RE.test(mappedDec[1]);
+      }
+      const mappedHex = h.match(/^(?:::|(?:0{1,4}:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (mappedHex) {
+        const hi = parseInt(mappedHex[1], 16);
+        return (hi >> 8) === 0x7f;
+      }
+      if (h.includes('::')) {
+        const parts = h.split('::');
+        if (parts.length !== 2) return false;
+        const left = parts[0] ? parts[0].split(':') : [];
+        const right = parts[1] ? parts[1].split(':') : [];
+        if (left.length + right.length >= 8 || right.length === 0) return false;
+        const allZero = (arr) => arr.every(g => /^0{1,4}$/.test(g));
+        return allZero(left) && allZero(right.slice(0, -1)) && /^0{0,3}1$/.test(right[right.length - 1]);
+      }
+      const groups = h.split(':');
+      if (groups.length !== 8) return false;
+      return groups.slice(0, 7).every(g => /^0{1,4}$/.test(g)) && /^0{0,3}1$/.test(groups[7]);
     }
 
     function normalizeLoopbackPort(addr) {
       const s = String(addr || '').trim();
-      const m6 = s.match(/^\[([^\]]+)\]:(\d+)$/);
+      const m6 = s.match(/^\[([^\]]+)\]:(\d{1,5})$/);
       if (m6) {
-        const h = m6[1].toLowerCase();
-        if (h === '::1' || h === '0:0:0:0:0:0:0:1' || h === '::ffff:127.0.0.1') return Number(m6[2]);
-        return null;
+        const port = parseValidPortNumber(m6[2]);
+        if (port === null) return null;
+        return isIpv6LoopbackHost(m6[1]) ? port : null;
       }
       const idx = s.lastIndexOf(':');
       if (idx <= 0 || s.indexOf(':') !== idx) return null;
-      const host = s.slice(0, idx).toLowerCase().replace(/\.$/, '');
-      const port = Number(s.slice(idx + 1));
-      if (!Number.isInteger(port)) return null;
-      if (host === '127.0.0.1' || host === 'localhost') return port;
+      const host = s.slice(0, idx).trim().toLowerCase().replace(/\.$/, '');
+      const port = parseValidPortNumber(s.slice(idx + 1));
+      if (port === null) return null;
+      if (host === 'localhost' || IPV4_LOOPBACK_RE.test(host)) return port;
       return null;
     }
 
     function findExistingNodeForDiscovered(proxy) {
       if (!proxy) return null;
-      const targetPort = Number(proxy.port);
+      if (proxy.existing_node_id !== null && proxy.existing_node_id !== undefined) {
+        const backendId = Number(proxy.existing_node_id);
+        if (Number.isFinite(backendId)) {
+          const byId = state.nodes.find(n => n.id === backendId);
+          if (byId) return byId;
+        }
+      }
+      const targetAddr = String(proxy.server_addr || '').trim().toLowerCase();
+      if (targetAddr) {
+        const byAddr = state.nodes.find(n => String(n.server_addr || '').trim().toLowerCase() === targetAddr);
+        if (byAddr) return byAddr;
+      }
+      const targetPort = parseValidPortNumber(proxy.port);
+      if (targetPort === null) return null;
       return state.nodes.find(n => normalizeLoopbackPort(n.server_addr) === targetPort) || null;
     }
 
@@ -5890,6 +5945,12 @@
         btn.disabled = busy || blocked;
         btn.textContent = busy ? t('btn_scanning_proxies') : t(idleKey);
       });
+      const addNodeBtn = document.getElementById('btn-add-node');
+      if (addNodeBtn) addNodeBtn.disabled = blocked;
+      const submitNodeBtn = document.getElementById('btn-submit-node');
+      if (submitNodeBtn && !submitNodeBtn.dataset.submitting) {
+        submitNodeBtn.disabled = blocked;
+      }
     }
 
     function buildDiscoverSummaryText() {
@@ -6169,6 +6230,15 @@
     }
 
     function openAddNodeModalWithDiscovered(port, { fromRuleModal = false } = {}) {
+      if (isCoreLifecycleBlocked()) {
+        const ruleDlg = document.getElementById('modal-rule');
+        if (fromRuleModal && ruleDlg && ruleDlg.open) {
+          setInlineModalError('rule-form-error', t('core_lifecycle_blocked'));
+        } else {
+          showToast(t('core_lifecycle_blocked'), 'info');
+        }
+        return;
+      }
       const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
       openAddNodeModal({ skipAutoScan: true, focusFieldId: p && p.auth_required ? 'node-user' : 'node-name' });
       state.selectNewNodeInRule = Boolean(fromRuleModal);
@@ -6274,6 +6344,10 @@
     }
 
     function openAddNodeModal({ skipAutoScan = false, focusFieldId = 'node-name' } = {}) {
+      if (isCoreLifecycleBlocked()) {
+        showToast(t('core_lifecycle_blocked'), 'info');
+        return;
+      }
       state.editingNodeId = null;
       state.editingNodeOriginalUser = '';
       state.editingNodeHasPassword = false;
@@ -6310,6 +6384,10 @@
     }
 
     function openEditNodeModal(id) {
+      if (isCoreLifecycleBlocked()) {
+        showToast(t('core_lifecycle_blocked'), 'info');
+        return;
+      }
       const node = state.nodes.find(n => n.id === id);
       if (!node) return;
       state.editingNodeId = id;
@@ -6354,6 +6432,10 @@
 
     async function submitAddNode() {
       clearNodeFieldErrors();
+      if (isCoreLifecycleBlocked()) {
+        setInlineModalError('node-form-error', t('core_lifecycle_blocked'));
+        return;
+      }
       const name = document.getElementById('node-name').value.trim();
       const protocol = document.getElementById('node-protocol').value;
       const addr = document.getElementById('node-addr').value.trim();
@@ -6398,6 +6480,7 @@
       }
 
       const btn = document.getElementById('btn-submit-node');
+      btn.dataset.submitting = '1';
       btn.disabled = true;
       try {
         const effectiveClearPass = protocol !== 'SOCKS4' && (clearPass || !user);
@@ -6470,7 +6553,8 @@
       } catch (e) {
         setInlineModalError('node-form-error', t('toast_req_fail', { error: netErrText(e) }));
       } finally {
-        btn.disabled = false;
+        delete btn.dataset.submitting;
+        btn.disabled = isCoreLifecycleBlocked();
       }
     }
 
