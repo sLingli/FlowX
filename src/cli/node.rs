@@ -530,7 +530,8 @@ async fn ping_all_nodes(opts: &GlobalCliOpts) -> Result<()> {
     Ok(())
 }
 
-/// 过滤终端控制字符（C0/C1/DEL）以及 Unicode 双向排版控制符与行分隔符，防止恶意进程名触发终端转义或文本欺骗。
+/// 过滤终端控制字符（C0/C1/DEL）、零宽格式字符以及 Unicode 双向排版控制符与行分隔符，
+/// 防止恶意进程名触发终端转义、文本欺骗或列宽错位。
 fn sanitize_terminal_text(input: &str) -> String {
     input
         .chars()
@@ -538,13 +539,12 @@ fn sanitize_terminal_text(input: &str) -> String {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
+                    '\u{00AD}'
+                        | '\u{061C}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
                 )
         })
         .collect()
@@ -554,6 +554,17 @@ fn char_display_width(c: char) -> usize {
     let cp = c as u32;
     if matches!(
         cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xE0100..=0xE01EF
+    ) {
+        0
+    } else if matches!(
+        cp,
         0x1100..=0x115F
             | 0x2E80..=0xA4CF
             | 0xAC00..=0xD7A3
@@ -562,6 +573,8 @@ fn char_display_width(c: char) -> usize {
             | 0xFE30..=0xFE6F
             | 0xFF00..=0xFF60
             | 0xFFE0..=0xFFE6
+            | 0x1F1E6..=0x1F1FF
+            | 0x1F300..=0x1FAFF
             | 0x20000..=0x2FFFD
             | 0x30000..=0x3FFFD
     ) {
@@ -593,8 +606,11 @@ fn fit_terminal_cell(input: &str, col_width: usize) -> String {
     let mut used = 0usize;
     for c in clean.chars() {
         let cw = char_display_width(c);
-        if used + cw > budget {
+        if cw > 0 && used + cw > budget {
             break;
+        }
+        if cw == 0 && out.is_empty() {
+            continue;
         }
         out.push(c);
         used += cw;
@@ -671,6 +687,20 @@ mod tests {
         assert_eq!(str_display_width(&fitted_cjk), 20);
         assert!(fitted_cjk.trim_end().ends_with("..."));
 
+        // 零宽格式字符（ZWSP/ZWJ/BOM）必须剔除，组合变音符计 0 宽，增补平面 Emoji 计 2 宽
+        let zw_and_emoji = "\u{FEFF}pro\u{200B}xy\u{200D}e\u{0301}\u{1F680}.exe";
+        let clean_zw = sanitize_terminal_text(zw_and_emoji);
+        assert!(!clean_zw.contains('\u{FEFF}'));
+        assert!(!clean_zw.contains('\u{200B}'));
+        assert!(!clean_zw.contains('\u{200D}'));
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('\u{1F680}'), 2);
+        // "proxy"(5) + "e\u{0301}"(1+0) + "🚀"(2) + ".exe"(4) = 12
+        assert_eq!(str_display_width(&clean_zw), 12);
+        let fitted_emoji = fit_terminal_cell("🚀🔥🧩🌐⚡proxy-ultra-long-client.exe", 20);
+        assert_eq!(str_display_width(&fitted_emoji), 20);
+        assert!(fitted_emoji.trim_end().ends_with("..."));
+
         let row = format_discover_table_row(&DiscoveredProxy {
             server_addr: "[::1]:8888".to_string(),
             port: 8888,
@@ -680,7 +710,7 @@ mod tests {
             auth_required: false,
             suggested_name: "Fiddler / Charles (8888) VeryLongSuffix".to_string(),
             app_hint: Some("Fiddler / Charles".to_string()),
-            process_name: Some("\x1b[2J\u{202E}evil\nproxy.exe".to_string()),
+            process_name: Some("\x1b[2J\u{202E}\u{200B}evil\nproxy\u{1F680}.exe".to_string()),
             pid: Some(4242),
             source: "both".to_string(),
             latency_ms: 12,
@@ -689,6 +719,7 @@ mod tests {
         });
         assert!(!row.chars().any(|c| c.is_control()));
         assert!(!row.contains('\u{202E}'));
+        assert!(!row.contains('\u{200B}'));
         assert!(row.ends_with("configured (#7)"));
         // 前 7 列固定显示宽度：6+1+21+1+16+1+5+1+8+1+20+1+24 = 106，加 1 空格后紧跟 STATUS
         let prefix = row.strip_suffix("configured (#7)").unwrap();
