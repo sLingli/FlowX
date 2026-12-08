@@ -558,48 +558,179 @@ fn sanitize_terminal_text(input: &str) -> String {
         .collect()
 }
 
-fn char_display_width(c: char) -> usize {
+fn is_zero_width_combining(c: char) -> bool {
     let cp = c as u32;
-    if matches!(
+    matches!(
         cp,
         0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
             | 0x1AB0..=0x1AFF
             | 0x1DC0..=0x1DFF
             | 0x20D0..=0x20FF
+            | 0x302A..=0x302D
+            | 0x3099..=0x309A
             | 0xFE00..=0xFE0F
             | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
             | 0xE0100..=0xE01EF
-    ) {
-        0
-    } else if matches!(
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+fn is_bmp_emoji_presentation(cp: u32) -> bool {
+    matches!(
         cp,
-        0x1100..=0x115F
-            | 0x2E80..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F1E6..=0x1F1FF
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x2FFFD
-            | 0x30000..=0x3FFFD
-    ) {
+        0x231A..=0x231B
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+    )
+}
+
+fn is_vs16_emoji_promotable(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x00A9 | 0x00AE | 0x2000..=0x2BFF | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF
+    )
+}
+
+fn char_display_width(c: char) -> usize {
+    if is_zero_width_combining(c) {
+        return 0;
+    }
+    let cp = c as u32;
+    if is_bmp_emoji_presentation(cp)
+        || matches!(
+            cp,
+            0x1100..=0x115F
+                | 0x2E80..=0xA4CF
+                | 0xAC00..=0xD7A3
+                | 0xF900..=0xFAFF
+                | 0xFE10..=0xFE19
+                | 0xFE30..=0xFE6F
+                | 0xFF00..=0xFF60
+                | 0xFFE0..=0xFFE6
+                | 0x1F004
+                | 0x1F0CF
+                | 0x1F18E
+                | 0x1F191..=0x1F19A
+                | 0x1F1E6..=0x1F1FF
+                | 0x1F201..=0x1F202
+                | 0x1F21A
+                | 0x1F22F
+                | 0x1F232..=0x1F23A
+                | 0x1F250..=0x1F251
+                | 0x1F300..=0x1FAFF
+                | 0x20000..=0x2FFFD
+                | 0x30000..=0x3FFFD
+        )
+    {
         2
     } else {
         1
     }
 }
 
-fn str_display_width(s: &str) -> usize {
-    s.chars().map(char_display_width).sum()
+/// 按显示簇切分字符串并计算每簇终端列宽：
+/// - 区域指示符国旗对（如 `🇺🇸`）合并为单个 2 宽簇，截断时不拆半；
+/// - 基字符与后续组合变音符、日文浊音符（`U+3099..=U+309A`）、Emoji 肤色修饰符（`U+1F3FB..=U+1F3FF`）
+///   及变体选择符（`VS15`/`VS16`）合为一簇，且 `VS16` 会把可升格文本符号提升为 2 宽 Emoji。
+fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
+    let mut clusters = Vec::new();
+    let mut iter = s.char_indices().peekable();
+    while let Some((start, first)) = iter.next() {
+        let mut end = start + first.len_utf8();
+        let mut width = char_display_width(first);
+
+        if is_regional_indicator(first)
+            && let Some(&(_, next_c)) = iter.peek()
+            && is_regional_indicator(next_c)
+        {
+            let (ni, nc) = iter.next().unwrap();
+            end = ni + nc.len_utf8();
+            width = 2;
+        }
+
+        let mut has_vs16 = false;
+        let mut has_vs15 = false;
+        while let Some(&(_, next_c)) = iter.peek() {
+            if !is_zero_width_combining(next_c) {
+                break;
+            }
+            let (ni, nc) = iter.next().unwrap();
+            end = ni + nc.len_utf8();
+            if nc == '\u{FE0F}' {
+                has_vs16 = true;
+            } else if nc == '\u{FE0E}' {
+                has_vs15 = true;
+            }
+        }
+
+        if has_vs16 && is_vs16_emoji_promotable(first as u32) {
+            width = 2;
+        } else if has_vs15 && is_bmp_emoji_presentation(first as u32) {
+            width = 1;
+        }
+
+        clusters.push((&s[start..end], width));
+    }
+    clusters
 }
 
-/// 清洗并按固定终端显示列宽截断/填充单元格，超宽时追加 `...` 且绝不突破列宽边界。
+#[cfg(test)]
+fn str_display_width(s: &str) -> usize {
+    split_display_clusters(s).into_iter().map(|(_, w)| w).sum()
+}
+
+/// 清洗并按固定终端显示列宽截断/填充单元格，超宽时追加 `...` 且绝不突破列宽边界或拆断多码点簇。
 fn fit_terminal_cell(input: &str, col_width: usize) -> String {
     let clean = sanitize_terminal_text(input);
-    let total_w = str_display_width(&clean);
+    let clusters = split_display_clusters(&clean);
+    let total_w: usize = clusters.iter().map(|(_, w)| *w).sum();
     if total_w <= col_width {
         let mut out = clean;
         for _ in 0..(col_width - total_w) {
@@ -612,15 +743,14 @@ fn fit_terminal_cell(input: &str, col_width: usize) -> String {
     let budget = col_width.saturating_sub(suffix.len());
     let mut out = String::new();
     let mut used = 0usize;
-    for c in clean.chars() {
-        let cw = char_display_width(c);
+    for (cluster, cw) in clusters {
         if cw > 0 && used + cw > budget {
             break;
         }
         if cw == 0 && out.is_empty() {
             continue;
         }
-        out.push(c);
+        out.push_str(cluster);
         used += cw;
     }
     out.push_str(suffix);
@@ -671,43 +801,50 @@ mod tests {
     fn test_discover_table_sanitizes_control_bidi_and_bounds_column_widths() {
         let malicious = "\x1b[31mclash\u{202E}exe.txt\r\n\u{0085}\x7f_very_long_process_name.exe";
         let clean = sanitize_terminal_text(malicious);
-        assert!(!clean.chars().any(|c| c.is_control()));
-        assert!(!clean.contains('\u{202E}'));
-        assert!(!clean.contains('\x1b'));
-        assert!(!clean.contains('\r'));
-        assert!(!clean.contains('\n'));
+        assert_eq!(clean, "[31mclashexe.txt_very_long_process_name.exe");
+        assert_eq!(fit_terminal_cell(malicious, 20), "[31mclashexe.txt_...");
 
-        let fitted_proc = fit_terminal_cell(malicious, 20);
-        assert_eq!(str_display_width(&fitted_proc), 20);
-        assert!(fitted_proc.ends_with("..."));
+        // 内置较长建议名与常见代理进程名精确输出断言
+        assert_eq!(
+            fit_terminal_cell("Fiddler / Charles (8888)", 24),
+            "Fiddler / Charles (8888)"
+        );
+        assert_eq!(
+            fit_terminal_cell("clash-nyanpasu.exe", 20),
+            "clash-nyanpasu.exe  "
+        );
 
-        // 内置较长建议名与常见代理进程名均应整齐落入列宽且不溢出
-        let fitted_fiddler = fit_terminal_cell("Fiddler / Charles (8888)", 24);
-        assert_eq!(fitted_fiddler, "Fiddler / Charles (8888)");
-        assert_eq!(str_display_width(&fitted_fiddler), 24);
+        // CJK 双宽字符（8*2=16 + "..."(3) + 1 补齐空格 = 20 列）
+        assert_eq!(
+            fit_terminal_cell("超级代理客户端测试程序名称.exe", 20),
+            "超级代理客户端测... "
+        );
 
-        let fitted_nyan = fit_terminal_cell("clash-nyanpasu.exe", 20);
-        assert_eq!(str_display_width(&fitted_nyan), 20);
-        assert!(fitted_nyan.starts_with("clash-nyanpasu.exe"));
-
-        // CJK 双宽字符截断后总显示宽度精确等于目标列宽，绝不撑破表格
-        let fitted_cjk = fit_terminal_cell("超级代理客户端测试程序名称.exe", 20);
-        assert_eq!(str_display_width(&fitted_cjk), 20);
-        assert!(fitted_cjk.trim_end().ends_with("..."));
-
-        // 零宽格式字符（ZWSP/ZWJ/BOM）必须剔除，组合变音符计 0 宽，增补平面 Emoji 计 2 宽
+        // 零宽格式字符（ZWSP/ZWJ/BOM）必须剔除；组合变音符、日文浊音符(U+3099)、肤色修饰符计 0 宽
         let zw_and_emoji = "\u{FEFF}pro\u{200B}xy\u{200D}e\u{0301}\u{1F680}.exe";
-        let clean_zw = sanitize_terminal_text(zw_and_emoji);
-        assert!(!clean_zw.contains('\u{FEFF}'));
-        assert!(!clean_zw.contains('\u{200B}'));
-        assert!(!clean_zw.contains('\u{200D}'));
-        assert_eq!(char_display_width('\u{0301}'), 0);
-        assert_eq!(char_display_width('\u{1F680}'), 2);
-        // "proxy"(5) + "e\u{0301}"(1+0) + "🚀"(2) + ".exe"(4) = 12
-        assert_eq!(str_display_width(&clean_zw), 12);
-        let fitted_emoji = fit_terminal_cell("🚀🔥🧩🌐⚡proxy-ultra-long-client.exe", 20);
-        assert_eq!(str_display_width(&fitted_emoji), 20);
-        assert!(fitted_emoji.trim_end().ends_with("..."));
+        assert_eq!(sanitize_terminal_text(zw_and_emoji), "proxye\u{0301}🚀.exe");
+        assert_eq!(str_display_width("proxye\u{0301}🚀.exe"), 12);
+
+        // BMP 宽 Emoji `⚡` (U+26A1) 与增补平面 Emoji 均计 2 宽：5*2=10 + "proxy-u"(7) + "..."(3) = 20 列
+        assert_eq!(
+            fit_terminal_cell("🚀🔥🧩🌐⚡proxy-ultra-long-client.exe", 20),
+            "🚀🔥🧩🌐⚡proxy-u..."
+        );
+        // BMP `✅` (U+2705) 计 2 宽
+        assert_eq!(fit_terminal_cell("✅ok", 6), "✅ok  ");
+
+        // 日文组合浊音符 U+3099 与声调符 U+302A 计 0 宽（不得被 0x2E80..=0xA4CF 误算为 2 宽）
+        assert_eq!(
+            fit_terminal_cell("か\u{3099}proxy", 10),
+            "か\u{3099}proxy   "
+        );
+        assert_eq!(fit_terminal_cell("a\u{302A}b", 5), "a\u{302A}b   ");
+
+        // 肤色修饰符 U+1F3FD 合并到基 Emoji 计 0 宽；国旗双区域指示符合为 2 宽且截断不拆半；VS16 升格为 2 宽
+        assert_eq!(fit_terminal_cell("👍🏽proxy", 10), "👍🏽proxy   ");
+        assert_eq!(fit_terminal_cell("🇺🇸proxy", 10), "🇺🇸proxy   ");
+        assert_eq!(fit_terminal_cell("🇺🇸🇺🇸🇺🇸🇺🇸🇺🇸🇺🇸", 10), "🇺🇸🇺🇸🇺🇸... ");
+        assert_eq!(fit_terminal_cell("❤\u{FE0F}proxy", 10), "❤\u{FE0F}proxy   ");
 
         let row = format_discover_table_row(&DiscoveredProxy {
             server_addr: "[::1]:8888".to_string(),
@@ -725,12 +862,9 @@ mod tests {
             existing_node_id: Some(7),
             existing_node_name: Some("Existing".to_string()),
         });
-        assert!(!row.chars().any(|c| c.is_control()));
-        assert!(!row.contains('\u{202E}'));
-        assert!(!row.contains('\u{200B}'));
-        assert!(row.ends_with("configured (#7)"));
-        // 前 7 列固定显示宽度：6+1+21+1+16+1+5+1+8+1+20+1+24 = 106，加 1 空格后紧跟 STATUS
-        let prefix = row.strip_suffix("configured (#7)").unwrap();
-        assert_eq!(str_display_width(prefix), 107);
+        assert_eq!(
+            row,
+            "8888   [::1]:8888            SOCKS5 (Mixed)   no    12ms     [2Jevilproxy🚀.exe   Fiddler / Charles (88... configured (#7)"
+        );
     }
 }
