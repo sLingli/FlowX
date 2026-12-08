@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -25,45 +25,88 @@ const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 对非 TLS/HTTP 载荷会等待 ~200ms 嗅探窗口后才转发，因此留出 450ms 裕量避免误超时。
 const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(450);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
+/// 已退役哨兵端口的墓碑保留窗口：防止扫描超时/结束后，慢速代理缓冲中的迟到 `CONNECT` 环回 FlowX 时绕过自环拦截。
+const SENTINEL_TOMBSTONE_TTL: Duration = Duration::from_secs(15);
+
+struct SentinelPortEntry {
+    id: u64,
+    port: u16,
+    retired_at: Option<Instant>,
+    loop_blocked: Arc<AtomicBool>,
+}
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static SENTINEL_ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SENTINEL_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_SENTINEL_PORTS: LazyLock<Mutex<Vec<u16>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static ACTIVE_SENTINEL_PORTS: LazyLock<Mutex<Vec<SentinelPortEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// 检查指定端口是否为当前进程内活跃的本机代理探测哨兵端口。
-/// 当无扫描进行时仅做单次 `Acquire` 原子读取，零锁开销；扫描期间供 `StreamDispatcher` 与直连出站同步拦截自环流量。
-pub(crate) fn is_active_probe_sentinel_port(port: u16) -> bool {
+fn prune_expired_sentinels(entries: &mut Vec<SentinelPortEntry>, now: Instant) {
+    entries.retain(|e| {
+        e.retired_at
+            .is_none_or(|t| now.saturating_duration_since(t) < SENTINEL_TOMBSTONE_TTL)
+    });
+    ACTIVE_SENTINEL_COUNT.store(entries.len(), Ordering::Release);
+}
+
+fn is_active_probe_sentinel_port_at(port: u16, now: Instant) -> bool {
     if ACTIVE_SENTINEL_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    let guard = ACTIVE_SENTINEL_PORTS
+    let mut guard = ACTIVE_SENTINEL_PORTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    guard.contains(&port)
+    prune_expired_sentinels(&mut guard, now);
+    let mut hit = false;
+    for entry in guard.iter() {
+        if entry.port == port {
+            entry.loop_blocked.store(true, Ordering::Release);
+            hit = true;
+        }
+    }
+    hit
 }
 
-struct ActiveSentinelPortGuard(u16);
+/// 检查指定端口是否为当前进程内活跃或处于墓碑保护窗口内的本机代理探测哨兵端口。
+/// 当无活跃及墓碑条目时仅做单次 `Acquire` 原子读取，零锁开销；扫描期与退役后 15 秒内供 `StreamDispatcher` 与直连出站同步拦截自环流量。
+pub(crate) fn is_active_probe_sentinel_port(port: u16) -> bool {
+    is_active_probe_sentinel_port_at(port, Instant::now())
+}
+
+struct ActiveSentinelPortGuard {
+    id: u64,
+    loop_blocked: Arc<AtomicBool>,
+}
 
 impl ActiveSentinelPortGuard {
     fn register(port: u16) -> Self {
+        let id = SENTINEL_ENTRY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let loop_blocked = Arc::new(AtomicBool::new(false));
         let mut guard = ACTIVE_SENTINEL_PORTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.push(port);
-        ACTIVE_SENTINEL_COUNT.fetch_add(1, Ordering::Release);
-        Self(port)
+        prune_expired_sentinels(&mut guard, Instant::now());
+        guard.push(SentinelPortEntry {
+            id,
+            port,
+            retired_at: None,
+            loop_blocked: Arc::clone(&loop_blocked),
+        });
+        ACTIVE_SENTINEL_COUNT.store(guard.len(), Ordering::Release);
+        Self { id, loop_blocked }
     }
 }
 
 impl Drop for ActiveSentinelPortGuard {
     fn drop(&mut self) {
+        let now = Instant::now();
         let mut guard = ACTIVE_SENTINEL_PORTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|&p| p == self.0) {
-            guard.swap_remove(pos);
-            ACTIVE_SENTINEL_COUNT.fetch_sub(1, Ordering::Release);
+        if let Some(entry) = guard.iter_mut().find(|e| e.id == self.id) {
+            entry.retired_at = Some(now);
         }
+        prune_expired_sentinels(&mut guard, now);
     }
 }
 
@@ -482,19 +525,36 @@ fn collect_fallback_candidates(self_ports: &HashSet<u16>) -> Vec<ScanCandidate> 
         .collect()
 }
 
+#[derive(Clone)]
+struct SentinelProbeInfo {
+    port: u16,
+    challenge: [u8; 8],
+    ack: [u8; 8],
+    loop_blocked: Arc<AtomicBool>,
+}
+
 /// 扫描期内专属的本机回环回显哨兵：
 /// - 仅绑定 `127.0.0.1:0`，零外网出站流量；
 /// - 收到本次扫描唯一 8 字节挑战口令后回显对应 8 字节应答口令即关闭；
-/// - `Drop` 时立即中止后台接受任务并释放端口。
+/// - `Drop` 时立即中止后台接受任务，并将哨兵端口保留 15 秒墓碑窗口防止慢速代理迟到回环。
 struct LoopbackProbeSentinel {
     port: u16,
     challenge: [u8; 8],
     ack: [u8; 8],
     abort_handle: tokio::task::AbortHandle,
-    _port_guard: ActiveSentinelPortGuard,
+    port_guard: ActiveSentinelPortGuard,
 }
 
 impl LoopbackProbeSentinel {
+    fn probe_info(&self) -> SentinelProbeInfo {
+        SentinelProbeInfo {
+            port: self.port,
+            challenge: self.challenge,
+            ack: self.ack,
+            loop_blocked: Arc::clone(&self.port_guard.loop_blocked),
+        }
+    }
+
     async fn start() -> Option<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
         let port = listener.local_addr().ok()?.port();
@@ -537,7 +597,7 @@ impl LoopbackProbeSentinel {
             challenge,
             ack,
             abort_handle: handle.abort_handle(),
-            _port_guard: port_guard,
+            port_guard,
         })
     }
 }
@@ -598,10 +658,7 @@ async fn verify_sentinel_echo(stream: &mut TcpStream, challenge: [u8; 8], ack: [
         && resp == ack
 }
 
-async fn probe_socks5(
-    addr: SocketAddr,
-    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
-) -> ProtocolProbeHit {
+async fn probe_socks5(addr: SocketAddr, sentinel: Option<&SentinelProbeInfo>) -> ProtocolProbeHit {
     let Ok(Ok(mut stream)) =
         tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
     else {
@@ -641,10 +698,10 @@ async fn probe_socks5(
         0x00 => {
             // 免认证 SOCKS5 必须进一步通过 CONNECT 127.0.0.1:<sentinel_port> 哨兵口令回显验证，
             // 既能排除仅响应 2 字节握手的伪端口，又能触发 FlowX `is_self_target` 拦截回连环路。
-            let Some((sentinel_port, challenge, ack)) = sentinel else {
+            let Some(sentinel) = sentinel else {
                 return ProtocolProbeHit::None;
             };
-            let [p_hi, p_lo] = sentinel_port.to_be_bytes();
+            let [p_hi, p_lo] = sentinel.port.to_be_bytes();
             let connect_req = [0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, p_hi, p_lo];
             if !matches!(
                 tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&connect_req)).await,
@@ -654,7 +711,7 @@ async fn probe_socks5(
             }
             match read_socks5_connect_reply(&mut stream).await {
                 Some(0x00) => {
-                    if verify_sentinel_echo(&mut stream, challenge, ack).await {
+                    if verify_sentinel_echo(&mut stream, sentinel.challenge, sentinel.ack).await {
                         ProtocolProbeHit::Confirmed {
                             auth_required: false,
                         }
@@ -701,7 +758,7 @@ async fn read_http_response_head(stream: &mut TcpStream) -> Option<(String, Vec<
 
 async fn probe_http_connect(
     addr: SocketAddr,
-    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
+    sentinel: Option<&SentinelProbeInfo>,
 ) -> ProtocolProbeHit {
     let Ok(Ok(mut stream)) =
         tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
@@ -711,7 +768,7 @@ async fn probe_http_connect(
     let _ = stream.set_nodelay(true);
 
     let target = match sentinel {
-        Some((port, _, _)) => format!("127.0.0.1:{port}"),
+        Some(s) => format!("127.0.0.1:{}", s.port),
         None => "0.0.0.0:0".to_string(),
     };
     let req = format!(
@@ -774,38 +831,45 @@ async fn probe_http_connect(
     }
 
     if status_code == 200 {
+        // 与 SOCKS5/SOCKS4 对齐：哨兵不可用时 fail-closed，不确认未经验证的 200 响应
+        let Some(sentinel) = sentinel else {
+            return ProtocolProbeHit::None;
+        };
         // 先验证本地回环哨兵口令回显，证明该端口真正打通了 HTTP CONNECT 隧道
-        if let Some((_, challenge, ack)) = sentinel {
-            let mut matched = false;
-            if tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&challenge))
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                let mut resp = extra;
-                let deadline = tokio::time::Instant::now() + SENTINEL_CONN_TIMEOUT;
-                while resp.len() < ack.len() {
-                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    let mut tmp = [0u8; 16];
-                    match tokio::time::timeout(left, stream.read(&mut tmp)).await {
-                        Ok(Ok(0)) => break,
-                        Ok(Ok(n)) => resp.extend_from_slice(&tmp[..n]),
-                        _ => break,
-                    }
+        let mut matched = false;
+        if tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&sentinel.challenge))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            let mut resp = extra;
+            let deadline = tokio::time::Instant::now() + SENTINEL_CONN_TIMEOUT;
+            while resp.len() < sentinel.ack.len() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    break;
                 }
-                if resp.len() >= ack.len() && resp[..ack.len()] == ack {
-                    matched = true;
+                let mut tmp = [0u8; 16];
+                match tokio::time::timeout(left, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => resp.extend_from_slice(&tmp[..n]),
+                    _ => break,
                 }
             }
-            if matched {
-                return ProtocolProbeHit::Confirmed {
-                    auth_required: false,
-                };
+            if resp.len() >= sentinel.ack.len() && resp[..sentinel.ack.len()] == sentinel.ack {
+                matched = true;
             }
         }
-        // 兼容 Clash/Mihomo Global 模式：先返回标准 RFC 9110 `200 Connection Established` 且不带 Web 正文头
+        if matched {
+            return ProtocolProbeHit::Confirmed {
+                auth_required: false,
+            };
+        }
+        // 若本轮扫描期间已有探测流经上游回环进 FlowX 并被哨兵拦截，则拒绝未回显的 200 兜底，
+        // 封堵“先吐 200 Connection Established 再连接上游回环 FlowX”的假阳性绕过；
+        // 仅在无自环拦截时保留 Clash/Mihomo Global 模式 `200 Connection Established`（无 Web 正文头）兼容。
+        if sentinel.loop_blocked.load(Ordering::Acquire) {
+            return ProtocolProbeHit::None;
+        }
         let reason_lower = reason.to_ascii_lowercase();
         if !has_web_body_header && reason_lower.contains("connection established") {
             return ProtocolProbeHit::Confirmed {
@@ -824,11 +888,8 @@ async fn probe_http_connect(
     ProtocolProbeHit::None
 }
 
-async fn probe_socks4(
-    addr: SocketAddr,
-    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
-) -> ProtocolProbeHit {
-    let Some((sentinel_port, challenge, ack)) = sentinel else {
+async fn probe_socks4(addr: SocketAddr, sentinel: Option<&SentinelProbeInfo>) -> ProtocolProbeHit {
+    let Some(sentinel) = sentinel else {
         return ProtocolProbeHit::None;
     };
     let Ok(Ok(mut stream)) =
@@ -838,7 +899,7 @@ async fn probe_socks4(
     };
     let _ = stream.set_nodelay(true);
 
-    let [p_hi, p_lo] = sentinel_port.to_be_bytes();
+    let [p_hi, p_lo] = sentinel.port.to_be_bytes();
     // SOCKS4 CONNECT 127.0.0.1:<sentinel_port>, empty userid
     let req = [0x04, 0x01, p_hi, p_lo, 127, 0, 0, 1, 0x00];
     if !matches!(
@@ -855,17 +916,25 @@ async fn probe_socks4(
     ) {
         return ProtocolProbeHit::None;
     }
-    if reply[0] != 0x00 || reply[1] != 0x5A {
-        // 严格要求 SOCKS4 成功建立隧道（0x5A）并完成哨兵挑战回显；
-        // 拒绝 0x5B（含 FlowX `is_self_target` 自环拒连）及 0x5C/0x5D，杜绝回环链路或拒连端口假阳性。
+    if reply[0] != 0x00 {
         return ProtocolProbeHit::None;
     }
-    if verify_sentinel_echo(&mut stream, challenge, ack).await {
-        ProtocolProbeHit::Confirmed {
-            auth_required: false,
+    match reply[1] {
+        0x5A => {
+            if verify_sentinel_echo(&mut stream, sentinel.challenge, sentinel.ack).await {
+                ProtocolProbeHit::Confirmed {
+                    auth_required: false,
+                }
+            } else {
+                ProtocolProbeHit::None
+            }
         }
-    } else {
-        ProtocolProbeHit::None
+        // 0x5C/0x5D 为 RFC SOCKS4 identd / UserID 校验失败（FlowX 自环仅返回 0x5B，绝不返回 0x5C/0x5D），
+        // 可安全识别为需要身份认证的合法 SOCKS4 代理；0x5B 仍严格拒绝以阻断回环与拒连假阳性。
+        0x5C | 0x5D => ProtocolProbeHit::Confirmed {
+            auth_required: true,
+        },
+        _ => ProtocolProbeHit::None,
     }
 }
 
@@ -887,15 +956,15 @@ fn build_suggested_name(
 
 async fn probe_single_candidate(
     candidate: ScanCandidate,
-    sentinel: Option<(u16, [u8; 8], [u8; 8])>,
+    sentinel: Option<SentinelProbeInfo>,
     existing_nodes: &[(u32, String, String)],
 ) -> Option<DiscoveredProxy> {
     let started = Instant::now();
     for &addr in &candidate.probe_addrs {
         // 并发探测 SOCKS5 与 HTTP CONNECT（同时兼容 Mixed 端口，单次往返 <5ms）
         let (s5, http) = tokio::join!(
-            probe_socks5(addr, sentinel),
-            probe_http_connect(addr, sentinel)
+            probe_socks5(addr, sentinel.as_ref()),
+            probe_http_connect(addr, sentinel.as_ref())
         );
 
         let mut supported = Vec::new();
@@ -914,7 +983,7 @@ async fn probe_single_candidate(
         let mut s4_auth: Option<bool> = None;
         if supported.is_empty()
             && let ProtocolProbeHit::Confirmed { auth_required } =
-                probe_socks4(addr, sentinel).await
+                probe_socks4(addr, sentinel.as_ref()).await
         {
             supported.push("SOCKS4".to_string());
             s4_auth = Some(auth_required);
@@ -998,18 +1067,19 @@ pub(crate) async fn discover_local_proxies_with_candidates(
     let sentinel_guard = LoopbackProbeSentinel::start().await;
     let sentinel_meta = sentinel_guard
         .as_ref()
-        .map(|s| (s.port, s.challenge, s.ack));
+        .map(LoopbackProbeSentinel::probe_info);
 
-    let concurrency = std::sync::Arc::new(Semaphore::new(MAX_PROBE_PARALLELISM));
+    let concurrency = Arc::new(Semaphore::new(MAX_PROBE_PARALLELISM));
     let mut set = tokio::task::JoinSet::new();
     for cand in candidates {
-        let sem = std::sync::Arc::clone(&concurrency);
-        let existing_ref = std::sync::Arc::clone(&existing_arc);
+        let sem = Arc::clone(&concurrency);
+        let existing_ref = Arc::clone(&existing_arc);
+        let sentinel_ref = sentinel_meta.clone();
         set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return None;
             };
-            probe_single_candidate(cand, sentinel_meta, &existing_ref).await
+            probe_single_candidate(cand, sentinel_ref, &existing_ref).await
         });
     }
 
@@ -1500,12 +1570,104 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::watch;
 
-        // 1. Verify active sentinel registration lifecycle
+        // 1. Verify active sentinel registration lifecycle AND 15s tombstone window for late-arriving loops
         let sentinel = LoopbackProbeSentinel::start().await.unwrap();
         let sentinel_port = sentinel.port;
+        let sentinel_info = sentinel.probe_info();
+        assert!(!sentinel_info.loop_blocked.load(Ordering::Acquire));
         assert!(is_active_probe_sentinel_port(sentinel_port));
+        assert!(
+            sentinel_info.loop_blocked.load(Ordering::Acquire),
+            "intercepting sentinel port must set loop_blocked flag"
+        );
         drop(sentinel);
-        assert!(!is_active_probe_sentinel_port(sentinel_port));
+        // Immediately after Drop, tombstone window must KEEP blocking late-arriving CONNECT loops
+        assert!(
+            is_active_probe_sentinel_port_at(
+                sentinel_port,
+                Instant::now() + Duration::from_secs(1)
+            ),
+            "retired sentinel port must remain guarded during 15s tombstone window"
+        );
+        // After SENTINEL_TOMBSTONE_TTL expires, tombstone must be pruned cleanly
+        assert!(
+            !is_active_probe_sentinel_port_at(
+                sentinel_port,
+                Instant::now() + SENTINEL_TOMBSTONE_TTL + Duration::from_secs(1)
+            ),
+            "expired sentinel tombstone must be pruned after TTL"
+        );
+
+        // 1b. Eager-200 HTTP proxy that writes `200 Connection Established` BEFORE forwarding CONNECT into FlowX
+        //     must be rejected via `loop_blocked` (no bypass via Clash Global 200 fallback).
+        {
+            let disp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let disp_addr = disp_listener.local_addr().unwrap();
+            let eager_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let eager_addr = eager_listener.local_addr().unwrap();
+            let eager_task = tokio::spawn(async move {
+                while let Ok((mut client, _)) = eager_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let Ok(n) = client.read(&mut buf).await else {
+                            return;
+                        };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if !req.starts_with("CONNECT ") {
+                            return;
+                        }
+                        // Eagerly send 200 Connection Established BEFORE dialing FlowX upstream!
+                        let _ = client
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        if let Ok(mut up) = TcpStream::connect(disp_addr).await {
+                            let _ = up.write_all(&buf[..n]).await;
+                            let mut discard = [0u8; 256];
+                            let _ = up.read(&mut discard).await;
+                        }
+                        let _ = client.shutdown().await;
+                    });
+                }
+            });
+
+            let nodes = Arc::new(RwLock::new(HashMap::new()));
+            let cfg = DispatcherConfig {
+                bind_addr: disp_addr,
+                tracker: Arc::new(ProcessTracker::new()),
+                fake_ip_pool: Arc::new(FakeIpPool::new_default()),
+                upstream_dns: "223.5.5.5:53".parse().unwrap(),
+                rule_engine: Arc::new(RuleEngine::new(Vec::new(), Action::Direct)),
+                monitor: Arc::new(ConnectionManager::new()),
+                proxy_nodes: Arc::clone(&nodes),
+                proxy_chains: Arc::new(HashMap::new()),
+                self_ports: vec![disp_addr.port()],
+                in_flight: None,
+            };
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let dispatcher = StreamDispatcher::new(cfg);
+            let disp_task = tokio::spawn(async move {
+                let _ = dispatcher.run(disp_listener, sd_rx).await;
+            });
+
+            let cands = vec![ScanCandidate {
+                port: eager_addr.port(),
+                probe_addrs: vec![eager_addr],
+                pid: Some(4343),
+                process_name: Some("eager-loop.exe".to_string()),
+                app_hint: None,
+                source: CandidateSource::CommonPort,
+            }];
+            let resp = discover_local_proxies_with_candidates(cands, &nodes, None).await;
+            assert!(
+                resp.proxies.is_empty(),
+                "eager-200 HTTP proxy looping back into FlowX must be rejected by loop_blocked guard: {:?}",
+                resp.proxies
+            );
+
+            let _ = sd_tx.send(true);
+            eager_task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(1), disp_task).await;
+        }
 
         // 2. End-to-end test: a local HTTP proxy whose upstream forwards CONNECT to FlowX StreamDispatcher
         //    must be rejected in BOTH Direct mode (no false positive) and Proxy-to-self mode (no loop amplification).
@@ -1973,6 +2135,54 @@ mod tests {
             t_v6.abort();
         }
 
+        // 7. Consistent sentinel == None fail-closed behavior & SOCKS4 0x5C/0x5D auth detection
+        let (addr_global_200, t_global_200) = spawn_mock_http_connect("global_200_no_dial").await;
+        let (addr_407_only, t_407_only) = spawn_mock_http_connect("407").await;
+        assert_eq!(
+            probe_http_connect(addr_global_200, None).await,
+            ProtocolProbeHit::None,
+            "without sentinel, unverified HTTP 200 must fail closed symmetrically with SOCKS5/SOCKS4"
+        );
+        assert_eq!(
+            probe_http_connect(addr_407_only, None).await,
+            ProtocolProbeHit::Confirmed {
+                auth_required: true
+            },
+            "explicit HTTP 407 remains confirmed as auth_required even when sentinel is None"
+        );
+
+        let (addr_s4_5c, t_s4_5c) = spawn_mock_server(|mut s| async move {
+            let mut req = [0u8; 9];
+            if s.read_exact(&mut req).await.is_ok() && req[0] == 0x04 {
+                let _ = s.write_all(&[0x00, 0x5C, 0, 0, 0, 0, 0, 0]).await;
+            }
+        })
+        .await;
+        let (addr_s4_5d, t_s4_5d) = spawn_mock_server(|mut s| async move {
+            let mut req = [0u8; 9];
+            if s.read_exact(&mut req).await.is_ok() && req[0] == 0x04 {
+                let _ = s.write_all(&[0x00, 0x5D, 0, 0, 0, 0, 0, 0]).await;
+            }
+        })
+        .await;
+        let s4_sentinel = LoopbackProbeSentinel::start().await.unwrap();
+        let s4_info = s4_sentinel.probe_info();
+        assert_eq!(
+            probe_socks4(addr_s4_5c, Some(&s4_info)).await,
+            ProtocolProbeHit::Confirmed {
+                auth_required: true
+            },
+            "SOCKS4 0x5C identd failure should confirm as auth_required"
+        );
+        assert_eq!(
+            probe_socks4(addr_s4_5d, Some(&s4_info)).await,
+            ProtocolProbeHit::Confirmed {
+                auth_required: true
+            },
+            "SOCKS4 0x5D userid mismatch should confirm as auth_required"
+        );
+        drop(s4_sentinel);
+
         for t in [
             t_via_403,
             t_via_502,
@@ -1982,6 +2192,10 @@ mod tests {
             t_s5_stub,
             t_s4_reject,
             t_s5_sniff_delay,
+            t_global_200,
+            t_407_only,
+            t_s4_5c,
+            t_s4_5d,
         ] {
             t.abort();
         }
