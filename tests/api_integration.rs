@@ -2423,17 +2423,34 @@ impl CrossProcMockSocks5 {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
 
+        // 全部端口均须严格来自 `discover::COMMON_PROXY_PORTS`（由下方断言保证永不漂移）
         const CANDIDATE_COMMON_PORTS: &[u16] = &[
-            10811, 10810, 7899, 7898, 2081, 8866, 9150, 9050, 1084, 1083, 1082, 7893, 7892, 2080,
-            10809, 10808, 7891, 7897, 7890,
+            10811, 10810, 7899, 7898, 2081, 1086, 1088, 10800, 10801, 10802, 9150, 9050, 1082,
+            7893, 7892, 8888, 8889, 2080, 10809, 10808, 7891, 7897, 7890,
         ];
+        for &p in CANDIDATE_COMMON_PORTS {
+            assert!(
+                flowx::control::discover::is_common_proxy_port(p),
+                "test candidate port {p} must be present in COMMON_PROXY_PORTS"
+            );
+        }
         let exe = std::env::current_exe().expect("resolve current test binary");
+        let ipv6_supported = std::net::TcpListener::bind("[::1]:0").is_ok();
 
         for &port in CANDIDATE_COMMON_PORTS {
-            let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+            let Ok(probe_v4) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
                 continue;
             };
-            drop(probe);
+            // 若本机支持 IPv6 回环，同时确认 `[::1]:port` 未被真实 IPv6 代理占用，避免同端口竞争
+            if ipv6_supported {
+                let Ok(probe_v6) =
+                    std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port))
+                else {
+                    continue;
+                };
+                drop(probe_v6);
+            }
+            drop(probe_v4);
 
             let mut child = Command::new(&exe)
                 .args(["--exact", "test_helper_mock_socks5_child", "--nocapture"])
@@ -2577,8 +2594,10 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     let found_mock = parsed
         .proxies
         .iter()
-        .find(|p| p.port == mock_proxy.port)
-        .expect("discovered proxies must include cross-process mock SOCKS5 listener");
+        .find(|p| p.port == mock_proxy.port && p.pid == Some(mock_proxy.pid))
+        .expect(
+            "discovered proxies must include cross-process mock SOCKS5 listener by (port, pid)",
+        );
     assert_eq!(
         found_mock.server_addr,
         format!("127.0.0.1:{}", mock_proxy.port)
@@ -2624,8 +2643,8 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     let found_mock2 = parsed2
         .proxies
         .iter()
-        .find(|p| p.port == mock_proxy.port)
-        .expect("mock SOCKS5 must still be discovered after registering node");
+        .find(|p| p.port == mock_proxy.port && p.pid == Some(mock_proxy.pid))
+        .expect("mock SOCKS5 must still be discovered by (port, pid) after registering node");
     assert_eq!(found_mock2.existing_node_id, Some(mapped_node_id));
     assert_eq!(
         found_mock2.existing_node_name.as_deref(),

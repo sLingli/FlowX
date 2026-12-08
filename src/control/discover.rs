@@ -111,6 +111,11 @@ const COMMON_PROXY_PORTS: &[(u16, Option<&str>)] = &[
     (9150, Some("Tor Browser")),
 ];
 
+/// 判断给定端口是否属于内置常见本机代理端口集合。
+pub fn is_common_proxy_port(port: u16) -> bool {
+    COMMON_PROXY_PORTS.iter().any(|&(p, _)| p == port)
+}
+
 /// 当系统 TCP 监听表不可用时的精简降级端口集（控制总耗时在 3 秒预算内）。
 const FALLBACK_CORE_PORTS: &[u16] = &[
     7890, 7897, 7891, 10808, 10809, 2080, 1080, 1081, 10800, 12334, 20170, 8888,
