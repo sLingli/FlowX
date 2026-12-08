@@ -11,6 +11,8 @@ use crate::i18n::Locale;
 
 pub(super) const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) const API_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// 本地代理端口扫描（`GET /api/nodes/discover`）含前置进程表枚举 + 3s 并发探测预算，与 Web UI 保持一致使用 8s I/O 超时。
+pub(super) const API_SCAN_IO_TIMEOUT: Duration = Duration::from_secs(8);
 pub(super) const API_ELEVATE_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLI_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CLI_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -555,16 +557,27 @@ pub(super) async fn api_request_strict(
     api_request_strict_with_io_timeout(api_addr, locale, method, path, body, API_IO_TIMEOUT).await
 }
 
-pub(super) async fn api_request_or_offline(
+pub(super) async fn api_request_or_offline_with_io_timeout(
     opts: &GlobalCliOpts,
     method: &str,
     path: &str,
     body: Option<&Value>,
+    io_timeout: Duration,
 ) -> Result<Option<(u16, Value)>> {
     if opts.offline {
         return Ok(None);
     }
-    match api_request_raw(&opts.api_addr, opts.locale, method, path, body).await {
+    match api_request_raw_with_timeouts(
+        &opts.api_addr,
+        opts.locale,
+        method,
+        path,
+        body,
+        API_CONNECT_TIMEOUT,
+        io_timeout,
+    )
+    .await
+    {
         Ok(res) => Ok(Some(res)),
         Err(ApiTransportError::ConnectionRefused(_)) if !opts.api_explicit => Ok(None),
         Err(ApiTransportError::ConnectionRefused(msg)) => {
@@ -575,6 +588,15 @@ pub(super) async fn api_request_or_offline(
         }
         Err(ApiTransportError::Other(e)) => Err(e),
     }
+}
+
+pub(super) async fn api_request_or_offline(
+    opts: &GlobalCliOpts,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Option<(u16, Value)>> {
+    api_request_or_offline_with_io_timeout(opts, method, path, body, API_IO_TIMEOUT).await
 }
 
 #[derive(Debug)]

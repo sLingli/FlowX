@@ -9,7 +9,8 @@ use crate::cli::bridge::{
     load_offline_runtime_readonly, mutate_offline_runtime,
 };
 use crate::cli::http_client::{
-    ApiTransportError, SilentExitError, api_request_or_offline, api_request_raw, ensure_api_ok,
+    API_SCAN_IO_TIMEOUT, ApiTransportError, SilentExitError, api_request_or_offline,
+    api_request_or_offline_with_io_timeout, api_request_raw, ensure_api_ok,
 };
 use crate::control::discover::discover_local_proxies;
 use crate::control::node::{add_node, delete_node, list_nodes, patch_node, ping_address};
@@ -338,7 +339,14 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 },
             )?;
             let res: DiscoverProxiesResponse = if let Some((st, val)) =
-                api_request_or_offline(opts, "GET", "/api/nodes/discover", None).await?
+                api_request_or_offline_with_io_timeout(
+                    opts,
+                    "GET",
+                    "/api/nodes/discover",
+                    None,
+                    API_SCAN_IO_TIMEOUT,
+                )
+                .await?
             {
                 let v = ensure_api_ok(st, val)?;
                 serde_json::from_value(v)?
