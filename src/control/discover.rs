@@ -950,6 +950,8 @@ async fn probe_http_connect(
         };
         // 先验证本地回环哨兵口令回显，证明该端口真正打通了 HTTP CONNECT 隧道
         let mut matched = false;
+        let mut saw_early_close = false;
+        let mut saw_unmatched_data = false;
         if tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&sentinel.challenge))
             .await
             .is_ok_and(|r| r.is_ok())
@@ -963,24 +965,37 @@ async fn probe_http_connect(
                 }
                 let mut tmp = [0u8; 16];
                 match tokio::time::timeout(left, stream.read(&mut tmp)).await {
-                    Ok(Ok(0)) => break,
+                    Ok(Ok(0)) => {
+                        saw_early_close = true;
+                        break;
+                    }
                     Ok(Ok(n)) => resp.extend_from_slice(&tmp[..n]),
-                    _ => break,
+                    Ok(Err(_)) => {
+                        saw_early_close = true;
+                        break;
+                    }
+                    Err(_) => break,
                 }
             }
             if resp.len() >= sentinel.ack.len() && resp[..sentinel.ack.len()] == sentinel.ack {
                 matched = true;
+            } else if !resp.is_empty() {
+                saw_unmatched_data = true;
             }
+        } else {
+            saw_early_close = true;
         }
         if matched {
             return ProtocolProbeHit::Confirmed {
                 auth_required: false,
             };
         }
-        // 若本轮扫描期间已有探测流经上游回环进 FlowX 并被哨兵拦截，则拒绝未回显的 200 兜底，
-        // 封堵“先吐 200 Connection Established 再连接上游回环 FlowX”的假阳性绕过；
-        // 仅在无自环拦截时保留 Clash/Mihomo Global 模式 `200 Connection Established`（无 Web 正文头）兼容。
-        if sentinel.loop_blocked.load(Ordering::Acquire) {
+        // 未收到哨兵回显时仅对“隧道保持静默打开直至超时且自身独立哨兵未命中自环拦截”的
+        // Clash/Mihomo Global 模式 `200 Connection Established`（无 Web 正文头）放行：
+        // - 若对端在超时前即早闭/断开（`saw_early_close`），立刻拒绝以封堵先吐 200 再早闭的 TOCTOU 竞态；
+        // - 若对端吐出非哨兵字节（`saw_unmatched_data`），立刻拒绝；
+        // - 若该候选独享哨兵被 FlowX 拦截（`sentinel.loop_blocked`），立刻拒绝且不影响其它并发候选。
+        if saw_early_close || saw_unmatched_data || sentinel.loop_blocked.load(Ordering::Acquire) {
             return ProtocolProbeHit::None;
         }
         let reason_lower = reason.to_ascii_lowercase();
@@ -1069,11 +1084,17 @@ fn build_suggested_name(
 
 async fn probe_single_candidate(
     candidate: ScanCandidate,
-    sentinel: Option<SentinelProbeInfo>,
     existing_nodes: &[(u32, String, String)],
 ) -> Option<DiscoveredProxy> {
     let started = Instant::now();
     for &addr in &candidate.probe_addrs {
+        // 每个被探测候选地址独享一枚本地哨兵端口与独立的 `loop_blocked` 标志，
+        // 彻底隔离并发扫描中回环候选与健康 Clash/Mihomo Global 代理，避免交叉毒化。
+        let sentinel_guard = LoopbackProbeSentinel::start().await;
+        let sentinel = sentinel_guard
+            .as_ref()
+            .map(LoopbackProbeSentinel::probe_info);
+
         // 并发探测 SOCKS5 与 HTTP CONNECT（同时兼容 Mixed 端口，单次往返 <5ms）
         let (s5, http) = tokio::join!(
             probe_socks5(addr, sentinel.as_ref()),
@@ -1101,6 +1122,7 @@ async fn probe_single_candidate(
             supported.push("SOCKS4".to_string());
             s4_auth = Some(auth_required);
         }
+        drop(sentinel_guard);
 
         if supported.is_empty() {
             continue;
@@ -1177,22 +1199,16 @@ pub(crate) async fn discover_local_proxies_with_candidates(
     };
     let existing_arc = std::sync::Arc::new(existing_nodes);
 
-    let sentinel_guard = LoopbackProbeSentinel::start().await;
-    let sentinel_meta = sentinel_guard
-        .as_ref()
-        .map(LoopbackProbeSentinel::probe_info);
-
     let concurrency = Arc::new(Semaphore::new(MAX_PROBE_PARALLELISM));
     let mut set = tokio::task::JoinSet::new();
     for cand in candidates {
         let sem = Arc::clone(&concurrency);
         let existing_ref = Arc::clone(&existing_arc);
-        let sentinel_ref = sentinel_meta.clone();
         set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return None;
             };
-            probe_single_candidate(cand, sentinel_ref, &existing_ref).await
+            probe_single_candidate(cand, &existing_ref).await
         });
     }
 
@@ -1214,7 +1230,6 @@ pub(crate) async fn discover_local_proxies_with_candidates(
             }
         }
     }
-    drop(sentinel_guard);
 
     proxies.sort_by(|a, b| {
         let rank = |s: &str| match s {
@@ -1384,9 +1399,32 @@ mod tests {
                                 .await;
                         }
                         "global_200_no_dial" => {
+                            // 模拟 Clash/Mihomo Global 模式：先返回 200 Connection Established，
+                            // 保持隧道静默打开（远端拨号无法触达本机回环哨兵）直至客户端超时关闭。
                             let _ = s
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .await;
+                            let mut drain = [0u8; 64];
+                            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                                while s.read(&mut drain).await.is_ok_and(|n| n > 0) {}
+                            })
+                            .await;
+                        }
+                        "eager_200_early_close" => {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let _ = s.shutdown().await;
+                        }
+                        "eager_200_unmatched_body" => {
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nNOT_ACK!")
+                                .await;
+                            let mut drain = [0u8; 64];
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                while s.read(&mut drain).await.is_ok_and(|n| n > 0) {}
+                            })
+                            .await;
                         }
                         "web_200_html" => {
                             let _ = s
@@ -1810,8 +1848,11 @@ mod tests {
             assert!(std::net::TcpListener::bind(("127.0.0.1", sentinel_port)).is_err());
         }
 
-        // 1b. Eager-200 HTTP proxy that writes `200 Connection Established` BEFORE forwarding CONNECT into FlowX
-        //     must be rejected via `loop_blocked` (no bypass via Clash Global 200 fallback).
+        // 1b. Cross-candidate sentinel isolation + eager-200 hold-open loop rejection:
+        //     Scan BOTH an eager-200 HTTP proxy that loops into FlowX (and holds the client socket open past 450ms)
+        //     AND a healthy Clash/Mihomo Global HTTP proxy in the SAME batch.
+        //     The looping proxy MUST be rejected by its own isolated sentinel, while the healthy Global proxy
+        //     MUST still be confirmed (no cross-candidate `loop_blocked` poisoning).
         {
             let disp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let disp_addr = disp_listener.local_addr().unwrap();
@@ -1828,7 +1869,9 @@ mod tests {
                         if !req.starts_with("CONNECT ") {
                             return;
                         }
-                        // Eagerly send 200 Connection Established BEFORE dialing FlowX upstream!
+                        // Eagerly send 200 Connection Established BEFORE dialing FlowX upstream,
+                        // AND keep client socket open past SENTINEL_CONN_TIMEOUT so rejection MUST rely
+                        // on its own isolated `loop_blocked` flag rather than early EOF!
                         let _ = client
                             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                             .await;
@@ -1837,10 +1880,20 @@ mod tests {
                             let mut discard = [0u8; 256];
                             let _ = up.read(&mut discard).await;
                         }
-                        let _ = client.shutdown().await;
+                        let mut hold = [0u8; 64];
+                        let _ = tokio::time::timeout(Duration::from_millis(700), async {
+                            while client.read(&mut hold).await.is_ok_and(|k| k > 0) {}
+                        })
+                        .await;
                     });
                 }
             });
+
+            let (global_addr, global_guard) = spawn_mock_http_connect("global_200_no_dial").await;
+            let (early_close_addr, early_close_guard) =
+                spawn_mock_http_connect("eager_200_early_close").await;
+            let (unmatched_body_addr, unmatched_body_guard) =
+                spawn_mock_http_connect("eager_200_unmatched_body").await;
 
             let nodes = Arc::new(RwLock::new(HashMap::new()));
             let cfg = DispatcherConfig {
@@ -1861,23 +1914,56 @@ mod tests {
                 let _ = dispatcher.run(disp_listener, sd_rx).await;
             });
 
-            let cands = vec![ScanCandidate {
-                port: eager_addr.port(),
-                probe_addrs: vec![eager_addr],
-                pid: Some(4343),
-                process_name: Some("eager-loop.exe".to_string()),
-                app_hint: None,
-                source: CandidateSource::CommonPort,
-            }];
+            let cands = vec![
+                ScanCandidate {
+                    port: eager_addr.port(),
+                    probe_addrs: vec![eager_addr],
+                    pid: Some(4343),
+                    process_name: Some("eager-loop.exe".to_string()),
+                    app_hint: None,
+                    source: CandidateSource::CommonPort,
+                },
+                ScanCandidate {
+                    port: global_addr.port(),
+                    probe_addrs: vec![global_addr],
+                    pid: Some(4344),
+                    process_name: Some("mihomo.exe".to_string()),
+                    app_hint: Some("Clash / Mihomo".to_string()),
+                    source: CandidateSource::Both,
+                },
+                ScanCandidate {
+                    port: early_close_addr.port(),
+                    probe_addrs: vec![early_close_addr],
+                    pid: Some(4345),
+                    process_name: Some("eager-early-eof.exe".to_string()),
+                    app_hint: None,
+                    source: CandidateSource::CommonPort,
+                },
+                ScanCandidate {
+                    port: unmatched_body_addr.port(),
+                    probe_addrs: vec![unmatched_body_addr],
+                    pid: Some(4346),
+                    process_name: Some("eager-garbage.exe".to_string()),
+                    app_hint: None,
+                    source: CandidateSource::CommonPort,
+                },
+            ];
             let resp = discover_local_proxies_with_candidates(cands, &nodes, None).await;
-            assert!(
-                resp.proxies.is_empty(),
-                "eager-200 HTTP proxy looping back into FlowX must be rejected by loop_blocked guard: {:?}",
+            assert_eq!(
+                resp.proxies.len(),
+                1,
+                "only healthy Clash Global proxy should survive; looping/early-EOF/garbage 200 servers must be rejected without cross-candidate poisoning: {:?}",
                 resp.proxies
             );
+            assert_eq!(resp.proxies[0].port, global_addr.port());
+            assert_eq!(resp.proxies[0].protocol, "HTTP");
+            assert!(!resp.proxies[0].auth_required);
 
             let _ = sd_tx.send(true);
             eager_task.abort();
+            global_guard.abort();
+            early_close_guard.abort();
+            unmatched_body_guard.abort();
             let _ = tokio::time::timeout(Duration::from_secs(1), disp_task).await;
         }
 
