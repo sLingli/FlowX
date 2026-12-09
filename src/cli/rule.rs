@@ -8,6 +8,7 @@ use crate::cli::bridge::{
     RuleBackend, control_err_to_cli, load_offline_runtime_readonly, load_rule_backend,
     mutate_offline_runtime, offline_resolve_rule_id, resolve_rule_id_from_views,
 };
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_text};
 use crate::cli::http_client::{api_request_or_offline, api_request_strict, ensure_api_ok};
 use crate::control::rule::{add_rule, delete_rule, move_rule, patch_rule, toggle_rule};
 use crate::control::{
@@ -83,25 +84,7 @@ pub(super) async fn cmd_rule(opts: &GlobalCliOpts) -> Result<()> {
                 }
             } else {
                 for (idx, r) in indexed {
-                    let state_str = if r.enabled { "ON " } else { "OFF" };
-                    let apps = if r.apps.is_empty() { "*" } else { &r.apps };
-                    let targets = if r.targets.is_empty() {
-                        "*"
-                    } else {
-                        &r.targets
-                    };
-                    let ports = if r.ports.is_empty() { "*" } else { &r.ports };
-                    println!(
-                        "#{:<3} (id={:<3}) [{}] {:<18} action={:<16} apps={} | targets={} | ports={}",
-                        idx + 1,
-                        r.id,
-                        state_str,
-                        r.name,
-                        r.action,
-                        apps,
-                        targets,
-                        ports
-                    );
+                    println!("{}", format_rule_list_row(idx, &r));
                 }
             }
             Ok(())
@@ -504,5 +487,54 @@ pub(super) async fn cmd_rule(opts: &GlobalCliOpts) -> Result<()> {
             Ok(())
         }
         other => bail!("Unknown `flowx rule` subcommand '{}'", other),
+    }
+}
+
+fn format_rule_list_row(idx: usize, r: &RuleView) -> String {
+    let state_str = if r.enabled { "ON " } else { "OFF" };
+    let apps = if r.apps.is_empty() { "*" } else { &r.apps };
+    let targets = if r.targets.is_empty() {
+        "*"
+    } else {
+        &r.targets
+    };
+    let ports = if r.ports.is_empty() { "*" } else { &r.ports };
+    format!(
+        "#{:<3} (id={:<3}) [{}] {} action={} apps={} | targets={} | ports={}",
+        idx + 1,
+        r.id,
+        state_str,
+        fit_terminal_cell(&r.name, 18),
+        fit_terminal_cell(&r.action, 16),
+        sanitize_terminal_text(apps),
+        sanitize_terminal_text(targets),
+        sanitize_terminal_text(ports),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rule_list_row_sanitizes_and_aligns_columns() {
+        let row = format_rule_list_row(
+            0,
+            &RuleView {
+                id: 7,
+                name: "\x1b[33m\u{1F469}\u{200D}\u{1F4BB}规则名称超级长过头".to_string(),
+                enabled: true,
+                apps: "code.exe\u{202E};git.exe".to_string(),
+                targets: "*.github.com\n".to_string(),
+                ports: "443".to_string(),
+                action: "Proxy(#101)".to_string(),
+                action_type: "Proxy".to_string(),
+                node_id: Some(101),
+            },
+        );
+        assert_eq!(
+            row,
+            "#1   (id=7  ) [ON ] [33m\u{1F469}\u{200D}\u{1F4BB}规则名称...  action=Proxy(#101)      apps=code.exe;git.exe | targets=*.github.com | ports=443"
+        );
     }
 }

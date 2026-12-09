@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::cli::args::{ArgSpec, GlobalCliOpts, parse_flags_with_spec, resolve_id_arg};
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_text};
 use crate::cli::http_client::{SilentExitError, api_request_strict, ensure_api_ok};
 
 pub(super) async fn cmd_conn(opts: &GlobalCliOpts) -> Result<()> {
@@ -70,15 +71,7 @@ pub(super) async fn cmd_conn(opts: &GlobalCliOpts) -> Result<()> {
                 }
             } else {
                 for c in &filtered {
-                    println!(
-                        "#{:<5} {:<18} (pid={:<6}) -> {:<26} [{}] {}",
-                        c["id"].as_u64().unwrap_or(0),
-                        c["process_name"].as_str().unwrap_or("-"),
-                        c["pid"].as_u64().unwrap_or(0),
-                        c["target"].as_str().unwrap_or("-"),
-                        c["rule_name"].as_str().unwrap_or("-"),
-                        c["action"].as_str().unwrap_or("-")
-                    );
+                    println!("{}", format_conn_list_row(c));
                 }
             }
             Ok(())
@@ -159,4 +152,50 @@ pub(super) fn conn_matches_filter(
         }
     }
     true
+}
+
+fn format_conn_list_row(c: &Value) -> String {
+    let proc_clean = sanitize_terminal_text(c["process_name"].as_str().unwrap_or("-"));
+    let proc_display = if proc_clean.is_empty() {
+        "-"
+    } else {
+        proc_clean.as_str()
+    };
+    let target_clean = sanitize_terminal_text(c["target"].as_str().unwrap_or("-"));
+    let target_display = if target_clean.is_empty() {
+        "-"
+    } else {
+        target_clean.as_str()
+    };
+    format!(
+        "#{:<5} {} (pid={:<6}) -> {} [{}] {}",
+        c["id"].as_u64().unwrap_or(0),
+        fit_terminal_cell(proc_display, 18),
+        c["pid"].as_u64().unwrap_or(0),
+        fit_terminal_cell(target_display, 26),
+        sanitize_terminal_text(c["rule_name"].as_str().unwrap_or("-")),
+        sanitize_terminal_text(c["action"].as_str().unwrap_or("-")),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_conn_list_row_sanitizes_control_bidi_and_bounds_widths() {
+        let row = format_conn_list_row(&json!({
+            "id": 42,
+            "process_name": "\x1b[31m#\u{FE0F}\u{20E3}super_long_evil\u{202E}proc.exe",
+            "pid": 1234,
+            "target": "sub.very-long-domain.example.com:443\r\n",
+            "rule_name": "\u{202E}Rule\x07",
+            "action": "Proxy(#101)\x1b[0m"
+        }));
+        assert_eq!(
+            row,
+            "#42    [31m#\u{FE0F}\u{20E3}super_lon... (pid=1234  ) -> sub.very-long-domain.ex... [Rule] Proxy(#101)[0m"
+        );
+    }
 }

@@ -2,6 +2,7 @@ mod args;
 mod autostart;
 mod bridge;
 mod conn;
+mod display;
 mod http_client;
 mod node;
 mod rule;

@@ -8,6 +8,7 @@ use crate::cli::bridge::{
     DEFAULT_SELF_PORTS, control_err_to_cli, load_offline_nodes_readonly_optional,
     load_offline_runtime_readonly, mutate_offline_runtime,
 };
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_text};
 use crate::cli::http_client::{
     API_SCAN_IO_TIMEOUT, ApiTransportError, SilentExitError, api_request_or_offline,
     api_request_or_offline_with_io_timeout, api_request_raw, ensure_api_ok,
@@ -55,15 +56,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 println!("No proxy nodes configured.");
             } else {
                 for n in list {
-                    let auth = if n.auth_configured {
-                        "auth=yes"
-                    } else {
-                        "auth=no"
-                    };
-                    println!(
-                        "#{:<4} {:<18} {:<8} {:<22} ({})",
-                        n.id, n.name, n.protocol, n.server_addr, auth
-                    );
+                    println!("{}", format_node_list_row(&n));
                 }
             }
             Ok(())
@@ -128,7 +121,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 println!(
                     "Added proxy node #{} ({})",
                     res_val["id"].as_u64().unwrap_or(0),
-                    name
+                    sanitize_terminal_text(&name)
                 );
             }
             Ok(())
@@ -208,7 +201,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
             if opts.json_output {
                 println!("{}", serde_json::to_string_pretty(&res_val)?);
             } else if let Some(ref n) = name {
-                println!("Updated proxy node #{} ({})", id, n);
+                println!("Updated proxy node #{} ({})", id, sanitize_terminal_text(n));
             } else {
                 println!("Updated proxy node #{}", id);
             }
@@ -318,7 +311,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 println!(
                     "Node #{} unreachable: {}",
                     id,
-                    res_val["message"].as_str().unwrap_or("failed")
+                    sanitize_terminal_text(res_val["message"].as_str().unwrap_or("failed"))
                 );
             }
             let _ = std::io::stdout().flush();
@@ -510,23 +503,7 @@ async fn ping_all_nodes(opts: &GlobalCliOpts) -> Result<()> {
         println!("No proxy nodes configured.");
     } else {
         for r in summary["results"].as_array().into_iter().flatten() {
-            let id = r["id"].as_u64().unwrap_or(0);
-            let name = r["name"].as_str().unwrap_or("-");
-            if r["ok"].as_bool().unwrap_or(false) {
-                println!(
-                    "Node #{:<4} {:<18} reachable: {} ms",
-                    id,
-                    name,
-                    r["latency_ms"].as_u64().unwrap_or(0)
-                );
-            } else {
-                println!(
-                    "Node #{:<4} {:<18} unreachable: {}",
-                    id,
-                    name,
-                    r["message"].as_str().unwrap_or("failed")
-                );
-            }
+            println!("{}", format_ping_all_row(r));
         }
         println!("Ping all complete: {}/{} reachable.", reachable, total);
     }
@@ -538,227 +515,45 @@ async fn ping_all_nodes(opts: &GlobalCliOpts) -> Result<()> {
     Ok(())
 }
 
-/// 过滤终端控制字符（C0/C1/DEL）、零宽格式字符以及 Unicode 双向排版控制符与行分隔符，
-/// 防止恶意进程名触发终端转义、文本欺骗或列宽错位。
-fn sanitize_terminal_text(input: &str) -> String {
-    input
-        .chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{00AD}'
-                        | '\u{061C}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-        .collect()
-}
-
-fn is_zero_width_combining(c: char) -> bool {
-    let cp = c as u32;
-    matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x0591..=0x05BD
-            | 0x05BF
-            | 0x05C1..=0x05C2
-            | 0x05C4..=0x05C5
-            | 0x05C7
-            | 0x0610..=0x061A
-            | 0x064B..=0x065F
-            | 0x0670
-            | 0x06D6..=0x06DC
-            | 0x06DF..=0x06E4
-            | 0x06E7..=0x06E8
-            | 0x06EA..=0x06ED
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0x302A..=0x302D
-            | 0x3099..=0x309A
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0x1F3FB..=0x1F3FF
-            | 0xE0100..=0xE01EF
-    )
-}
-
-fn is_regional_indicator(c: char) -> bool {
-    matches!(c as u32, 0x1F1E6..=0x1F1FF)
-}
-
-fn is_bmp_emoji_presentation(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x231A..=0x231B
-            | 0x23E9..=0x23EC
-            | 0x23F0
-            | 0x23F3
-            | 0x25FD..=0x25FE
-            | 0x2614..=0x2615
-            | 0x2648..=0x2653
-            | 0x267F
-            | 0x2693
-            | 0x26A1
-            | 0x26AA..=0x26AB
-            | 0x26BD..=0x26BE
-            | 0x26C4..=0x26C5
-            | 0x26CE
-            | 0x26D4
-            | 0x26EA
-            | 0x26F2..=0x26F3
-            | 0x26F5
-            | 0x26FA
-            | 0x26FD
-            | 0x2705
-            | 0x270A..=0x270B
-            | 0x2728
-            | 0x274C
-            | 0x274E
-            | 0x2753..=0x2755
-            | 0x2757
-            | 0x2795..=0x2797
-            | 0x27B0
-            | 0x27BF
-            | 0x2B1B..=0x2B1C
-            | 0x2B50
-            | 0x2B55
-    )
-}
-
-fn is_vs16_emoji_promotable(cp: u32) -> bool {
-    matches!(
-        cp,
-        0x00A9 | 0x00AE | 0x2000..=0x2BFF | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF
-    )
-}
-
-fn char_display_width(c: char) -> usize {
-    if is_zero_width_combining(c) {
-        return 0;
-    }
-    let cp = c as u32;
-    if is_bmp_emoji_presentation(cp)
-        || matches!(
-            cp,
-            0x1100..=0x115F
-                | 0x2E80..=0xA4CF
-                | 0xAC00..=0xD7A3
-                | 0xF900..=0xFAFF
-                | 0xFE10..=0xFE19
-                | 0xFE30..=0xFE6F
-                | 0xFF00..=0xFF60
-                | 0xFFE0..=0xFFE6
-                | 0x1F004
-                | 0x1F0CF
-                | 0x1F18E
-                | 0x1F191..=0x1F19A
-                | 0x1F1E6..=0x1F1FF
-                | 0x1F201..=0x1F202
-                | 0x1F21A
-                | 0x1F22F
-                | 0x1F232..=0x1F23A
-                | 0x1F250..=0x1F251
-                | 0x1F300..=0x1FAFF
-                | 0x20000..=0x2FFFD
-                | 0x30000..=0x3FFFD
-        )
-    {
-        2
+fn format_node_list_row(n: &ProxyNodeView) -> String {
+    let auth = if n.auth_configured {
+        "auth=yes"
     } else {
-        1
-    }
+        "auth=no"
+    };
+    format!(
+        "#{:<4} {} {} {} ({})",
+        n.id,
+        fit_terminal_cell(&n.name, 18),
+        fit_terminal_cell(&n.protocol, 8),
+        fit_terminal_cell(&n.server_addr, 22),
+        auth
+    )
 }
 
-/// 按显示簇切分字符串并计算每簇终端列宽：
-/// - 区域指示符国旗对（如 `🇺🇸`）合并为单个 2 宽簇，截断时不拆半；
-/// - 基字符与后续组合变音符、日文浊音符（`U+3099..=U+309A`）、Emoji 肤色修饰符（`U+1F3FB..=U+1F3FF`）
-///   及变体选择符（`VS15`/`VS16`）合为一簇，且 `VS16` 会把可升格文本符号提升为 2 宽 Emoji。
-fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
-    let mut clusters = Vec::new();
-    let mut iter = s.char_indices().peekable();
-    while let Some((start, first)) = iter.next() {
-        let mut end = start + first.len_utf8();
-        let mut width = char_display_width(first);
-
-        if is_regional_indicator(first)
-            && let Some(&(_, next_c)) = iter.peek()
-            && is_regional_indicator(next_c)
-        {
-            let (ni, nc) = iter.next().unwrap();
-            end = ni + nc.len_utf8();
-            width = 2;
-        }
-
-        let mut has_vs16 = false;
-        let mut has_vs15 = false;
-        while let Some(&(_, next_c)) = iter.peek() {
-            if !is_zero_width_combining(next_c) {
-                break;
-            }
-            let (ni, nc) = iter.next().unwrap();
-            end = ni + nc.len_utf8();
-            if nc == '\u{FE0F}' {
-                has_vs16 = true;
-            } else if nc == '\u{FE0E}' {
-                has_vs15 = true;
-            }
-        }
-
-        if has_vs16 && is_vs16_emoji_promotable(first as u32) {
-            width = 2;
-        } else if has_vs15 && is_bmp_emoji_presentation(first as u32) {
-            width = 1;
-        }
-
-        clusters.push((&s[start..end], width));
+fn format_ping_all_row(r: &Value) -> String {
+    let id = r["id"].as_u64().unwrap_or(0);
+    let name_clean = sanitize_terminal_text(r["name"].as_str().unwrap_or("-"));
+    let name_display = if name_clean.is_empty() {
+        "-"
+    } else {
+        name_clean.as_str()
+    };
+    if r["ok"].as_bool().unwrap_or(false) {
+        format!(
+            "Node #{:<4} {} reachable: {} ms",
+            id,
+            fit_terminal_cell(name_display, 18),
+            r["latency_ms"].as_u64().unwrap_or(0)
+        )
+    } else {
+        format!(
+            "Node #{:<4} {} unreachable: {}",
+            id,
+            fit_terminal_cell(name_display, 18),
+            sanitize_terminal_text(r["message"].as_str().unwrap_or("failed"))
+        )
     }
-    clusters
-}
-
-#[cfg(test)]
-fn str_display_width(s: &str) -> usize {
-    split_display_clusters(s).into_iter().map(|(_, w)| w).sum()
-}
-
-/// 清洗并按固定终端显示列宽截断/填充单元格，超宽时追加 `...` 且绝不突破列宽边界或拆断多码点簇。
-fn fit_terminal_cell(input: &str, col_width: usize) -> String {
-    let clean = sanitize_terminal_text(input);
-    let clusters = split_display_clusters(&clean);
-    let total_w: usize = clusters.iter().map(|(_, w)| *w).sum();
-    if total_w <= col_width {
-        let mut out = clean;
-        for _ in 0..(col_width - total_w) {
-            out.push(' ');
-        }
-        return out;
-    }
-
-    let suffix = if col_width >= 3 { "..." } else { "" };
-    let budget = col_width.saturating_sub(suffix.len());
-    let mut out = String::new();
-    let mut used = 0usize;
-    for (cluster, cw) in clusters {
-        if cw > 0 && used + cw > budget {
-            break;
-        }
-        if cw == 0 && out.is_empty() {
-            continue;
-        }
-        out.push_str(cluster);
-        used += cw;
-    }
-    out.push_str(suffix);
-    used += suffix.len();
-    for _ in 0..col_width.saturating_sub(used) {
-        out.push(' ');
-    }
-    out
 }
 
 fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
@@ -795,6 +590,7 @@ fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::display::str_display_width;
     use crate::control::DiscoveredProxy;
 
     #[test]
@@ -865,6 +661,31 @@ mod tests {
         assert_eq!(
             row,
             "8888   [::1]:8888            SOCKS5 (Mixed)   no    12ms     [2Jevilproxy🚀.exe   Fiddler / Charles (88... configured (#7)"
+        );
+
+        let node_row = format_node_list_row(&ProxyNodeView {
+            id: 101,
+            name: "\x1b[31m1\u{FE0F}\u{20E3}超级代理节点名称过长".to_string(),
+            protocol: "SOCKS5".to_string(),
+            server_addr: "127.0.0.1:10808".to_string(),
+            username: None,
+            password_configured: false,
+            auth_configured: true,
+        });
+        assert_eq!(
+            node_row,
+            "#101  [31m1\u{FE0F}\u{20E3}超级代理...  SOCKS5   127.0.0.1:10808        (auth=yes)"
+        );
+
+        let ping_row = format_ping_all_row(&json!({
+            "id": 9,
+            "name": "\u{202E}\u{1F469}\u{200D}\u{1F4BB}节点",
+            "ok": false,
+            "message": "\x1b[31mtimeout\n"
+        }));
+        assert_eq!(
+            ping_row,
+            "Node #9    \u{1F469}\u{200D}\u{1F4BB}节点             unreachable: [31mtimeout"
         );
     }
 }
