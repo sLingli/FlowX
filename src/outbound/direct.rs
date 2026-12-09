@@ -107,13 +107,19 @@ pub(crate) fn check_direct_ips_violation(
     }) {
         return Some(DirectIpViolation::FakeIp(fake_ip));
     }
-    if self_ports.contains(&port) || crate::control::discover::is_active_probe_sentinel_port(port) {
+    let is_self_port = self_ports.contains(&port);
+    let is_sentinel =
+        !is_self_port && crate::control::discover::is_active_probe_sentinel_port(port);
+    if is_self_port || is_sentinel {
         let local_ips = local_interface_ips();
         if let Some(bad_ip) = ips
             .iter()
             .copied()
             .find(|ip| is_local_or_loopback_ip(*ip, &local_ips))
         {
+            if is_sentinel {
+                crate::control::discover::mark_sentinel_loop_blocked(port);
+            }
             return Some(DirectIpViolation::SelfLoop(bad_ip));
         }
     }

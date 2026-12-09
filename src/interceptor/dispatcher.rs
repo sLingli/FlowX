@@ -326,24 +326,42 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// 判断目标是否指向 FlowX 自身的服务端口或活跃的本机探测哨兵端口（防止自连回环）
+/// 判断目标是否指向 FlowX 自身的服务端口或活跃的本机探测哨兵端口（防止自连回环）。
+/// 先纯查询端口匹配，再核验目标地址是否为本机/回环，仅在确认自环命中哨兵端口后才标记 `loop_blocked`，
+/// 避免公网连接恰好复用同一端口时误污染扫描状态。
 fn is_self_target(target: &TargetAddr, server_addr: &SocketAddr, self_ports: &[u16]) -> bool {
     let port = target.port();
-    if !self_ports.contains(&port) && !crate::control::discover::is_active_probe_sentinel_port(port)
-    {
+    let is_self_port = self_ports.contains(&port);
+    let is_sentinel =
+        !is_self_port && crate::control::discover::is_active_probe_sentinel_port(port);
+    if !is_self_port && !is_sentinel {
         return false;
     }
-    if target.is_loopback_or_unspecified() {
-        return true;
-    }
-    if let TargetAddr::Ip(addr) = target {
+    let is_local = if target.is_loopback_or_unspecified() {
+        true
+    } else if let TargetAddr::Ip(addr) = target {
         if addr.ip() == server_addr.ip() {
-            return true;
+            true
+        } else {
+            let local_ips = local_interface_ips();
+            is_local_or_loopback_ip(addr.ip(), &local_ips)
         }
-        let local_ips = local_interface_ips();
-        return is_local_or_loopback_ip(addr.ip(), &local_ips);
+    } else {
+        false
+    };
+    if is_local && is_sentinel {
+        crate::control::discover::mark_sentinel_loop_blocked(port);
     }
-    false
+    is_local
+}
+
+#[cfg(test)]
+pub(crate) fn check_is_self_target_for_test(
+    target: &TargetAddr,
+    server_addr: &SocketAddr,
+    self_ports: &[u16],
+) -> bool {
+    is_self_target(target, server_addr, self_ports)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -744,18 +762,7 @@ async fn handle_connection(
         )
     })??;
 
-    // 2. Reverse lookup caller process via TCP 4-tuple (async non-blocking)
-    let proc_info = config
-        .tracker
-        .find_by_connection_async(peer_addr, server_addr)
-        .await;
-    let proc_name = proc_info
-        .as_ref()
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| crate::i18n::UNKNOWN_PROCESS.to_string());
-    let pid = proc_info.as_ref().map(|p| p.pid).unwrap_or(0);
-
-    // 3. If target is Fake-IP (IPv4 or IPv4-mapped IPv6), restore original domain (prevent DNS leak, let upstream proxy resolve)
+    // 2. If target is Fake-IP (IPv4 or IPv4-mapped IPv6), restore original domain (prevent DNS leak, let upstream proxy resolve)
     let (target, direct_dns_overrides) = match &target {
         TargetAddr::Ip(addr) if config.fake_ip_pool.is_fake_ip_addr(addr.ip()) => {
             match config.fake_ip_pool.restore_ip_with_dns_list(addr.ip()) {
@@ -776,19 +783,26 @@ async fn handle_connection(
         _ => (target, Vec::new()),
     };
 
-    // 4. Loop prevention: reject requests targeting FlowX internal service ports
+    // 3. Loop prevention BEFORE process-table lookup: immediately reject requests targeting FlowX internal
+    //    service ports or active probe sentinel ports without blocking on GetExtendedTcpTable (matches
+    //    `dispatch_transparent_stream` fast-path and eliminates TOCTOU lag against probe sentinel checks).
     if is_self_target(&target, &server_addr, &config.self_ports) {
         inbound::send_failure(&mut local_stream, kind, true)
             .await
             .ok();
         bail!(
-            "Loopback request rejected: {} (PID {}) attempted to access internal port {}:{}",
-            proc_name,
-            pid,
+            "Loopback request rejected: peer {} attempted to access internal port {}:{}",
+            peer_addr,
             target.host_string(),
             target.port()
         );
     }
+
+    // 4. Reverse lookup caller process via TCP 4-tuple (async non-blocking)
+    let proc_info = config
+        .tracker
+        .find_by_connection_async(peer_addr, server_addr)
+        .await;
 
     let route_ip = match &target {
         TargetAddr::Ip(addr) => Some(addr.ip()),

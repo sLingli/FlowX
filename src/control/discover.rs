@@ -25,52 +25,179 @@ const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 对非 TLS/HTTP 载荷会等待 ~200ms 嗅探窗口后才转发，因此留出 450ms 裕量避免误超时。
 const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(450);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
-/// 已退役哨兵端口的墓碑保留窗口：防止扫描超时/结束后，慢速代理缓冲中的迟到 `CONNECT` 环回 FlowX 时绕过自环拦截。
-const SENTINEL_TOMBSTONE_TTL: Duration = Duration::from_secs(15);
+/// 已退役哨兵端口的墓碑保留窗口：在 5 秒内由已克隆的 `std::net::TcpListener` 继续占位，
+/// 既阻断慢速代理缓冲中的迟到 `CONNECT` 环回 FlowX，又从内核层面杜绝 OS 提前将该临时端口重分配给其它本地服务或测试。
+const SENTINEL_TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 
 struct SentinelPortEntry {
     id: u64,
     port: u16,
     retired_at: Option<Instant>,
     loop_blocked: Arc<AtomicBool>,
+    _parked_listener: Option<std::net::TcpListener>,
+}
+
+struct SentinelPortRegistry {
+    count: AtomicUsize,
+    entries: Mutex<Vec<SentinelPortEntry>>,
+}
+
+impl SentinelPortRegistry {
+    fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn prune_expired_at(&self, now: Instant) -> Option<Instant> {
+        let mut expired = Vec::new();
+        let next_expiry = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < guard.len() {
+                let is_expired = guard[i]
+                    .retired_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= SENTINEL_TOMBSTONE_TTL);
+                if is_expired {
+                    expired.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            self.count.store(guard.len(), Ordering::Release);
+            guard
+                .iter()
+                .filter_map(|e| e.retired_at.map(|t| t + SENTINEL_TOMBSTONE_TTL))
+                .min()
+        };
+        // 在释放锁后再销毁占位套接字，避免锁内触发 OS 关闭句柄开销
+        drop(expired);
+        next_expiry
+    }
+
+    fn register(
+        &self,
+        port: u16,
+        parked_listener: Option<std::net::TcpListener>,
+        now: Instant,
+    ) -> (u64, Arc<AtomicBool>) {
+        let id = SENTINEL_ENTRY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let loop_blocked = Arc::new(AtomicBool::new(false));
+        let _ = self.prune_expired_at(now);
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.push(SentinelPortEntry {
+            id,
+            port,
+            retired_at: None,
+            loop_blocked: Arc::clone(&loop_blocked),
+            _parked_listener: parked_listener,
+        });
+        self.count.store(guard.len(), Ordering::Release);
+        (id, loop_blocked)
+    }
+
+    fn retire(&self, id: u64, now: Instant) {
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.iter_mut().find(|e| e.id == id) {
+                entry.retired_at = Some(now);
+            }
+        }
+        let _ = self.prune_expired_at(now);
+    }
+
+    /// 纯只读端口查询（不产生 `loop_blocked` 副作用），供调用方先判断目标端口后再核验目的 IP 局域性。
+    fn contains_port_at(&self, port: u16, now: Instant) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let _ = self.prune_expired_at(now);
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|e| e.port == port)
+    }
+
+    /// 仅在调用方已确认目的地址为本机/回环自环后调用，且只标记尚未退役的活跃哨兵条目。
+    fn mark_loop_blocked_at(&self, port: u16, now: Instant) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let _ = self.prune_expired_at(now);
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut marked = false;
+        for entry in guard.iter() {
+            if entry.port == port && entry.retired_at.is_none() {
+                entry.loop_blocked.store(true, Ordering::Release);
+                marked = true;
+            }
+        }
+        marked
+    }
 }
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SENTINEL_ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_SENTINEL_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_SENTINEL_PORTS: LazyLock<Mutex<Vec<SentinelPortEntry>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static SENTINEL_PRUNE_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_SENTINEL_REGISTRY: LazyLock<SentinelPortRegistry> =
+    LazyLock::new(SentinelPortRegistry::new);
 
-fn prune_expired_sentinels(entries: &mut Vec<SentinelPortEntry>, now: Instant) {
-    entries.retain(|e| {
-        e.retired_at
-            .is_none_or(|t| now.saturating_duration_since(t) < SENTINEL_TOMBSTONE_TTL)
-    });
-    ACTIVE_SENTINEL_COUNT.store(entries.len(), Ordering::Release);
-}
-
-fn is_active_probe_sentinel_port_at(port: u16, now: Instant) -> bool {
-    if ACTIVE_SENTINEL_COUNT.load(Ordering::Acquire) == 0 {
-        return false;
+fn schedule_global_sentinel_prune() {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if SENTINEL_PRUNE_SCHEDULED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
     }
-    let mut guard = ACTIVE_SENTINEL_PORTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    prune_expired_sentinels(&mut guard, now);
-    let mut hit = false;
-    for entry in guard.iter() {
-        if entry.port == port {
-            entry.loop_blocked.store(true, Ordering::Release);
-            hit = true;
+    handle.spawn(async move {
+        struct ResetPruneFlagGuard;
+        impl Drop for ResetPruneFlagGuard {
+            fn drop(&mut self) {
+                SENTINEL_PRUNE_SCHEDULED.store(false, Ordering::Release);
+            }
         }
-    }
-    hit
+        let _reset_guard = ResetPruneFlagGuard;
+        loop {
+            match ACTIVE_SENTINEL_REGISTRY.prune_expired_at(Instant::now()) {
+                Some(next_expiry) => {
+                    let wait = next_expiry
+                        .saturating_duration_since(Instant::now())
+                        .saturating_add(Duration::from_millis(25));
+                    tokio::time::sleep(wait).await;
+                }
+                None => {
+                    SENTINEL_PRUNE_SCHEDULED.store(false, Ordering::Release);
+                    // 双重检查：若释放标志瞬间又有新退役条目入队，补抢一次避免漏调度
+                    if ACTIVE_SENTINEL_REGISTRY
+                        .prune_expired_at(Instant::now())
+                        .is_some()
+                        && SENTINEL_PRUNE_SCHEDULED
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+    });
 }
 
-/// 检查指定端口是否为当前进程内活跃或处于墓碑保护窗口内的本机代理探测哨兵端口。
-/// 当无活跃及墓碑条目时仅做单次 `Acquire` 原子读取，零锁开销；扫描期与退役后 15 秒内供 `StreamDispatcher` 与直连出站同步拦截自环流量。
+/// 纯只读检查指定端口是否为当前进程内活跃或处于 5 秒占位墓碑窗口内的本机代理探测哨兵端口。
+/// 当无活跃及墓碑条目时仅做单次 `Acquire` 原子读取，零锁开销且不会误污染 `loop_blocked`。
 pub(crate) fn is_active_probe_sentinel_port(port: u16) -> bool {
-    is_active_probe_sentinel_port_at(port, Instant::now())
+    ACTIVE_SENTINEL_REGISTRY.contains_port_at(port, Instant::now())
+}
+
+/// 在 `StreamDispatcher` 或直连出站已确认目标 IP/主机为本机或回环后，标记对应活跃哨兵发生自环拦截。
+pub(crate) fn mark_sentinel_loop_blocked(port: u16) {
+    let _ = ACTIVE_SENTINEL_REGISTRY.mark_loop_blocked_at(port, Instant::now());
 }
 
 struct ActiveSentinelPortGuard {
@@ -79,34 +206,17 @@ struct ActiveSentinelPortGuard {
 }
 
 impl ActiveSentinelPortGuard {
-    fn register(port: u16) -> Self {
-        let id = SENTINEL_ENTRY_SEQ.fetch_add(1, Ordering::Relaxed);
-        let loop_blocked = Arc::new(AtomicBool::new(false));
-        let mut guard = ACTIVE_SENTINEL_PORTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        prune_expired_sentinels(&mut guard, Instant::now());
-        guard.push(SentinelPortEntry {
-            id,
-            port,
-            retired_at: None,
-            loop_blocked: Arc::clone(&loop_blocked),
-        });
-        ACTIVE_SENTINEL_COUNT.store(guard.len(), Ordering::Release);
+    fn register(port: u16, parked_listener: Option<std::net::TcpListener>) -> Self {
+        let (id, loop_blocked) =
+            ACTIVE_SENTINEL_REGISTRY.register(port, parked_listener, Instant::now());
         Self { id, loop_blocked }
     }
 }
 
 impl Drop for ActiveSentinelPortGuard {
     fn drop(&mut self) {
-        let now = Instant::now();
-        let mut guard = ACTIVE_SENTINEL_PORTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.iter_mut().find(|e| e.id == self.id) {
-            entry.retired_at = Some(now);
-        }
-        prune_expired_sentinels(&mut guard, now);
+        ACTIVE_SENTINEL_REGISTRY.retire(self.id, Instant::now());
+        schedule_global_sentinel_prune();
     }
 }
 
@@ -535,8 +645,8 @@ struct SentinelProbeInfo {
 
 /// 扫描期内专属的本机回环回显哨兵：
 /// - 仅绑定 `127.0.0.1:0`，零外网出站流量；
-/// - 收到本次扫描唯一 8 字节挑战口令后回显对应 8 字节应答口令即关闭；
-/// - `Drop` 时立即中止后台接受任务，并将哨兵端口保留 15 秒墓碑窗口防止慢速代理迟到回环。
+/// - 收到本次探测唯一 8 字节挑战口令后回显对应 8 字节应答口令即关闭；
+/// - `Drop` 时立即中止后台接受任务，并由克隆的占位 `std::net::TcpListener` 保持 5 秒墓碑窗口防止 OS 重用端口与慢速迟到回环。
 struct LoopbackProbeSentinel {
     port: u16,
     challenge: [u8; 8],
@@ -556,10 +666,13 @@ impl LoopbackProbeSentinel {
     }
 
     async fn start() -> Option<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
-        let port = listener.local_addr().ok()?.port();
-        // 先注册活跃哨兵端口再启动 accept 任务，确保任何通过 FlowX 绕回的探测流均被自环防护立即拦截
-        let port_guard = ActiveSentinelPortGuard::register(port);
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        std_listener.set_nonblocking(true).ok()?;
+        let port = std_listener.local_addr().ok()?.port();
+        let parked_std = std_listener.try_clone().ok()?;
+        let listener = TcpListener::from_std(std_listener).ok()?;
+        // 先注册活跃哨兵端口（连同占位句柄）再启动 accept 任务，确保任何通过 FlowX 绕回的探测流均被自环防护立即拦截
+        let port_guard = ActiveSentinelPortGuard::register(port, Some(parked_std));
         let seq = SENTINEL_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1570,33 +1683,132 @@ mod tests {
         use std::sync::Arc;
         use tokio::sync::watch;
 
-        // 1. Verify active sentinel registration lifecycle AND 15s tombstone window for late-arriving loops
-        let sentinel = LoopbackProbeSentinel::start().await.unwrap();
-        let sentinel_port = sentinel.port;
-        let sentinel_info = sentinel.probe_info();
-        assert!(!sentinel_info.loop_blocked.load(Ordering::Acquire));
-        assert!(is_active_probe_sentinel_port(sentinel_port));
-        assert!(
-            sentinel_info.loop_blocked.load(Ordering::Acquire),
-            "intercepting sentinel port must set loop_blocked flag"
-        );
-        drop(sentinel);
-        // Immediately after Drop, tombstone window must KEEP blocking late-arriving CONNECT loops
-        assert!(
-            is_active_probe_sentinel_port_at(
-                sentinel_port,
-                Instant::now() + Duration::from_secs(1)
-            ),
-            "retired sentinel port must remain guarded during 15s tombstone window"
-        );
-        // After SENTINEL_TOMBSTONE_TTL expires, tombstone must be pruned cleanly
-        assert!(
-            !is_active_probe_sentinel_port_at(
-                sentinel_port,
-                Instant::now() + SENTINEL_TOMBSTONE_TTL + Duration::from_secs(1)
-            ),
-            "expired sentinel tombstone must be pruned after TTL"
-        );
+        // 1. Verify SentinelPortRegistry lifecycle in an isolated local instance (never mutating global state
+        //    with future timestamps across parallel tests): pure query, active-only loop_blocked marking,
+        //    5s tombstone retention/expiry, and parked listener blocking OS port reuse.
+        {
+            let local_reg = SentinelPortRegistry::new();
+            let t0 = Instant::now();
+            let parked = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p_port = parked.local_addr().unwrap().port();
+            let (id, lb) = local_reg.register(p_port, Some(parked), t0);
+
+            // Pure contains_port_at must NOT mutate loop_blocked (e.g., public IP sharing same port)
+            assert!(local_reg.contains_port_at(p_port, t0));
+            assert!(
+                !lb.load(Ordering::Acquire),
+                "pure sentinel port query must not poison loop_blocked"
+            );
+
+            // Confirmed loopback interception sets loop_blocked on active entry
+            assert!(local_reg.mark_loop_blocked_at(p_port, t0));
+            assert!(lb.load(Ordering::Acquire));
+
+            // Retire: tombstone stays guarded, parked listener prevents OS port reuse, and retired entry ignores marking
+            lb.store(false, Ordering::Release);
+            local_reg.retire(id, t0);
+            assert!(
+                std::net::TcpListener::bind(("127.0.0.1", p_port)).is_err(),
+                "parked tombstone listener must prevent OS from reassigning sentinel port during TTL"
+            );
+            assert!(local_reg.contains_port_at(p_port, t0 + Duration::from_secs(1)));
+            assert!(
+                !local_reg.mark_loop_blocked_at(p_port, t0 + Duration::from_secs(1)),
+                "retired tombstone entry must not mark loop_blocked"
+            );
+            assert!(!lb.load(Ordering::Acquire));
+
+            // After SENTINEL_TOMBSTONE_TTL expires, tombstone & parked socket are pruned cleanly and port can be rebound
+            assert!(!local_reg.contains_port_at(
+                p_port,
+                t0 + SENTINEL_TOMBSTONE_TTL + Duration::from_millis(10)
+            ));
+            assert!(
+                std::net::TcpListener::bind(("127.0.0.1", p_port)).is_ok(),
+                "ephemeral port must be released once tombstone expires"
+            );
+        }
+
+        // 1a. Public IP or external domain colliding with an active sentinel port must NOT trigger SelfLoop or poison loop_blocked
+        {
+            use crate::interceptor::dispatcher::check_is_self_target_for_test;
+            use crate::outbound::direct::check_direct_ips_violation;
+
+            let sentinel = LoopbackProbeSentinel::start().await.unwrap();
+            let sentinel_port = sentinel.port;
+            let sentinel_info = sentinel.probe_info();
+            let disp_server: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+            assert!(is_active_probe_sentinel_port(sentinel_port));
+            assert!(!sentinel_info.loop_blocked.load(Ordering::Acquire));
+
+            // Dispatcher is_self_target with public IP / remote domain sharing sentinel port
+            assert!(!check_is_self_target_for_test(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    sentinel_port
+                )),
+                &disp_server,
+                &[40001]
+            ));
+            assert!(!check_is_self_target_for_test(
+                &TargetAddr::Domain("example.com".to_string(), sentinel_port),
+                &disp_server,
+                &[40001]
+            ));
+            assert!(
+                !sentinel_info.loop_blocked.load(Ordering::Acquire),
+                "public IP/domain in is_self_target sharing sentinel port must not set loop_blocked"
+            );
+
+            // Direct outbound violation check with public IP sharing sentinel port
+            assert_eq!(
+                check_direct_ips_violation(
+                    &["1.1.1.1".parse().unwrap()],
+                    sentinel_port,
+                    &[40001],
+                    None
+                ),
+                None
+            );
+            assert!(
+                !sentinel_info.loop_blocked.load(Ordering::Acquire),
+                "public IP sharing sentinel port must not set loop_blocked"
+            );
+
+            // Confirmed loopback in dispatcher is_self_target DOES set loop_blocked
+            assert!(check_is_self_target_for_test(
+                &TargetAddr::Ip(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    sentinel_port
+                )),
+                &disp_server,
+                &[40001]
+            ));
+            assert!(
+                sentinel_info.loop_blocked.load(Ordering::Acquire),
+                "loopback IP hitting sentinel port in is_self_target must set loop_blocked"
+            );
+
+            // Reset & verify direct outbound loopback also sets loop_blocked
+            sentinel_info.loop_blocked.store(false, Ordering::Release);
+            assert!(
+                check_direct_ips_violation(
+                    &["127.0.0.1".parse().unwrap()],
+                    sentinel_port,
+                    &[40001],
+                    None
+                )
+                .is_some()
+            );
+            assert!(
+                sentinel_info.loop_blocked.load(Ordering::Acquire),
+                "loopback IP hitting sentinel port in direct outbound must set loop_blocked"
+            );
+            drop(sentinel);
+            // Parked socket keeps port occupied immediately after drop during 5s tombstone
+            assert!(is_active_probe_sentinel_port(sentinel_port));
+            assert!(std::net::TcpListener::bind(("127.0.0.1", sentinel_port)).is_err());
+        }
 
         // 1b. Eager-200 HTTP proxy that writes `200 Connection Established` BEFORE forwarding CONNECT into FlowX
         //     must be rejected via `loop_blocked` (no bypass via Clash Global 200 fallback).
