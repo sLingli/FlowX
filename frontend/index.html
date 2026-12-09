@@ -4047,7 +4047,7 @@
       discoverLoading: false,
       discoverPanelOpen: false,
       discoverSeq: 0,
-      addingDiscoveredPorts: {},
+      addingDiscoveredAddrs: {},
       activeRulePresetId: null,
       selectNewNodeInRule: false,
       nodeModalDiscoverFeedback: null,
@@ -5573,6 +5573,21 @@
     }
 
     /* Nodes */
+    function renderNodesAndDependentViews() {
+      document.getElementById('nav-count-nodes').textContent = state.nodes.length;
+      renderNodes();
+      renderAllDiscoverViews();
+      renderDefaultActionControl();
+      renderRules();
+      const ruleDlg = document.getElementById('modal-rule');
+      const ruleActionEl = document.getElementById('rule-action');
+      const ruleNodeEl = document.getElementById('rule-node-id');
+      if (ruleDlg && ruleDlg.open && ruleActionEl && ruleActionEl.value === 'Proxy' && ruleNodeEl) {
+        const currentId = parseInt(ruleNodeEl.value, 10);
+        onRuleActionChange(Number.isFinite(currentId) ? currentId : null);
+      }
+    }
+
     async function loadNodes() {
       const mySeq = ++state.nodesSeq;
       try {
@@ -5581,18 +5596,7 @@
         if (mySeq !== state.nodesSeq) return false;
         if (res.ok && Array.isArray(data)) {
           state.nodes = data;
-          document.getElementById('nav-count-nodes').textContent = state.nodes.length;
-          renderNodes();
-          renderAllDiscoverViews();
-          renderDefaultActionControl();
-          renderRules();
-          const ruleDlg = document.getElementById('modal-rule');
-          const ruleActionEl = document.getElementById('rule-action');
-          const ruleNodeEl = document.getElementById('rule-node-id');
-          if (ruleDlg && ruleDlg.open && ruleActionEl && ruleActionEl.value === 'Proxy' && ruleNodeEl) {
-            const currentId = parseInt(ruleNodeEl.value, 10);
-            onRuleActionChange(Number.isFinite(currentId) ? currentId : null);
-          }
+          renderNodesAndDependentViews();
           return true;
         } else if (!res.ok) {
           showToast((data && data.error) || t('toast_load_nodes_fail'), 'error');
@@ -5852,7 +5856,7 @@
       state.discoverError = null;
       state.discoverFetchedAt = 0;
       state.discoverLoading = false;
-      state.addingDiscoveredPorts = {};
+      state.addingDiscoveredAddrs = {};
       state.nodeModalDiscoverFeedback = null;
       state.ruleModalDiscoverFeedback = null;
       renderNodes();
@@ -5989,6 +5993,19 @@
       const ipv4 = parseNoncanonicalIpv4U32(host);
       if (ipv4 !== null && ((ipv4 >>> 24) === 127)) return port;
       return null;
+    }
+
+    function discoveredProxyKey(proxyOrAddr) {
+      const raw = (proxyOrAddr && typeof proxyOrAddr === 'object')
+        ? proxyOrAddr.server_addr
+        : proxyOrAddr;
+      return String(raw || '').trim().toLowerCase();
+    }
+
+    function findDiscoveredProxyByAddr(serverAddr) {
+      const key = discoveredProxyKey(serverAddr);
+      if (!key) return null;
+      return state.discoveredProxies.find(item => discoveredProxyKey(item) === key) || null;
     }
 
     function nodeMatchesDiscoveredProxy(node, proxy) {
@@ -6138,15 +6155,16 @@
 
       listEl.innerHTML = state.discoveredProxies.map(p => {
         const existing = findExistingNodeForDiscovered(p);
-        const busy = Boolean(state.addingDiscoveredPorts[p.port]);
+        const addrKey = discoveredProxyKey(p);
+        const busy = Boolean(state.addingDiscoveredAddrs[addrKey]);
         const blocked = isCoreLifecycleBlocked();
         let actionBtn = '';
         if (existing) {
           actionBtn = `<button type="button" class="btn btn-sm" onclick="openEditNodeModal(${existing.id})" ${blocked ? 'disabled' : ''}>${escapeHtml(t('btn_edit'))} #${existing.id}</button>`;
         } else if (p.auth_required) {
-          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port})" ${blocked ? 'disabled' : ''}>${escapeHtml(t('discover_btn_fill_auth'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm" data-discover-addr="${escapeHtml(addrKey)}" onclick="openAddNodeModalWithDiscovered(this.dataset.discoverAddr)" ${blocked ? 'disabled' : ''}>${escapeHtml(t('discover_btn_fill_auth'))}</button>`;
         } else {
-          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port})" ${(busy || blocked) ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_quick_add'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm btn-primary" data-discover-addr="${escapeHtml(addrKey)}" onclick="quickAddDiscoveredProxy(this.dataset.discoverAddr)" ${(busy || blocked) ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_quick_add'))}</button>`;
         }
         return `
           <div class="discover-row">
@@ -6187,6 +6205,7 @@
 
       listEl.innerHTML = state.discoveredProxies.map(p => {
         const existing = findExistingNodeForDiscovered(p);
+        const addrKey = discoveredProxyKey(p);
         return `
           <div class="inline-discover-item">
             <div class="inline-discover-meta">
@@ -6196,7 +6215,7 @@
               </div>
               <div class="inline-discover-sub mono">${escapeHtml(buildDiscoveredSubtext(p))}</div>
             </div>
-            <button type="button" class="btn btn-sm" onclick="fillNodeFormFromDiscovered(${p.port})">${escapeHtml(t('discover_btn_fill'))}</button>
+            <button type="button" class="btn btn-sm" data-discover-addr="${escapeHtml(addrKey)}" onclick="fillNodeFormFromDiscovered(this.dataset.discoverAddr)">${escapeHtml(t('discover_btn_fill'))}</button>
           </div>
         `;
       }).join('');
@@ -6222,7 +6241,8 @@
       listEl.innerHTML = state.discoveredProxies.map(p => {
         const existing = findExistingNodeForDiscovered(p);
         const isSelected = Boolean(existing && Number.isFinite(selectedNodeId) && existing.id === selectedNodeId);
-        const busy = Boolean(state.addingDiscoveredPorts[p.port]);
+        const addrKey = discoveredProxyKey(p);
+        const busy = Boolean(state.addingDiscoveredAddrs[addrKey]);
         const blocked = isCoreLifecycleBlocked();
         let actionBtn = '';
         if (existing) {
@@ -6232,9 +6252,9 @@
             actionBtn = `<button type="button" class="btn btn-sm" onclick="selectRuleNodeById(${existing.id})">${escapeHtml(t('discover_btn_use_node', { id: existing.id }))}</button>`;
           }
         } else if (p.auth_required) {
-          actionBtn = `<button type="button" class="btn btn-sm" onclick="openAddNodeModalWithDiscovered(${p.port}, { fromRuleModal: true })" ${blocked ? 'disabled' : ''}>${escapeHtml(t('discover_btn_config_auth'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm" data-discover-addr="${escapeHtml(addrKey)}" onclick="openAddNodeModalWithDiscovered(this.dataset.discoverAddr, { fromRuleModal: true })" ${blocked ? 'disabled' : ''}>${escapeHtml(t('discover_btn_config_auth'))}</button>`;
         } else {
-          actionBtn = `<button type="button" class="btn btn-sm btn-primary" onclick="quickAddDiscoveredProxy(${p.port}, { selectInRule: true })" ${(busy || blocked) ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_add_select'))}</button>`;
+          actionBtn = `<button type="button" class="btn btn-sm btn-primary" data-discover-addr="${escapeHtml(addrKey)}" onclick="quickAddDiscoveredProxy(this.dataset.discoverAddr, { selectInRule: true })" ${(busy || blocked) ? 'disabled' : ''}>${busy ? escapeHtml(t('discover_btn_adding')) : escapeHtml(t('discover_btn_add_select'))}</button>`;
         }
         return `
           <div class="inline-discover-item${isSelected ? ' selected' : ''}">
@@ -6311,8 +6331,8 @@
       }
     }
 
-    function fillNodeFormFromDiscovered(port) {
-      const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
+    function fillNodeFormFromDiscovered(serverAddr) {
+      const p = findDiscoveredProxyByAddr(serverAddr);
       if (!p) return;
       document.getElementById('node-name').value = p.suggested_name || '';
       document.getElementById('node-protocol').value = p.protocol || 'SOCKS5';
@@ -6330,7 +6350,7 @@
       renderNodeModalDiscover();
     }
 
-    function openAddNodeModalWithDiscovered(port, { fromRuleModal = false } = {}) {
+    function openAddNodeModalWithDiscovered(serverAddr, { fromRuleModal = false } = {}) {
       if (isCoreLifecycleBlocked()) {
         const ruleDlg = document.getElementById('modal-rule');
         if (fromRuleModal && ruleDlg && ruleDlg.open) {
@@ -6340,11 +6360,11 @@
         }
         return;
       }
-      const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
+      const p = findDiscoveredProxyByAddr(serverAddr);
       openAddNodeModal({ skipAutoScan: true, focusFieldId: p && p.auth_required ? 'node-user' : 'node-name' });
       state.selectNewNodeInRule = Boolean(fromRuleModal);
       if (p) {
-        fillNodeFormFromDiscovered(port);
+        fillNodeFormFromDiscovered(p.server_addr);
       }
     }
 
@@ -6361,10 +6381,11 @@
       renderRuleProxyRecommendations();
     }
 
-    async function quickAddDiscoveredProxy(port, { selectInRule = false } = {}) {
+    async function quickAddDiscoveredProxy(serverAddr, { selectInRule = false } = {}) {
       if (isCoreLifecycleBlocked()) return;
-      const p = state.discoveredProxies.find(item => Number(item.port) === Number(port));
+      const p = findDiscoveredProxyByAddr(serverAddr);
       if (!p) return;
+      const addrKey = discoveredProxyKey(p);
       const existing = findExistingNodeForDiscovered(p);
       if (existing) {
         const ruleDlg = document.getElementById('modal-rule');
@@ -6372,11 +6393,11 @@
         return;
       }
       if (p.auth_required) {
-        openAddNodeModalWithDiscovered(port, { fromRuleModal: selectInRule });
+        openAddNodeModalWithDiscovered(p.server_addr, { fromRuleModal: selectInRule });
         return;
       }
-      if (state.addingDiscoveredPorts[port]) return;
-      state.addingDiscoveredPorts[port] = true;
+      if (state.addingDiscoveredAddrs[addrKey]) return;
+      state.addingDiscoveredAddrs[addrKey] = true;
       renderAllDiscoverViews();
       try {
         const res = await fetchWithTimeout('/api/nodes', {
@@ -6439,7 +6460,7 @@
           showToast(msg, 'error');
         }
       } finally {
-        delete state.addingDiscoveredPorts[port];
+        delete state.addingDiscoveredAddrs[addrKey];
         renderAllDiscoverViews();
       }
     }
@@ -6625,9 +6646,28 @@
           const createdId = Number(data.id);
           if (isEdit) {
             invalidateDiscoveredNodeMatch(editingId);
+            const idx = state.nodes.findIndex(n => n.id === editingId);
+            if (idx !== -1) {
+              const prev = state.nodes[idx];
+              const hasPassword = protocol === 'SOCKS4'
+                ? false
+                : Boolean(effectivePass || (keepPassword && prev.password_configured));
+              state.nodes[idx] = {
+                ...prev,
+                name,
+                protocol,
+                server_addr: addr,
+                username: effectiveUser || null,
+                password_configured: hasPassword,
+                auth_configured: Boolean(effectiveUser || hasPassword)
+              };
+            }
           }
           await closeModal('modal-node');
           const reloaded = await loadNodes();
+          if (isEdit && !reloaded) {
+            renderNodesAndDependentViews();
+          }
           const ruleDlg = document.getElementById('modal-rule');
           const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
           if (ruleStillOpen && Number.isFinite(createdId)) {
@@ -6679,9 +6719,13 @@
             const data = await res.json().catch(() => ({}));
             if (res.ok) {
               delete state.latencies[id];
+              state.nodes = state.nodes.filter(n => n.id !== id);
               invalidateDiscoveredNodeMatch(id);
               showToast(t('toast_node_deleted', { id }));
-              await loadNodes();
+              const reloaded = await loadNodes();
+              if (!reloaded) {
+                renderNodesAndDependentViews();
+              }
             } else {
               showToast(data.error || t('toast_node_del_fail'), 'error');
             }
