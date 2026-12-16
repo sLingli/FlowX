@@ -84,9 +84,10 @@
 ## 返回结构与退出码约定
 
 - **`node scan --json` / `GET /api/nodes/discover`**：
-  - 通过 Windows `GetExtendedTcpTable` 枚举本机常见代理端口及已知代理客户端进程的非默认端口，并发执行零外网流量的 SOCKS5 / HTTP CONNECT / SOCKS4 握手验证（哨兵端口同步纳入 `StreamDispatcher` 自环拦截），自动排除 FlowX 自身端口与自身 PID。
+  - 通过 Windows `GetExtendedTcpTable` 枚举本机常见代理端口及已知代理客户端进程的非默认端口，按候选地址独享本地回环哨兵并发执行零外网流量的 SOCKS5 / HTTP CONNECT / SOCKS4 握手验证（哨兵端口同步纳入 `StreamDispatcher` 与 `DirectOutbound` 自环拦截，退役后保留 5 秒占位墓碑并由独立 OS 线程 `Condvar` 回收，迟到直连立即关闭），自动排除 FlowX 自身端口与自身 PID。
+  - 在库节点匹配按回环协议族隔离：`127.0.0.1:<port>` 与 `[::1]:<port>` 互不穿透，`localhost:<port>` 兼容匹配双栈。
   - 返回 `proxies[]`（含 `server_addr`、`port`、`protocol`、`supported_protocols`、`is_mixed`、`auth_required`、`suggested_name`、`app_hint`、`process_name`、`pid`、`source`、`latency_ms`、`existing_node_id`、`existing_node_name`）、`scanned_candidates`、`elapsed_ms` 与可选 `warning`。
-  - 在线 API 对 `/api/nodes/discover` 配置独立并发上限（最多 2 路并发，超限返回 `503 Service Unavailable` / `ERR_OVERLOADED`），不阻塞常规节点与规则读写。
+  - 在线 API 对 `/api/nodes/discover` 配置独立并发上限（最多 2 路并发，超限返回 `503 Service Unavailable` / `ERR_OVERLOADED`），不阻塞常规节点与规则读写；CLI 在线 `node scan` 与 Web UI 均统一采用 `8s` I/O 超时（`API_SCAN_IO_TIMEOUT`）。
 - **`node list --json`**：
   - `password_configured`：仅 `HTTP`/`SOCKS5` 已存密码时为 `true`。
   - `auth_configured`：`SOCKS4` 下表示是否配置了 `UserID`，`HTTP`/`SOCKS5` 下表示用户名与密码是否已成对配置。

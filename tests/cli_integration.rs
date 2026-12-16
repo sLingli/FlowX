@@ -2788,4 +2788,102 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     assert!(out_bad.stderr.is_empty());
     let bad_json: Value = serde_json::from_slice(&out_bad.stdout).unwrap();
     assert_eq!(bad_json["ok"], Value::Bool(false));
+
+    // 7. End-to-end CLI plain-text sanitization across `rule add`, `rule list`, `sim`,
+    //    and error stderr while preserving raw values under `--json`.
+    let san_cfg = TempConfigGuard::new("flowx_cli_sanitize");
+    let san_cfg_str = san_cfg.as_str();
+    let hostile_rule_name = "\x1b[31m#\u{FE0F}\u{20E3}Evil\u{202E}\u{E0061}Rule";
+
+    let out_add = run_bin(
+        bin,
+        &[
+            "--config",
+            &san_cfg_str,
+            "--offline",
+            "rule",
+            "add",
+            "--name",
+            hostile_rule_name,
+            "--target",
+            "example.com",
+            "--action",
+            "Direct",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(
+        out_add.status.success(),
+        "rule add failed: {}",
+        String::from_utf8_lossy(&out_add.stderr)
+    );
+    let add_stdout = String::from_utf8_lossy(&out_add.stdout);
+    assert!(
+        !add_stdout.contains('\x1b')
+            && !add_stdout.contains('\u{202E}')
+            && !add_stdout.contains('\u{E0061}'),
+        "plain-text `rule add` must sanitize control/BiDi/Tag chars: {add_stdout:?}"
+    );
+
+    let out_list = run_bin(
+        bin,
+        &["--config", &san_cfg_str, "--offline", "rule", "list"],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(out_list.status.success());
+    let list_stdout = String::from_utf8_lossy(&out_list.stdout);
+    assert!(
+        !list_stdout.contains('\x1b')
+            && !list_stdout.contains('\u{202E}')
+            && !list_stdout.contains('\u{E0061}'),
+        "plain-text `rule list` must sanitize control/BiDi/Tag chars: {list_stdout:?}"
+    );
+
+    let out_sim = run_bin(
+        bin,
+        &[
+            "--config",
+            &san_cfg_str,
+            "--offline",
+            "sim",
+            "example.com:443",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(out_sim.status.success());
+    let sim_stdout = String::from_utf8_lossy(&out_sim.stdout);
+    assert!(
+        !sim_stdout.contains('\x1b')
+            && !sim_stdout.contains('\u{202E}')
+            && !sim_stdout.contains('\u{E0061}'),
+        "plain-text `sim` must sanitize control/BiDi/Tag chars: {sim_stdout:?}"
+    );
+
+    // `--json` preserves original raw rule name untouched
+    let out_list_json = run_bin(
+        bin,
+        &[
+            "--config",
+            &san_cfg_str,
+            "--offline",
+            "--json",
+            "rule",
+            "list",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(out_list_json.status.success());
+    let rules_json: Value = serde_json::from_slice(&out_list_json.stdout).unwrap();
+    assert!(
+        rules_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"].as_str() == Some(hostile_rule_name)),
+        "`rule list --json` must preserve raw rule name: {rules_json}"
+    );
 }

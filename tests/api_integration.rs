@@ -2738,6 +2738,9 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     assert!(ui_resp.contains("/api/nodes/discover"));
     assert!(ui_resp.contains("rule-presets-wrap"));
     assert!(ui_resp.contains("rule-proxy-recommend-wrap"));
+    assert!(ui_resp.contains("data-discover-addr"));
+    assert!(ui_resp.contains("addingDiscoveredAddrs"));
+    assert!(ui_resp.contains("upsertLocalNode"));
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
