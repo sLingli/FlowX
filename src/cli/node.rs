@@ -8,7 +8,7 @@ use crate::cli::bridge::{
     DEFAULT_SELF_PORTS, control_err_to_cli, load_offline_nodes_readonly_optional,
     load_offline_runtime_readonly, mutate_offline_runtime,
 };
-use crate::cli::display::{fit_terminal_cell, sanitize_terminal_text};
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_or_dash, sanitize_terminal_text};
 use crate::cli::http_client::{
     API_SCAN_IO_TIMEOUT, ApiTransportError, SilentExitError, api_request_or_offline,
     api_request_or_offline_with_io_timeout, api_request_raw, ensure_api_ok,
@@ -121,7 +121,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 println!(
                     "Added proxy node #{} ({})",
                     res_val["id"].as_u64().unwrap_or(0),
-                    sanitize_terminal_text(&name)
+                    sanitize_terminal_or_dash(&name)
                 );
             }
             Ok(())
@@ -201,7 +201,11 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
             if opts.json_output {
                 println!("{}", serde_json::to_string_pretty(&res_val)?);
             } else if let Some(ref n) = name {
-                println!("Updated proxy node #{} ({})", id, sanitize_terminal_text(n));
+                println!(
+                    "Updated proxy node #{} ({})",
+                    id,
+                    sanitize_terminal_or_dash(n)
+                );
             } else {
                 println!("Updated proxy node #{}", id);
             }
@@ -524,34 +528,29 @@ fn format_node_list_row(n: &ProxyNodeView) -> String {
     format!(
         "#{:<4} {} {} {} ({})",
         n.id,
-        fit_terminal_cell(&n.name, 18),
-        fit_terminal_cell(&n.protocol, 8),
-        fit_terminal_cell(&n.server_addr, 22),
+        fit_terminal_cell(&sanitize_terminal_or_dash(&n.name), 18),
+        fit_terminal_cell(&sanitize_terminal_or_dash(&n.protocol), 8),
+        fit_terminal_cell(&sanitize_terminal_or_dash(&n.server_addr), 22),
         auth
     )
 }
 
 fn format_ping_all_row(r: &Value) -> String {
     let id = r["id"].as_u64().unwrap_or(0);
-    let name_clean = sanitize_terminal_text(r["name"].as_str().unwrap_or("-"));
-    let name_display = if name_clean.is_empty() {
-        "-"
-    } else {
-        name_clean.as_str()
-    };
+    let name_display = sanitize_terminal_or_dash(r["name"].as_str().unwrap_or("-"));
     if r["ok"].as_bool().unwrap_or(false) {
         format!(
             "Node #{:<4} {} reachable: {} ms",
             id,
-            fit_terminal_cell(name_display, 18),
+            fit_terminal_cell(&name_display, 18),
             r["latency_ms"].as_u64().unwrap_or(0)
         )
     } else {
         format!(
             "Node #{:<4} {} unreachable: {}",
             id,
-            fit_terminal_cell(name_display, 18),
-            sanitize_terminal_text(r["message"].as_str().unwrap_or("failed"))
+            fit_terminal_cell(&name_display, 18),
+            sanitize_terminal_or_dash(r["message"].as_str().unwrap_or("failed"))
         )
     }
 }
@@ -563,13 +562,8 @@ fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
         p.protocol.clone()
     };
     let auth = if p.auth_required { "yes" } else { "no" };
-    let proc_raw = p.process_name.as_deref().unwrap_or("-");
-    let proc_clean = sanitize_terminal_text(proc_raw);
-    let proc_display = if proc_clean.is_empty() {
-        "-"
-    } else {
-        proc_clean.as_str()
-    };
+    let proc_display = sanitize_terminal_or_dash(p.process_name.as_deref().unwrap_or("-"));
+    let suggested_display = sanitize_terminal_or_dash(&p.suggested_name);
     let status = match p.existing_node_id {
         Some(id) => format!("configured (#{id})"),
         None => "new".to_string(),
@@ -581,8 +575,8 @@ fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
         fit_terminal_cell(&proto, 16),
         fit_terminal_cell(auth, 5),
         fit_terminal_cell(&format!("{}ms", p.latency_ms), 8),
-        fit_terminal_cell(proc_display, 20),
-        fit_terminal_cell(&p.suggested_name, 24),
+        fit_terminal_cell(&proc_display, 20),
+        fit_terminal_cell(&suggested_display, 24),
         status
     )
 }

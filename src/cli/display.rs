@@ -71,6 +71,26 @@ pub(super) fn sanitize_terminal_text(input: &str) -> String {
     out
 }
 
+/// 清洗后若为空串（例如原字段仅含控制字符或零宽字符），统一回落为 `"-"` 占位符。
+pub(super) fn sanitize_terminal_or_dash(input: &str) -> String {
+    let clean = sanitize_terminal_text(input);
+    if clean.is_empty() {
+        "-".to_string()
+    } else {
+        clean
+    }
+}
+
+/// 保留多行文本（如 `anyhow` 错误链）中的 `\n` 换行符，对每一行分别执行终端控制符、BiDi 与 Tag 清洗，
+/// 防止 stderr 夹带 ANSI 转义或 `\r` 覆盖行首。
+pub(super) fn sanitize_terminal_multiline(input: &str) -> String {
+    input
+        .split('\n')
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn is_zero_width_combining(c: char) -> bool {
     let cp = c as u32;
     matches!(
@@ -398,5 +418,12 @@ mod tests {
 
         // 4. 未超宽快路径同样剥离前导孤立零宽组合字符
         assert_eq!(fit_terminal_cell("\u{0301}ok", 5), "ok   ");
+
+        // 5. 全控制符回落占位与多行错误清洗保留 `\n`
+        assert_eq!(sanitize_terminal_or_dash("\x07\u{202E}\u{200B}"), "-");
+        assert_eq!(
+            sanitize_terminal_multiline("\x1b[31mboom\r\nCaused by:\n  \u{202E}bad"),
+            "[31mboom\nCaused by:\n  bad"
+        );
     }
 }

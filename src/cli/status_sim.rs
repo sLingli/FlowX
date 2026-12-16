@@ -5,6 +5,7 @@ use crate::cli::args::{ArgSpec, GlobalCliOpts, parse_flags_with_spec, split_acti
 use crate::cli::bridge::{
     control_err_to_cli, load_offline_runtime_readonly, mutate_offline_runtime,
 };
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_or_dash, sanitize_terminal_text};
 use crate::cli::http_client::{api_request_or_offline, api_request_strict, ensure_api_ok};
 use crate::control::routing::{set_default_action, simulate_route};
 use crate::control::{SetDefaultActionRequest, SimulateRouteRequest};
@@ -44,19 +45,22 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
         if opts.json_output {
             println!("{}", serde_json::to_string_pretty(&out)?);
         } else {
-            println!("Mode:           ONLINE (http://{})", opts.api_addr);
+            println!(
+                "Mode:           ONLINE (http://{})",
+                sanitize_terminal_text(&opts.api_addr)
+            );
             println!(
                 "Inbound:        {}",
-                sys_val["inbound_addr"].as_str().unwrap_or("-")
+                sanitize_terminal_or_dash(sys_val["inbound_addr"].as_str().unwrap_or("-"))
             );
             println!(
                 "DNS:            {} -> {}",
-                sys_val["dns_addr"].as_str().unwrap_or("-"),
-                sys_val["upstream_dns"].as_str().unwrap_or("-")
+                sanitize_terminal_or_dash(sys_val["dns_addr"].as_str().unwrap_or("-")),
+                sanitize_terminal_or_dash(sys_val["upstream_dns"].as_str().unwrap_or("-"))
             );
             println!(
                 "Config File:    {}",
-                sys_val["config_path"].as_str().unwrap_or("-")
+                sanitize_terminal_or_dash(sys_val["config_path"].as_str().unwrap_or("-"))
             );
             println!(
                 "Proxy Nodes:    {}",
@@ -69,7 +73,7 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
             );
             println!(
                 "Default Action: {}",
-                sys_val["default_action"].as_str().unwrap_or("-")
+                sanitize_terminal_or_dash(sys_val["default_action"].as_str().unwrap_or("-"))
             );
             println!(
                 "Active Conns:   {}",
@@ -77,7 +81,10 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
             );
             if sys_val["background"].as_bool().unwrap_or(false) {
                 if let Some(lp) = sys_val["log_path"].as_str().filter(|s| !s.is_empty()) {
-                    println!("Run Mode:       BACKGROUND (log: {})", lp);
+                    println!(
+                        "Run Mode:       BACKGROUND (log: {})",
+                        sanitize_terminal_text(lp)
+                    );
                 } else {
                     println!("Run Mode:       BACKGROUND");
                 }
@@ -118,14 +125,17 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         println!("Mode:           OFFLINE (Direct XML Config)");
-        println!("Config File:    {}", rt.store.path().display());
+        println!(
+            "Config File:    {}",
+            sanitize_terminal_text(&rt.store.path().display().to_string())
+        );
         println!("Proxy Nodes:    {}", nodes_count);
         println!(
             "Routing Rules:  {} enabled / {} total",
             enabled_count,
             rules.len()
         );
-        println!("Default Action: {}", def_desc);
+        println!("Default Action: {}", sanitize_terminal_or_dash(&def_desc));
         println!(
             "Transparent:    enabled={} hijack_dns={} block_quic={}",
             rt.transparent.enabled,
@@ -190,7 +200,7 @@ pub(super) async fn cmd_default(opts: &GlobalCliOpts) -> Result<()> {
         } else {
             println!(
                 "Default fallback action updated to: {}",
-                res_val["default_action"].as_str().unwrap_or("-")
+                sanitize_terminal_or_dash(res_val["default_action"].as_str().unwrap_or("-"))
             );
         }
         return Ok(());
@@ -213,7 +223,7 @@ pub(super) async fn cmd_default(opts: &GlobalCliOpts) -> Result<()> {
         } else {
             println!(
                 "Default Action: {}",
-                sys_val["default_action"].as_str().unwrap_or("-")
+                sanitize_terminal_or_dash(sys_val["default_action"].as_str().unwrap_or("-"))
             );
         }
         return Ok(());
@@ -230,7 +240,7 @@ pub(super) async fn cmd_default(opts: &GlobalCliOpts) -> Result<()> {
     if opts.json_output {
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
-        println!("Default Action: {}", desc);
+        println!("Default Action: {}", sanitize_terminal_or_dash(&desc));
     }
     Ok(())
 }
@@ -292,24 +302,52 @@ pub(super) async fn cmd_sim(opts: &GlobalCliOpts) -> Result<()> {
     } else {
         println!(
             "Matched Rule: {} (default={})",
-            res_val["matched_rule_name"].as_str().unwrap_or("-"),
+            sanitize_terminal_or_dash(res_val["matched_rule_name"].as_str().unwrap_or("-")),
             res_val["is_default"].as_bool().unwrap_or(false)
         );
         println!(
             "Action:       {}",
-            res_val["action"].as_str().unwrap_or("-")
+            sanitize_terminal_or_dash(res_val["action"].as_str().unwrap_or("-"))
         );
         if let Some(trace) = res_val["trace"].as_array() {
             println!("Trace ({} steps):", trace.len());
             for step in trace {
-                println!(
-                    "  #{:<2} {:<18} -> {}",
-                    step["index"].as_u64().unwrap_or(0) + 1,
-                    step["rule_name"].as_str().unwrap_or("-"),
-                    step["reason"].as_str().unwrap_or("-")
-                );
+                println!("{}", format_sim_trace_row(step));
             }
         }
     }
     Ok(())
+}
+
+fn format_sim_trace_row(step: &serde_json::Value) -> String {
+    let rule_name = sanitize_terminal_or_dash(step["rule_name"].as_str().unwrap_or("-"));
+    let reason = sanitize_terminal_or_dash(step["reason"].as_str().unwrap_or("-"));
+    format!(
+        "  #{:<2} {} -> {}",
+        step["index"].as_u64().unwrap_or(0) + 1,
+        fit_terminal_cell(&rule_name, 18),
+        reason
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sim_trace_row_sanitizes_and_aligns_columns() {
+        let row = format_sim_trace_row(&json!({
+            "index": 0,
+            "rule_name": "\x1b[31m#\u{FE0F}\u{20E3}规则名过长测试超宽",
+            "reason": "matched\r\n\u{202E}"
+        }));
+        assert_eq!(row, "  #1  [31m#\u{FE0F}\u{20E3}规则名过...  -> matched");
+
+        let empty_row = format_sim_trace_row(&json!({
+            "index": 1,
+            "rule_name": "\x07\u{202E}",
+            "reason": "app_mismatch"
+        }));
+        assert_eq!(empty_row, "  #2  -                  -> app_mismatch");
+    }
 }

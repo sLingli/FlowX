@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::cli::args::{ArgSpec, GlobalCliOpts, parse_flags_with_spec};
 use crate::cli::bridge::control_err_to_cli;
+use crate::cli::display::{sanitize_terminal_or_dash, sanitize_terminal_text};
 use crate::cli::http_client::{api_request_or_offline, api_request_strict, ensure_api_ok};
 use crate::control::AutostartUpdateRequest;
 use crate::control::autostart::{
@@ -14,7 +15,7 @@ use crate::control::autostart::{
 
 fn print_autostart_status(st: &Value, scope_label: &str) {
     let enabled = st["enabled"].as_bool().unwrap_or(false);
-    let mode = st["mode"].as_str().unwrap_or("none");
+    let mode = sanitize_terminal_or_dash(st["mode"].as_str().unwrap_or("none"));
     let hidden = st["hidden_console"].as_bool().unwrap_or(false);
     println!(
         "Auto-Start ({}): enabled={} mode={} hidden_console={}",
@@ -26,16 +27,16 @@ fn print_autostart_status(st: &Value, scope_label: &str) {
         st["low_integrity"].as_bool().unwrap_or(false),
     );
     if let Some(task) = st["task_name"].as_str() {
-        println!("Task Name:      {}", task);
+        println!("Task Name:      {}", sanitize_terminal_or_dash(task));
     }
     if let Some(exe) = st["executable_path"].as_str() {
-        println!("Executable:     {}", exe);
+        println!("Executable:     {}", sanitize_terminal_or_dash(exe));
     }
     if let Some(cfg) = st["config_path"].as_str() {
-        println!("Config Path:    {}", cfg);
+        println!("Config Path:    {}", sanitize_terminal_or_dash(cfg));
     }
     if let Some(cmd) = st["command_line"].as_str() {
-        println!("Command Line:   {}", cmd);
+        println!("Command Line:   {}", sanitize_terminal_or_dash(cmd));
     }
     if st["blocked_by_windows"].as_bool().unwrap_or(false) {
         println!(
@@ -53,7 +54,7 @@ fn print_autostart_status(st: &Value, scope_label: &str) {
         );
     }
     if let Some(warn) = st["warning"].as_str().filter(|s| !s.is_empty()) {
-        println!("Note:           {}", warn);
+        println!("Note:           {}", sanitize_terminal_text(warn));
     }
 }
 
@@ -424,6 +425,9 @@ async fn resolve_unique_addrs(
 ) -> Option<Vec<std::net::SocketAddr>> {
     if let Ok(sock) = api_addr.trim().parse::<std::net::SocketAddr>() {
         return Some(vec![sock]);
+    }
+    if timeout.is_zero() {
+        return None;
     }
     let iter = tokio::time::timeout(timeout, tokio::net::lookup_host(api_addr))
         .await
@@ -920,9 +924,15 @@ pub(super) async fn cmd_stop(opts: &GlobalCliOpts) -> Result<()> {
     if opts.json_output {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else if no_wait {
-        println!("FlowX core shutdown requested (http://{}).", opts.api_addr);
+        println!(
+            "FlowX core shutdown requested (http://{}).",
+            sanitize_terminal_text(&opts.api_addr)
+        );
     } else {
-        println!("FlowX core stopped (http://{}).", opts.api_addr);
+        println!(
+            "FlowX core stopped (http://{}).",
+            sanitize_terminal_text(&opts.api_addr)
+        );
     }
     Ok(())
 }

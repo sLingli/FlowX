@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::cli::args::{ArgSpec, GlobalCliOpts, parse_flags_with_spec, resolve_id_arg};
-use crate::cli::display::{fit_terminal_cell, sanitize_terminal_text};
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_or_dash};
 use crate::cli::http_client::{SilentExitError, api_request_strict, ensure_api_ok};
 
 pub(super) async fn cmd_conn(opts: &GlobalCliOpts) -> Result<()> {
@@ -155,26 +155,16 @@ pub(super) fn conn_matches_filter(
 }
 
 fn format_conn_list_row(c: &Value) -> String {
-    let proc_clean = sanitize_terminal_text(c["process_name"].as_str().unwrap_or("-"));
-    let proc_display = if proc_clean.is_empty() {
-        "-"
-    } else {
-        proc_clean.as_str()
-    };
-    let target_clean = sanitize_terminal_text(c["target"].as_str().unwrap_or("-"));
-    let target_display = if target_clean.is_empty() {
-        "-"
-    } else {
-        target_clean.as_str()
-    };
+    let proc_display = sanitize_terminal_or_dash(c["process_name"].as_str().unwrap_or("-"));
+    let target_display = sanitize_terminal_or_dash(c["target"].as_str().unwrap_or("-"));
     format!(
         "#{:<5} {} (pid={:<6}) -> {} [{}] {}",
         c["id"].as_u64().unwrap_or(0),
-        fit_terminal_cell(proc_display, 18),
+        fit_terminal_cell(&proc_display, 18),
         c["pid"].as_u64().unwrap_or(0),
-        fit_terminal_cell(target_display, 26),
-        sanitize_terminal_text(c["rule_name"].as_str().unwrap_or("-")),
-        sanitize_terminal_text(c["action"].as_str().unwrap_or("-")),
+        fit_terminal_cell(&target_display, 26),
+        sanitize_terminal_or_dash(c["rule_name"].as_str().unwrap_or("-")),
+        sanitize_terminal_or_dash(c["action"].as_str().unwrap_or("-")),
     )
 }
 

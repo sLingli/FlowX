@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::cli::args::GlobalCliOpts;
+use crate::cli::display::sanitize_terminal_multiline;
 use crate::i18n::Locale;
 
 pub(super) const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -691,7 +692,10 @@ pub fn emit_cli_error_and_exit(err: &anyhow::Error, json_output: bool) -> ! {
         }
         let _ = std::io::stdout().flush();
     } else {
-        eprintln!("Error: {:?}", err);
+        eprintln!(
+            "Error: {}",
+            sanitize_terminal_multiline(&format!("{:?}", err))
+        );
         let _ = std::io::stderr().flush();
     }
     std::process::exit(1);

@@ -8,7 +8,7 @@ use crate::cli::bridge::{
     RuleBackend, control_err_to_cli, load_offline_runtime_readonly, load_rule_backend,
     mutate_offline_runtime, offline_resolve_rule_id, resolve_rule_id_from_views,
 };
-use crate::cli::display::{fit_terminal_cell, sanitize_terminal_text};
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_or_dash};
 use crate::cli::http_client::{api_request_or_offline, api_request_strict, ensure_api_ok};
 use crate::control::rule::{add_rule, delete_rule, move_rule, patch_rule, toggle_rule};
 use crate::control::{
@@ -153,7 +153,7 @@ pub(super) async fn cmd_rule(opts: &GlobalCliOpts) -> Result<()> {
                 println!(
                     "Added routing rule #{} ({})",
                     res_val["id"].as_u64().unwrap_or(0),
-                    name
+                    sanitize_terminal_or_dash(&name)
                 );
             }
             Ok(())
@@ -275,7 +275,11 @@ pub(super) async fn cmd_rule(opts: &GlobalCliOpts) -> Result<()> {
             if opts.json_output {
                 println!("{}", serde_json::to_string_pretty(&res_val)?);
             } else if let Some(ref n) = name {
-                println!("Updated routing rule #{} ({})", resolved_id, n);
+                println!(
+                    "Updated routing rule #{} ({})",
+                    resolved_id,
+                    sanitize_terminal_or_dash(n)
+                );
             } else {
                 println!("Updated routing rule #{}", resolved_id);
             }
@@ -504,11 +508,11 @@ fn format_rule_list_row(idx: usize, r: &RuleView) -> String {
         idx + 1,
         r.id,
         state_str,
-        fit_terminal_cell(&r.name, 18),
-        fit_terminal_cell(&r.action, 16),
-        sanitize_terminal_text(apps),
-        sanitize_terminal_text(targets),
-        sanitize_terminal_text(ports),
+        fit_terminal_cell(&sanitize_terminal_or_dash(&r.name), 18),
+        fit_terminal_cell(&sanitize_terminal_or_dash(&r.action), 18),
+        sanitize_terminal_or_dash(apps),
+        sanitize_terminal_or_dash(targets),
+        sanitize_terminal_or_dash(ports),
     )
 }
 
@@ -527,14 +531,33 @@ mod tests {
                 apps: "code.exe\u{202E};git.exe".to_string(),
                 targets: "*.github.com\n".to_string(),
                 ports: "443".to_string(),
-                action: "Proxy(#101)".to_string(),
+                action: "Proxy (Node-1000)".to_string(),
                 action_type: "Proxy".to_string(),
-                node_id: Some(101),
+                node_id: Some(1000),
             },
         );
         assert_eq!(
             row,
-            "#1   (id=7  ) [ON ] [33m\u{1F469}\u{200D}\u{1F4BB}规则名称...  action=Proxy(#101)      apps=code.exe;git.exe | targets=*.github.com | ports=443"
+            "#1   (id=7  ) [ON ] [33m\u{1F469}\u{200D}\u{1F4BB}规则名称...  action=Proxy (Node-1000)  apps=code.exe;git.exe | targets=*.github.com | ports=443"
+        );
+
+        let chain_row = format_rule_list_row(
+            1,
+            &RuleView {
+                id: 8,
+                name: "\x07\u{202E}".to_string(),
+                enabled: false,
+                apps: String::new(),
+                targets: String::new(),
+                ports: String::new(),
+                action: "Chain (Chain-101)".to_string(),
+                action_type: "Chain".to_string(),
+                node_id: Some(101),
+            },
+        );
+        assert_eq!(
+            chain_row,
+            "#2   (id=8  ) [OFF] -                  action=Chain (Chain-101)  apps=* | targets=* | ports=*"
         );
     }
 }

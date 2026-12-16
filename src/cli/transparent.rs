@@ -5,6 +5,7 @@ use crate::cli::args::{ArgSpec, GlobalCliOpts, parse_flags_with_spec};
 use crate::cli::bridge::{
     control_err_to_cli, load_offline_runtime_readonly, mutate_offline_runtime,
 };
+use crate::cli::display::{sanitize_terminal_or_dash, sanitize_terminal_text};
 use crate::cli::http_client::{
     API_ELEVATE_IO_TIMEOUT, api_request_or_offline, api_request_strict_with_io_timeout,
     ensure_api_ok,
@@ -25,19 +26,19 @@ fn print_transparent_status(st: &Value, mode_label: &str) {
         "Options:        hijack_dns={} block_quic_for_proxied={} dll_path={}",
         st["hijack_dns"].as_bool().unwrap_or(true),
         st["block_quic_for_proxied"].as_bool().unwrap_or(true),
-        st["configured_dll_path"].as_str().unwrap_or("<auto>"),
+        sanitize_terminal_or_dash(st["configured_dll_path"].as_str().unwrap_or("<auto>")),
     );
     println!(
         "WinDivert:      dll_found={} sys_found={} driver_ver={}",
         st["dll_found"].as_bool().unwrap_or(false),
         st["sys_found"].as_bool().unwrap_or(false),
-        st["driver_version"].as_str().unwrap_or("-"),
+        sanitize_terminal_or_dash(st["driver_version"].as_str().unwrap_or("-")),
     );
     if let Some(p) = st["dll_path"].as_str() {
-        println!("DLL Resolved:   {}", p);
+        println!("DLL Resolved:   {}", sanitize_terminal_or_dash(p));
     }
     if let Some(p) = st["sys_path"].as_str() {
-        println!("SYS Resolved:   {}", p);
+        println!("SYS Resolved:   {}", sanitize_terminal_or_dash(p));
     }
     println!(
         "Counters:       flows={} intercepted={} passthrough={} rst={} dns={} quic_drop={}",
@@ -49,7 +50,7 @@ fn print_transparent_status(st: &Value, mode_label: &str) {
         st["quic_blocked_total"].as_u64().unwrap_or(0),
     );
     if let Some(err) = st["last_error"].as_str().filter(|s| !s.is_empty()) {
-        println!("Last Error:     {}", err);
+        println!("Last Error:     {}", sanitize_terminal_text(err));
     }
     if st["low_integrity"].as_bool().unwrap_or(false) {
         println!(
@@ -359,31 +360,35 @@ pub(super) async fn cmd_transparent(opts: &GlobalCliOpts) -> Result<()> {
                 println!("  Running:       {}", running);
                 println!("  Elevated:      {}", elevated);
                 if let Some(cp) = report["config_path"].as_str() {
-                    println!("  Config Path:   {}", cp);
+                    println!("  Config Path:   {}", sanitize_terminal_or_dash(cp));
                 }
                 println!(
                     "  WinDivert DLL: found={} ({})",
                     dll_found,
-                    dll_path.unwrap_or("-")
+                    sanitize_terminal_or_dash(dll_path.unwrap_or("-"))
                 );
                 println!(
                     "  WinDivert SYS: found={} ({})",
                     sys_found,
-                    sys_path.unwrap_or("-")
+                    sanitize_terminal_or_dash(sys_path.unwrap_or("-"))
                 );
-                println!("  Search Dirs:   {:?}", searched_dirs);
+                let clean_dirs: Vec<String> = searched_dirs
+                    .iter()
+                    .map(|d| sanitize_terminal_text(d))
+                    .collect();
+                println!("  Search Dirs:   {:?}", clean_dirs);
                 if issues.is_empty() {
                     println!("  Issues:        none");
                 } else {
                     println!("  Issues:");
                     for issue in &issues {
-                        println!("    - {}", issue);
+                        println!("    - {}", sanitize_terminal_text(issue));
                     }
                 }
                 if !warnings.is_empty() {
                     println!("  Warnings:");
                     for warning in &warnings {
-                        println!("    - {}", warning);
+                        println!("    - {}", sanitize_terminal_text(warning));
                     }
                 }
             }
