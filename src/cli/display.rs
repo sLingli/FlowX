@@ -6,6 +6,11 @@
 //!   `VS15`/`VS16` 变体选择符与 Emoji 间 `U+200D` ZWJ 组合簇），截断时不拆半且绝不突破列宽。
 
 fn is_emoji_zwj_component(c: char) -> bool {
+    // 排除区域指示符（国旗对 0x1F1E6..=0x1F1FF）与零宽修饰符（含肤色修饰符 0x1F3FB..=0x1F3FF），
+    // 防止 `🇺🇸\u{200D}🇺🇸` / `🇺🇸\u{200D}🔥` 吞入半面国旗或误合为单簇 2 宽。
+    if is_regional_indicator(c) || is_zero_width_combining(c) {
+        return false;
+    }
     let cp = c as u32;
     is_bmp_emoji_presentation(cp)
         || matches!(cp, 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF)
@@ -24,12 +29,15 @@ fn is_stripped_non_zwj_format(c: char) -> bool {
                 | '\u{2028}'..='\u{202E}'
                 | '\u{2060}'..='\u{2069}'
                 | '\u{FEFF}'
+                // 剔除 Unicode Tag 区间（含隐蔽文本走私 U+E0061 及分级旗标签 U+E0067..U+E007F），
+                // 避免不可见字符伪造或分级旗按多字符误算 8 宽并在截断时腰斩。
+                | '\u{E0000}'..='\u{E007F}'
         )
 }
 
-/// 过滤终端控制字符（C0/C1/DEL）、Unicode 双向排版控制符、行分隔符及零宽欺骗字符；
-/// 仅在两个合法 Emoji 组件之间保留 `U+200D`（ZWJ）以保持 `👩‍💻` / `👨‍👩‍👧` / `❤️‍🔥` 等组合 Emoji 完整渲染，
-/// 其余位置（如普通 ASCII/文本中的 `pro\u{200D}xy.exe`）一律剔除。
+/// 过滤终端控制字符（C0/C1/DEL）、Unicode 双向排版控制符、行分隔符、Tag 隐藏字符及零宽欺骗字符；
+/// 仅在两个合法 Emoji 基字符之间保留 `U+200D`（ZWJ）以保持 `👩‍💻` / `👨‍👩‍👧` / `❤️‍🔥` 等组合 Emoji 完整渲染，
+/// 其余位置（如普通 ASCII/文本中的 `pro\u{200D}xy.exe`、国旗间 ZWJ 或 `👩\u{200D}\u{FE0F}💻` 畸形序列）一律剔除。
 pub(super) fn sanitize_terminal_text(input: &str) -> String {
     let filtered: Vec<char> = input
         .chars()
@@ -42,12 +50,13 @@ pub(super) fn sanitize_terminal_text(input: &str) -> String {
     for (i, &c) in filtered.iter().enumerate() {
         if c == '\u{200D}' {
             let prev_is_emoji = last_base.is_some_and(is_emoji_zwj_component);
-            // 向后跳过重复 ZWJ 或零宽修饰符，寻找紧随其后的下一个非修饰基字符
-            let next_base = filtered[i + 1..]
+            // 与 `split_display_clusters` 严格对齐：跳过连续重复 ZWJ，紧随其后的下一个字符必须直接是
+            // 合法 Emoji 基字符（而非 `\u{FE0F}` 等组合修饰符），防止畸形 `👩\u{200D}\u{FE0F}💻` 造成前后端分歧。
+            let next_non_zwj = filtered[i + 1..]
                 .iter()
                 .copied()
-                .find(|&nc| !is_zero_width_combining(nc));
-            let next_is_emoji = next_base.is_some_and(is_emoji_zwj_component);
+                .find(|&nc| nc != '\u{200D}');
+            let next_is_emoji = next_non_zwj.is_some_and(is_emoji_zwj_component);
             if prev_is_emoji && next_is_emoji && !out.ends_with('\u{200D}') {
                 out.push(c);
             }
@@ -191,6 +200,7 @@ pub(super) fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
         let mut end = start + first.len_utf8();
         let mut width = char_display_width(first);
 
+        let mut is_flag_pair = false;
         if is_regional_indicator(first)
             && let Some(&(_, next_c)) = iter.peek()
             && is_regional_indicator(next_c)
@@ -198,6 +208,7 @@ pub(super) fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
             let (ni, nc) = iter.next().unwrap();
             end = ni + nc.len_utf8();
             width = 2;
+            is_flag_pair = true;
         }
 
         let mut has_vs16 = false;
@@ -218,7 +229,8 @@ pub(super) fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
             }
         }
 
-        let is_emoji_base = is_emoji_zwj_component(first);
+        let is_emoji_base = !is_flag_pair && is_emoji_zwj_component(first);
+        let mut has_zwj = false;
         while is_emoji_base && let Some(&(_, '\u{200D}')) = iter.peek() {
             let mut lookahead = iter.clone();
             let _ = lookahead.next();
@@ -229,6 +241,7 @@ pub(super) fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
                 let (bi, bc) = iter.next().unwrap();
                 end = bi + bc.len_utf8();
                 width = 2;
+                has_zwj = true;
                 while let Some(&(_, comb)) = iter.peek() {
                     if !is_zero_width_combining(comb) {
                         break;
@@ -245,7 +258,7 @@ pub(super) fn split_display_clusters(s: &str) -> Vec<(&str, usize)> {
             || (has_vs16 && is_vs16_emoji_promotable(first as u32))
         {
             width = 2;
-        } else if has_vs15 && !has_keycap && is_bmp_emoji_presentation(first as u32) {
+        } else if has_vs15 && !has_keycap && !has_zwj && is_bmp_emoji_presentation(first as u32) {
             width = 1;
         }
 
@@ -262,10 +275,17 @@ pub(super) fn str_display_width(s: &str) -> usize {
 /// 清洗并按固定终端显示列宽截断/填充单元格，超宽时追加 `...` 且绝不突破列宽边界或拆断多码点簇。
 pub(super) fn fit_terminal_cell(input: &str, col_width: usize) -> String {
     let clean = sanitize_terminal_text(input);
-    let clusters = split_display_clusters(&clean);
+    let clusters: Vec<(&str, usize)> = split_display_clusters(&clean)
+        .into_iter()
+        // 未超宽与截断路径统一丢弃前导孤立零宽字符，防止组合标记污染前一列空格分隔符
+        .skip_while(|&(_, cw)| cw == 0)
+        .collect();
     let total_w: usize = clusters.iter().map(|(_, w)| *w).sum();
     if total_w <= col_width {
-        let mut out = clean;
+        let mut out = String::with_capacity(clean.len() + (col_width - total_w));
+        for (cluster, _) in clusters {
+            out.push_str(cluster);
+        }
         for _ in 0..(col_width - total_w) {
             out.push(' ');
         }
@@ -279,9 +299,6 @@ pub(super) fn fit_terminal_cell(input: &str, col_width: usize) -> String {
     for (cluster, cw) in clusters {
         if cw > 0 && used + cw > budget {
             break;
-        }
-        if cw == 0 && out.is_empty() {
-            continue;
         }
         out.push_str(cluster);
         used += cw;
@@ -344,5 +361,42 @@ mod tests {
             sanitize_terminal_text("\u{1F468}\u{200D}abc"),
             "\u{1F468}abc"
         );
+
+        // 1. 区域指示符（国旗）与肤色修饰符不得作为 ZWJ 组件，避免拆裂国旗或误合为 2 宽
+        assert_eq!(sanitize_terminal_text("🇺🇸\u{200D}🇺🇸"), "🇺🇸🇺🇸");
+        assert_eq!(fit_terminal_cell("🇺🇸\u{200D}🇺🇸ok", 8), "🇺🇸🇺🇸ok  ");
+        assert_eq!(sanitize_terminal_text("🇺🇸\u{200D}🔥"), "🇺🇸🔥");
+        assert_eq!(fit_terminal_cell("🇺🇸\u{200D}🔥ok", 8), "🇺🇸🔥ok  ");
+        // 合法肤色 Emoji + ZWJ + Emoji 仍正常合并为单 2 宽簇
+        assert_eq!(
+            fit_terminal_cell("\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}ok", 6),
+            "\u{1F468}\u{1F3FD}\u{200D}\u{1F4BB}ok  "
+        );
+
+        // 2. Unicode Tag (U+E0000..=U+E007F) 隐蔽走私与分级旗统一剔除，防止宽度膨胀或截断腰斩
+        assert_eq!(sanitize_terminal_text("pro\u{E0061}\u{E0062}xy"), "proxy");
+        let england_flag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert_eq!(sanitize_terminal_text(england_flag), "\u{1F3F4}");
+        assert_eq!(
+            fit_terminal_cell(&format!("{england_flag}ok"), 6),
+            "\u{1F3F4}ok  "
+        );
+
+        // 3. VS15 + ZWJ 不得将已合并 ZWJ 簇降为 1 宽；畸形 `👩\u{200D}\u{FE0F}💻` 清洗与簇宽保持一致（4 宽）
+        assert_eq!(
+            fit_terminal_cell("\u{26A1}\u{FE0E}\u{200D}\u{1F525}ok", 6),
+            "\u{26A1}\u{FE0E}\u{200D}\u{1F525}ok  "
+        );
+        assert_eq!(
+            sanitize_terminal_text("\u{1F469}\u{200D}\u{FE0F}\u{1F4BB}"),
+            "\u{1F469}\u{FE0F}\u{1F4BB}"
+        );
+        assert_eq!(
+            fit_terminal_cell("\u{1F469}\u{200D}\u{FE0F}\u{1F4BB}ok", 8),
+            "\u{1F469}\u{FE0F}\u{1F4BB}ok  "
+        );
+
+        // 4. 未超宽快路径同样剥离前导孤立零宽组合字符
+        assert_eq!(fit_terminal_cell("\u{0301}ok", 5), "ok   ");
     }
 }
