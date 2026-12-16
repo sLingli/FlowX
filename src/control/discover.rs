@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,8 @@ const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(450);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
 /// 已退役哨兵端口的墓碑保留窗口：在 5 秒内由已克隆的 `std::net::TcpListener` 继续占位，
-/// 既阻断慢速代理缓冲中的迟到 `CONNECT` 环回 FlowX，又从内核层面杜绝 OS 提前将该临时端口重分配给其它本地服务或测试。
+/// 既阻断慢速代理缓冲中的迟到 `CONNECT` 环回 FlowX，又从内核层面杜绝 OS 提前将该临时端口重分配给其它本地服务或测试；
+/// 同时后台接受任务转为瞬断模式（立即关闭迟到直连，避免绕过 FlowX 的外部代理在 backlog 中悬等超时）。
 const SENTINEL_TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 
 struct SentinelPortEntry {
@@ -34,46 +35,66 @@ struct SentinelPortEntry {
     port: u16,
     retired_at: Option<Instant>,
     loop_blocked: Arc<AtomicBool>,
-    _parked_listener: Option<std::net::TcpListener>,
+    parked_listener: Option<std::net::TcpListener>,
+    accept_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for SentinelPortEntry {
+    fn drop(&mut self) {
+        if let Some(handle) = self.accept_abort.take() {
+            handle.abort();
+        }
+        // parked_listener 随后自动释放
+        drop(self.parked_listener.take());
+    }
 }
 
 struct SentinelPortRegistry {
+    ttl: Duration,
     count: AtomicUsize,
     entries: Mutex<Vec<SentinelPortEntry>>,
+    condvar: Condvar,
 }
 
 impl SentinelPortRegistry {
     fn new() -> Self {
+        Self::with_ttl(SENTINEL_TOMBSTONE_TTL)
+    }
+
+    fn with_ttl(ttl: Duration) -> Self {
         Self {
+            ttl,
             count: AtomicUsize::new(0),
             entries: Mutex::new(Vec::new()),
+            condvar: Condvar::new(),
         }
     }
 
-    fn prune_expired_at(&self, now: Instant) -> Option<Instant> {
+    /// 在调用方已持有 `entries` 互斥锁时单次完成过期条目裁剪，并将过期条目移出交由调用方在锁外销毁。
+    fn prune_locked(
+        entries: &mut Vec<SentinelPortEntry>,
+        count: &AtomicUsize,
+        ttl: Duration,
+        now: Instant,
+    ) -> (Vec<SentinelPortEntry>, Option<Instant>) {
         let mut expired = Vec::new();
-        let next_expiry = {
-            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let mut i = 0;
-            while i < guard.len() {
-                let is_expired = guard[i]
-                    .retired_at
-                    .is_some_and(|t| now.saturating_duration_since(t) >= SENTINEL_TOMBSTONE_TTL);
-                if is_expired {
-                    expired.push(guard.swap_remove(i));
-                } else {
-                    i += 1;
-                }
+        let mut i = 0;
+        while i < entries.len() {
+            let is_expired = entries[i]
+                .retired_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= ttl);
+            if is_expired {
+                expired.push(entries.swap_remove(i));
+            } else {
+                i += 1;
             }
-            self.count.store(guard.len(), Ordering::Release);
-            guard
-                .iter()
-                .filter_map(|e| e.retired_at.map(|t| t + SENTINEL_TOMBSTONE_TTL))
-                .min()
-        };
-        // 在释放锁后再销毁占位套接字，避免锁内触发 OS 关闭句柄开销
-        drop(expired);
-        next_expiry
+        }
+        count.store(entries.len(), Ordering::Release);
+        let next_expiry = entries
+            .iter()
+            .filter_map(|e| e.retired_at.map(|t| t + ttl))
+            .min();
+        (expired, next_expiry)
     }
 
     fn register(
@@ -84,108 +105,127 @@ impl SentinelPortRegistry {
     ) -> (u64, Arc<AtomicBool>) {
         let id = SENTINEL_ENTRY_SEQ.fetch_add(1, Ordering::Relaxed);
         let loop_blocked = Arc::new(AtomicBool::new(false));
-        let _ = self.prune_expired_at(now);
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push(SentinelPortEntry {
-            id,
-            port,
-            retired_at: None,
-            loop_blocked: Arc::clone(&loop_blocked),
-            _parked_listener: parked_listener,
-        });
-        self.count.store(guard.len(), Ordering::Release);
+        let expired = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let (exp, _) = Self::prune_locked(&mut guard, &self.count, self.ttl, now);
+            guard.push(SentinelPortEntry {
+                id,
+                port,
+                retired_at: None,
+                loop_blocked: Arc::clone(&loop_blocked),
+                parked_listener,
+                accept_abort: None,
+            });
+            self.count.store(guard.len(), Ordering::Release);
+            exp
+        };
+        drop(expired);
         (id, loop_blocked)
     }
 
+    fn attach_accept_abort(&self, id: u64, abort_handle: tokio::task::AbortHandle) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.iter_mut().find(|e| e.id == id) {
+            entry.accept_abort = Some(abort_handle);
+        } else {
+            drop(guard);
+            abort_handle.abort();
+        }
+    }
+
     fn retire(&self, id: u64, now: Instant) {
-        {
+        let expired = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.iter_mut().find(|e| e.id == id) {
                 entry.retired_at = Some(now);
             }
-        }
-        let _ = self.prune_expired_at(now);
+            let (exp, _) = Self::prune_locked(&mut guard, &self.count, self.ttl, now);
+            self.condvar.notify_one();
+            exp
+        };
+        drop(expired);
     }
 
-    /// 纯只读端口查询（不产生 `loop_blocked` 副作用），供调用方先判断目标端口后再核验目的 IP 局域性。
+    /// 纯只读端口查询（不产生 `loop_blocked` 副作用），单次加锁清理过期项并返回结果。
     fn contains_port_at(&self, port: u16, now: Instant) -> bool {
         if self.count.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let _ = self.prune_expired_at(now);
-        if self.count.load(Ordering::Acquire) == 0 {
-            return false;
-        }
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        guard.iter().any(|e| e.port == port)
+        let (found, expired) = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let (exp, _) = Self::prune_locked(&mut guard, &self.count, self.ttl, now);
+            let hit = guard.iter().any(|e| e.port == port);
+            (hit, exp)
+        };
+        drop(expired);
+        found
     }
 
-    /// 仅在调用方已确认目的地址为本机/回环自环后调用，且只标记尚未退役的活跃哨兵条目。
+    /// 仅在调用方已确认目的地址为本机/回环自环后调用，单次加锁清理过期项且只标记尚未退役的活跃哨兵条目。
     fn mark_loop_blocked_at(&self, port: u16, now: Instant) -> bool {
         if self.count.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let _ = self.prune_expired_at(now);
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut marked = false;
-        for entry in guard.iter() {
-            if entry.port == port && entry.retired_at.is_none() {
-                entry.loop_blocked.store(true, Ordering::Release);
-                marked = true;
+        let (marked, expired) = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let (exp, _) = Self::prune_locked(&mut guard, &self.count, self.ttl, now);
+            let mut hit = false;
+            for entry in guard.iter() {
+                if entry.port == port && entry.retired_at.is_none() {
+                    entry.loop_blocked.store(true, Ordering::Release);
+                    hit = true;
+                }
             }
-        }
+            (hit, exp)
+        };
+        drop(expired);
         marked
+    }
+
+    /// 驱动一步 OS 线程墓碑回收循环：无退役条目时阻塞等待条件变量；有退役条目时按最早到期时间精确等待并在锁外销毁占位套接字。
+    fn reap_step(&self, stop: Option<&AtomicBool>) -> bool {
+        let (expired, should_continue) = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let (exp, next_expiry) =
+                    Self::prune_locked(&mut guard, &self.count, self.ttl, Instant::now());
+                if !exp.is_empty() {
+                    break (exp, true);
+                }
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    break (Vec::new(), false);
+                }
+                if let Some(wake_at) = next_expiry {
+                    let wait = wake_at
+                        .saturating_duration_since(Instant::now())
+                        .saturating_add(Duration::from_millis(15));
+                    let (g2, _) = self
+                        .condvar
+                        .wait_timeout(guard, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = g2;
+                } else {
+                    guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+        drop(expired);
+        should_continue
     }
 }
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SENTINEL_ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
-static SENTINEL_PRUNE_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static SENTINEL_REAPER_ONCE: Once = Once::new();
 static ACTIVE_SENTINEL_REGISTRY: LazyLock<SentinelPortRegistry> =
     LazyLock::new(SentinelPortRegistry::new);
 
-fn schedule_global_sentinel_prune() {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    if SENTINEL_PRUNE_SCHEDULED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    handle.spawn(async move {
-        struct ResetPruneFlagGuard;
-        impl Drop for ResetPruneFlagGuard {
-            fn drop(&mut self) {
-                SENTINEL_PRUNE_SCHEDULED.store(false, Ordering::Release);
-            }
-        }
-        let _reset_guard = ResetPruneFlagGuard;
-        loop {
-            match ACTIVE_SENTINEL_REGISTRY.prune_expired_at(Instant::now()) {
-                Some(next_expiry) => {
-                    let wait = next_expiry
-                        .saturating_duration_since(Instant::now())
-                        .saturating_add(Duration::from_millis(25));
-                    tokio::time::sleep(wait).await;
-                }
-                None => {
-                    SENTINEL_PRUNE_SCHEDULED.store(false, Ordering::Release);
-                    // 双重检查：若释放标志瞬间又有新退役条目入队，补抢一次避免漏调度
-                    if ACTIVE_SENTINEL_REGISTRY
-                        .prune_expired_at(Instant::now())
-                        .is_some()
-                        && SENTINEL_PRUNE_SCHEDULED
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
+/// 启动进程级唯一后台 OS 墓碑回收线程（`Mutex + Condvar`），彻底脱离 Tokio runtime 销毁生命周期与布尔标志竞态。
+fn ensure_global_sentinel_reaper_started() {
+    SENTINEL_REAPER_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("flowx-sentinel-reaper".to_string())
+            .spawn(|| while ACTIVE_SENTINEL_REGISTRY.reap_step(None) {});
     });
 }
 
@@ -211,12 +251,16 @@ impl ActiveSentinelPortGuard {
             ACTIVE_SENTINEL_REGISTRY.register(port, parked_listener, Instant::now());
         Self { id, loop_blocked }
     }
+
+    fn attach_accept_abort(&self, abort_handle: tokio::task::AbortHandle) {
+        ACTIVE_SENTINEL_REGISTRY.attach_accept_abort(self.id, abort_handle);
+    }
 }
 
 impl Drop for ActiveSentinelPortGuard {
     fn drop(&mut self) {
+        ensure_global_sentinel_reaper_started();
         ACTIVE_SENTINEL_REGISTRY.retire(self.id, Instant::now());
-        schedule_global_sentinel_prune();
     }
 }
 
@@ -645,13 +689,14 @@ struct SentinelProbeInfo {
 
 /// 扫描期内专属的本机回环回显哨兵：
 /// - 仅绑定 `127.0.0.1:0`，零外网出站流量；
-/// - 收到本次探测唯一 8 字节挑战口令后回显对应 8 字节应答口令即关闭；
-/// - `Drop` 时立即中止后台接受任务，并由克隆的占位 `std::net::TcpListener` 保持 5 秒墓碑窗口防止 OS 重用端口与慢速迟到回环。
+/// - 活跃期收到本次探测唯一 8 字节挑战口令后回显对应 8 字节应答口令即关闭；
+/// - `Drop` 时置 `retired = true` 令后台接受任务在 5 秒墓碑期内瞬断迟到直连（不回显、不在 backlog 悬等），
+///   并由克隆占位 `std::net::TcpListener` + 独立 OS 回收线程在 5 秒到期后统一中止任务并归还端口。
 struct LoopbackProbeSentinel {
     port: u16,
     challenge: [u8; 8],
     ack: [u8; 8],
-    abort_handle: tokio::task::AbortHandle,
+    retired: Arc<AtomicBool>,
     port_guard: ActiveSentinelPortGuard,
 }
 
@@ -684,12 +729,20 @@ impl LoopbackProbeSentinel {
         let nb = mix.to_le_bytes();
         let challenge = [b'F', b'L', b'X', b'P', nb[0], nb[1], nb[2], nb[3]];
         let ack = [b'F', b'L', b'X', b'A', !nb[0], !nb[1], !nb[2], !nb[3]];
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_srv = Arc::clone(&retired);
 
         let handle = tokio::spawn(async move {
             for _ in 0..SENTINEL_MAX_ACCEPTS {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                if retired_srv.load(Ordering::Acquire) {
+                    // 墓碑期内不再回显任何数据，立即关闭迟到直连避免绕过 FlowX 的代理悬等至各自超时
+                    let _ = stream.shutdown().await;
+                    drop(stream);
+                    continue;
+                }
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8];
                     if tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.read_exact(&mut buf))
@@ -704,12 +757,13 @@ impl LoopbackProbeSentinel {
                 });
             }
         });
+        port_guard.attach_accept_abort(handle.abort_handle());
 
         Some(Self {
             port,
             challenge,
             ack,
-            abort_handle: handle.abort_handle(),
+            retired,
             port_guard,
         })
     }
@@ -717,7 +771,7 @@ impl LoopbackProbeSentinel {
 
 impl Drop for LoopbackProbeSentinel {
     fn drop(&mut self) {
-        self.abort_handle.abort();
+        self.retired.store(true, Ordering::Release);
     }
 }
 
@@ -1843,9 +1897,59 @@ mod tests {
                 "loopback IP hitting sentinel port in direct outbound must set loop_blocked"
             );
             drop(sentinel);
-            // Parked socket keeps port occupied immediately after drop during 5s tombstone
+            // Parked socket keeps port occupied immediately after drop during 5s tombstone,
+            // AND retired accept loop immediately closes late direct connections (no hang / no echo!)
             assert!(is_active_probe_sentinel_port(sentinel_port));
             assert!(std::net::TcpListener::bind(("127.0.0.1", sentinel_port)).is_err());
+            let mut late_client = TcpStream::connect(("127.0.0.1", sentinel_port))
+                .await
+                .unwrap();
+            let _ = late_client.write_all(&sentinel_info.challenge).await;
+            let mut late_buf = [0u8; 16];
+            let late_read = tokio::time::timeout(
+                Duration::from_millis(250),
+                late_client.read(&mut late_buf),
+            )
+            .await
+            .expect("retired sentinel must close late direct connections immediately without backlog hang");
+            assert!(
+                matches!(late_read, Ok(0) | Err(_)),
+                "retired sentinel must close without echoing any bytes, got: {late_read:?}"
+            );
+        }
+
+        // 1a-reaper. Dedicated OS-thread Condvar reaper automatically expires & frees parked sockets
+        //            completely independent of Tokio runtime lifetime.
+        {
+            let fast_reg = Arc::new(SentinelPortRegistry::with_ttl(Duration::from_millis(80)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reg_bg = Arc::clone(&fast_reg);
+            let stop_bg = Arc::clone(&stop);
+            let reaper = std::thread::spawn(move || while reg_bg.reap_step(Some(&stop_bg)) {});
+
+            let parked = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let p_port = parked.local_addr().unwrap().port();
+            let (id, _) = fast_reg.register(p_port, Some(parked), Instant::now());
+            fast_reg.retire(id, Instant::now());
+            assert!(std::net::TcpListener::bind(("127.0.0.1", p_port)).is_err());
+
+            // Wait up to 600ms for OS reaper thread to wake on Condvar and release the parked socket
+            let mut freed = false;
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(20));
+                if std::net::TcpListener::bind(("127.0.0.1", p_port)).is_ok() {
+                    freed = true;
+                    break;
+                }
+            }
+            assert!(
+                freed,
+                "OS-thread Condvar reaper must automatically release parked tombstone socket after TTL"
+            );
+
+            stop.store(true, Ordering::Release);
+            fast_reg.condvar.notify_all();
+            reaper.join().unwrap();
         }
 
         // 1b. Cross-candidate sentinel isolation + eager-200 hold-open loop rejection:
