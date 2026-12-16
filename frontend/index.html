@@ -5962,37 +5962,61 @@
       return out;
     }
 
-    function isIpv6LoopbackHost(rawHost) {
+    function parseIpv6LoopbackFamily(rawHost) {
       const g = expandIpv6To8Groups(rawHost);
-      if (!g) return false;
+      if (!g) return null;
       // ::1
       if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
-        return true;
+        return 'v6';
       }
       // ::ffff:127.0.0.0/104 (IPv4-mapped IPv6 loopback)
       if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff && ((g[6] >> 8) === 0x7f)) {
-        return true;
+        return 'v4';
       }
-      return false;
+      return null;
     }
 
-    function normalizeLoopbackPort(addr) {
+    function parseLoopbackEndpoint(addr) {
       const s = String(addr || '').trim();
       const m6 = s.match(/^\[([^\]]+)\]:(\d{1,5})$/);
       if (m6) {
         const port = parseValidPortNumber(m6[2]);
         if (port === null) return null;
-        return isIpv6LoopbackHost(m6[1]) ? port : null;
+        const family = parseIpv6LoopbackFamily(m6[1]);
+        return family ? { family, port } : null;
       }
       const idx = s.lastIndexOf(':');
       if (idx <= 0 || s.indexOf(':') !== idx) return null;
       const host = s.slice(0, idx).trim().toLowerCase().replace(/\.$/, '');
       const port = parseValidPortNumber(s.slice(idx + 1));
       if (port === null) return null;
-      if (host === 'localhost') return port;
+      if (host === 'localhost') return { family: 'any', port };
       const ipv4 = parseNoncanonicalIpv4U32(host);
-      if (ipv4 !== null && ((ipv4 >>> 24) === 127)) return port;
+      if (ipv4 !== null && ((ipv4 >>> 24) === 127)) return { family: 'v4', port };
       return null;
+    }
+
+    function normalizeLoopbackPort(addr) {
+      const ep = parseLoopbackEndpoint(addr);
+      return ep ? ep.port : null;
+    }
+
+    function loopbackEndpointsMatch(a, b) {
+      return Boolean(
+        a && b && a.port === b.port && (a.family === 'any' || b.family === 'any' || a.family === b.family)
+      );
+    }
+
+    function upsertLocalNode(nodeObj) {
+      if (!nodeObj || !Number.isFinite(Number(nodeObj.id))) return;
+      const id = Number(nodeObj.id);
+      const normalized = { ...nodeObj, id };
+      const idx = state.nodes.findIndex(n => n.id === id);
+      if (idx !== -1) {
+        state.nodes[idx] = { ...state.nodes[idx], ...normalized };
+      } else {
+        state.nodes = [...state.nodes, normalized].sort((a, b) => a.id - b.id);
+      }
     }
 
     function discoveredProxyKey(proxyOrAddr) {
@@ -6008,13 +6032,21 @@
       return state.discoveredProxies.find(item => discoveredProxyKey(item) === key) || null;
     }
 
+    function targetLoopbackEndpointForProxy(proxy) {
+      const parsed = parseLoopbackEndpoint(proxy && proxy.server_addr);
+      if (parsed) return parsed;
+      const targetPort = parseValidPortNumber(proxy && proxy.port);
+      return targetPort !== null ? { family: 'any', port: targetPort } : null;
+    }
+
     function nodeMatchesDiscoveredProxy(node, proxy) {
       if (!node || !proxy) return false;
       const nodeAddr = String(node.server_addr || '').trim().toLowerCase();
       const targetAddr = String(proxy.server_addr || '').trim().toLowerCase();
       if (targetAddr && nodeAddr === targetAddr) return true;
-      const targetPort = parseValidPortNumber(proxy.port);
-      return targetPort !== null && normalizeLoopbackPort(node.server_addr) === targetPort;
+      const targetEp = targetLoopbackEndpointForProxy(proxy);
+      const nodeEp = parseLoopbackEndpoint(node.server_addr);
+      return loopbackEndpointsMatch(nodeEp, targetEp);
     }
 
     function invalidateDiscoveredNodeMatch(nodeId) {
@@ -6034,7 +6066,7 @@
         const backendId = Number(proxy.existing_node_id);
         if (Number.isFinite(backendId)) {
           const byId = state.nodes.find(n => n.id === backendId);
-          // 编辑节点地址后必须重新核验该节点仍指向当前发现端口/地址，防止缓存误绑旧 ID
+          // 编辑节点地址后必须重新核验该节点仍指向当前发现端口/协议族，防止缓存误绑旧 ID
           if (byId && nodeMatchesDiscoveredProxy(byId, proxy)) return byId;
         }
       }
@@ -6043,9 +6075,9 @@
         const byAddr = state.nodes.find(n => String(n.server_addr || '').trim().toLowerCase() === targetAddr);
         if (byAddr) return byAddr;
       }
-      const targetPort = parseValidPortNumber(proxy.port);
-      if (targetPort === null) return null;
-      return state.nodes.find(n => normalizeLoopbackPort(n.server_addr) === targetPort) || null;
+      const targetEp = targetLoopbackEndpointForProxy(proxy);
+      if (!targetEp) return null;
+      return state.nodes.find(n => loopbackEndpointsMatch(parseLoopbackEndpoint(n.server_addr), targetEp)) || null;
     }
 
     function syncDiscoverScanButtons() {
@@ -6416,7 +6448,20 @@
         const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
         if (res.ok) {
           const createdId = Number(data.id);
+          state.nodesSeq += 1;
           const reloaded = await loadNodes();
+          if (!reloaded && Number.isFinite(createdId)) {
+            upsertLocalNode({
+              id: createdId,
+              name: p.suggested_name,
+              protocol: p.protocol,
+              server_addr: p.server_addr,
+              username: null,
+              password_configured: false,
+              auth_configured: false
+            });
+            renderNodesAndDependentViews();
+          }
           const ruleOpenAfterLoad = Boolean(selectInRule && ruleDlg && ruleDlg.open);
           const hasCreatedNode = Number.isFinite(createdId) && state.nodes.some(n => n.id === createdId);
           if (ruleOpenAfterLoad) {
@@ -6644,34 +6689,46 @@
         if (res.ok) {
           const selectInRule = Boolean(state.selectNewNodeInRule);
           const createdId = Number(data.id);
-          if (isEdit) {
-            invalidateDiscoveredNodeMatch(editingId);
-            const idx = state.nodes.findIndex(n => n.id === editingId);
-            if (idx !== -1) {
-              const prev = state.nodes[idx];
-              const hasPassword = protocol === 'SOCKS4'
-                ? false
-                : Boolean(effectivePass || (keepPassword && prev.password_configured));
-              state.nodes[idx] = {
-                ...prev,
+          const targetId = isEdit ? editingId : createdId;
+          const prev = isEdit ? state.nodes.find(n => n.id === editingId) : null;
+          const effectiveFinalUser = (isEdit ? effectiveUser : (user || null)) || null;
+          const hasPassword = protocol === 'SOCKS4'
+            ? false
+            : isEdit
+              ? Boolean(effectivePass || (keepPassword && prev && prev.password_configured))
+              : Boolean(pass);
+          const localNode = Number.isFinite(targetId)
+            ? {
+                ...(prev || {}),
+                id: targetId,
                 name,
                 protocol,
                 server_addr: addr,
-                username: effectiveUser || null,
+                username: effectiveFinalUser,
                 password_configured: hasPassword,
-                auth_configured: Boolean(effectiveUser || hasPassword)
-              };
+                auth_configured: protocol === 'SOCKS4'
+                  ? Boolean(effectiveFinalUser)
+                  : Boolean(effectiveFinalUser && hasPassword)
+              }
+            : null;
+          if (isEdit) {
+            invalidateDiscoveredNodeMatch(editingId);
+            if (prev && (prev.server_addr !== addr || prev.protocol !== protocol)) {
+              delete state.latencies[editingId];
             }
           }
+          // 在 closeModal 动画前推进 nodesSeq，屏蔽此前出发的旧 loadNodes 在动画期间回写陈旧配置
+          state.nodesSeq += 1;
           await closeModal('modal-node');
           const reloaded = await loadNodes();
-          if (isEdit && !reloaded) {
+          if (!reloaded && localNode) {
+            upsertLocalNode(localNode);
             renderNodesAndDependentViews();
           }
           const ruleDlg = document.getElementById('modal-rule');
           const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
-          if (ruleStillOpen && Number.isFinite(createdId)) {
-            if (state.nodes.some(n => n.id === createdId)) {
+          if (ruleStillOpen) {
+            if (Number.isFinite(createdId) && state.nodes.some(n => n.id === createdId)) {
               document.getElementById('rule-action').value = 'Proxy';
               onRuleActionChange(createdId);
               clearRuleFieldErrors();
@@ -6683,9 +6740,11 @@
             } else {
               setInlineModalError(
                 'rule-form-error',
-                reloaded
-                  ? t('discover_added_reload_missing', { id: createdId, name })
-                  : t('discover_added_reload_fail', { id: createdId, name })
+                !Number.isFinite(createdId)
+                  ? t('discover_added_reload_fail', { id: '?', name })
+                  : reloaded
+                    ? t('discover_added_reload_missing', { id: createdId, name })
+                    : t('discover_added_reload_fail', { id: createdId, name })
               );
             }
           } else {
@@ -6719,13 +6778,14 @@
             const data = await res.json().catch(() => ({}));
             if (res.ok) {
               delete state.latencies[id];
-              state.nodes = state.nodes.filter(n => n.id !== id);
               invalidateDiscoveredNodeMatch(id);
-              showToast(t('toast_node_deleted', { id }));
+              state.nodesSeq += 1;
               const reloaded = await loadNodes();
               if (!reloaded) {
+                state.nodes = state.nodes.filter(n => n.id !== id);
                 renderNodesAndDependentViews();
               }
+              showToast(t('toast_node_deleted', { id }));
             } else {
               showToast(data.error || t('toast_node_del_fail'), 'error');
             }
