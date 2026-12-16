@@ -24,6 +24,10 @@ const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 哨兵挑战回显超时：v2rayN/Xray/sing-box/Mihomo 默认开启入站协议嗅探，
 /// 对非 TLS/HTTP 载荷会等待 ~200ms 嗅探窗口后才转发，因此留出 450ms 裕量避免误超时。
 const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(450);
+/// HTTP `200 Connection Established` 兜底下的瞬闭拒绝窗口：
+/// 刚写完挑战字节即在 50ms 内断连（如普通 HTTP 服务器关闭连接或先吐 200 早闭自环）一律拒认，
+/// 同时允许低延迟真实 Clash/Mihomo Global 远端节点（典型 RTT 60~200ms）拒连后关闭隧道。
+const EAGER_CLOSE_REJECT_WINDOW: Duration = Duration::from_millis(50);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
 /// 已退役哨兵端口的墓碑保留窗口：在 5 秒内由已克隆的 `std::net::TcpListener` 继续占位，
 /// 既阻断慢速代理缓冲中的迟到 `CONNECT` 环回 FlowX，又从内核层面杜绝 OS 提前将该临时端口重分配给其它本地服务或测试；
@@ -508,8 +512,20 @@ fn format_server_addr(addr: SocketAddr) -> String {
     }
 }
 
-/// 将配置中已保存节点的 `server_addr` 规范化提取为本机回环端口号（便于识别 `127.0.0.1` / `localhost` / `[::1]` 等价配置）。
-pub(crate) fn extract_loopback_port(server_addr: &str) -> Option<u16> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopbackFamily {
+    V4,
+    V6,
+    AnyHost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoopbackEndpoint {
+    family: LoopbackFamily,
+    port: u16,
+}
+
+fn extract_loopback_endpoint(server_addr: &str) -> Option<LoopbackEndpoint> {
     let parsed = parse_target_addr(server_addr.trim()).ok()?;
     let port = parsed.port();
     if port == 0 {
@@ -517,18 +533,29 @@ pub(crate) fn extract_loopback_port(server_addr: &str) -> Option<u16> {
     }
     match parsed {
         TargetAddr::Ip(sa) => match sa.ip() {
-            IpAddr::V4(v4) if v4.is_loopback() => Some(port),
-            IpAddr::V6(v6)
-                if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) =>
-            {
-                Some(port)
+            IpAddr::V4(v4) if v4.is_loopback() => Some(LoopbackEndpoint {
+                family: LoopbackFamily::V4,
+                port,
+            }),
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) => {
+                Some(LoopbackEndpoint {
+                    family: LoopbackFamily::V4,
+                    port,
+                })
             }
+            IpAddr::V6(v6) if v6.is_loopback() => Some(LoopbackEndpoint {
+                family: LoopbackFamily::V6,
+                port,
+            }),
             _ => None,
         },
         TargetAddr::Domain(domain, _) => {
             let trimmed = domain.trim().trim_end_matches('.');
             if trimmed.eq_ignore_ascii_case("localhost") {
-                Some(port)
+                Some(LoopbackEndpoint {
+                    family: LoopbackFamily::AnyHost,
+                    port,
+                })
             } else {
                 None
             }
@@ -536,21 +563,43 @@ pub(crate) fn extract_loopback_port(server_addr: &str) -> Option<u16> {
     }
 }
 
+fn loopback_endpoints_match(a: LoopbackEndpoint, b: LoopbackEndpoint) -> bool {
+    a.port == b.port
+        && (a.family == b.family
+            || a.family == LoopbackFamily::AnyHost
+            || b.family == LoopbackFamily::AnyHost)
+}
+
+/// 将配置中已保存节点的 `server_addr` 规范化提取为本机回环端口号（便于识别 `127.0.0.1` / `localhost` / `[::1]` 等价配置）。
+#[cfg(test)]
+pub(crate) fn extract_loopback_port(server_addr: &str) -> Option<u16> {
+    extract_loopback_endpoint(server_addr).map(|ep| ep.port)
+}
+
 fn find_existing_node(
     existing_nodes: &[(u32, String, String)],
     server_addr: &str,
     port: u16,
 ) -> Option<(u32, String)> {
-    // 优先精确地址匹配，再按本机回环同端口匹配（按节点 ID 升序确保确定性）
+    // 1. 优先精确地址匹配（按节点 ID 升序确保确定性）
     if let Some((id, name, _)) = existing_nodes
         .iter()
         .find(|(_, _, addr)| addr.trim().eq_ignore_ascii_case(server_addr))
     {
         return Some((*id, name.clone()));
     }
+    // 2. 按协议族隔离的回环匹配：`localhost:<port>` 可匹配 IPv4 或 IPv6，
+    //    而 `127.0.0.1:<port>` 与 `[::1]:<port>` 互不穿透，确保同端口双栈独立监听可分别配置。
+    let target_ep = extract_loopback_endpoint(server_addr).unwrap_or(LoopbackEndpoint {
+        family: LoopbackFamily::AnyHost,
+        port,
+    });
     existing_nodes
         .iter()
-        .find(|(_, _, addr)| extract_loopback_port(addr) == Some(port))
+        .find(|(_, _, addr)| {
+            extract_loopback_endpoint(addr)
+                .is_some_and(|ep| loopback_endpoints_match(ep, target_ep))
+        })
         .map(|(id, name, _)| (*id, name.clone()))
 }
 
@@ -923,9 +972,20 @@ async fn read_http_response_head(stream: &mut TcpStream) -> Option<(String, Vec<
     None
 }
 
+fn candidate_allows_global_http_fallback(candidate: &ScanCandidate) -> bool {
+    match candidate.process_name.as_deref() {
+        // 已解析出进程名时，仅对已知代理客户端进程开放未回显 `200 Connection Established` 兜底，
+        // 封堵未知进程或慢速（>450ms）自环转发器借 Clash Global 兜底产生假阳性。
+        Some(proc_name) => match_known_proxy_process(proc_name).is_some(),
+        // 监听表不可用降级为常见核心端口探测时（无进程名），仅对具备常见代理应用提示的端口保留兜底。
+        None => candidate.app_hint.is_some(),
+    }
+}
+
 async fn probe_http_connect(
     addr: SocketAddr,
     sentinel: Option<&SentinelProbeInfo>,
+    allow_global_200_fallback: bool,
 ) -> ProtocolProbeHit {
     let Ok(Ok(mut stream)) =
         tokio::time::timeout(PROBE_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
@@ -1004,14 +1064,15 @@ async fn probe_http_connect(
         };
         // 先验证本地回环哨兵口令回显，证明该端口真正打通了 HTTP CONNECT 隧道
         let mut matched = false;
-        let mut saw_early_close = false;
+        let mut saw_immediate_close = false;
         let mut saw_unmatched_data = false;
+        let challenge_sent_at = tokio::time::Instant::now();
         if tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&sentinel.challenge))
             .await
             .is_ok_and(|r| r.is_ok())
         {
             let mut resp = extra;
-            let deadline = tokio::time::Instant::now() + SENTINEL_CONN_TIMEOUT;
+            let deadline = challenge_sent_at + SENTINEL_CONN_TIMEOUT;
             while resp.len() < sentinel.ack.len() {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if left.is_zero() {
@@ -1019,15 +1080,13 @@ async fn probe_http_connect(
                 }
                 let mut tmp = [0u8; 16];
                 match tokio::time::timeout(left, stream.read(&mut tmp)).await {
-                    Ok(Ok(0)) => {
-                        saw_early_close = true;
+                    Ok(Ok(0)) | Ok(Err(_)) => {
+                        if challenge_sent_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW {
+                            saw_immediate_close = true;
+                        }
                         break;
                     }
                     Ok(Ok(n)) => resp.extend_from_slice(&tmp[..n]),
-                    Ok(Err(_)) => {
-                        saw_early_close = true;
-                        break;
-                    }
                     Err(_) => break,
                 }
             }
@@ -1037,19 +1096,23 @@ async fn probe_http_connect(
                 saw_unmatched_data = true;
             }
         } else {
-            saw_early_close = true;
+            saw_immediate_close = true;
         }
         if matched {
             return ProtocolProbeHit::Confirmed {
                 auth_required: false,
             };
         }
-        // 未收到哨兵回显时仅对“隧道保持静默打开直至超时且自身独立哨兵未命中自环拦截”的
+        // 未收到哨兵回显时仅对已知代理进程（或无进程名的常见代理端口降级扫描）的
         // Clash/Mihomo Global 模式 `200 Connection Established`（无 Web 正文头）放行：
-        // - 若对端在超时前即早闭/断开（`saw_early_close`），立刻拒绝以封堵先吐 200 再早闭的 TOCTOU 竞态；
-        // - 若对端吐出非哨兵字节（`saw_unmatched_data`），立刻拒绝；
-        // - 若该候选独享哨兵被 FlowX 拦截（`sentinel.loop_blocked`），立刻拒绝且不影响其它并发候选。
-        if saw_early_close || saw_unmatched_data || sentinel.loop_blocked.load(Ordering::Acquire) {
+        // - 未知进程必须完成真实 8 字节哨兵回显，彻底关闭慢速（>450ms）自环绕过窗口；
+        // - 刚写完挑战字节即在 50ms 内瞬断（`saw_immediate_close`）或吐出非哨兵字节（`saw_unmatched_data`）一律拒认；
+        // - 放行低延迟真实 Clash Global 节点（典型远端 RTT 60~200ms 拒连后发 FIN），但独享哨兵若命中自环仍立即拒认。
+        if !allow_global_200_fallback
+            || saw_immediate_close
+            || saw_unmatched_data
+            || sentinel.loop_blocked.load(Ordering::Acquire)
+        {
             return ProtocolProbeHit::None;
         }
         let reason_lower = reason.to_ascii_lowercase();
@@ -1150,9 +1213,10 @@ async fn probe_single_candidate(
             .map(LoopbackProbeSentinel::probe_info);
 
         // 并发探测 SOCKS5 与 HTTP CONNECT（同时兼容 Mixed 端口，单次往返 <5ms）
+        let allow_global_200 = candidate_allows_global_http_fallback(&candidate);
         let (s5, http) = tokio::join!(
             probe_socks5(addr, sentinel.as_ref()),
-            probe_http_connect(addr, sentinel.as_ref())
+            probe_http_connect(addr, sentinel.as_ref(), allow_global_200)
         );
 
         let mut supported = Vec::new();
@@ -1464,6 +1528,19 @@ mod tests {
                             })
                             .await;
                         }
+                        "global_200_low_latency_eof" => {
+                            // 模拟低延迟真实 Clash/Mihomo Global 远端节点（RTT ~80ms）：
+                            // 先返回 200 Connection Established，远端拒连回环后约 80ms 发送 FIN 关闭隧道。
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let mut drain = [0u8; 16];
+                            let _ =
+                                tokio::time::timeout(Duration::from_millis(40), s.read(&mut drain))
+                                    .await;
+                            tokio::time::sleep(Duration::from_millis(85)).await;
+                            let _ = s.shutdown().await;
+                        }
                         "eager_200_early_close" => {
                             let _ = s
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1749,6 +1826,37 @@ mod tests {
         assert_eq!(extract_loopback_port("[::1]:10808"), Some(10808));
         assert_eq!(extract_loopback_port("[::ffff:127.0.0.1]:2080"), Some(2080));
         assert_eq!(extract_loopback_port("10.0.0.5:7890"), None);
+
+        // 协议族隔离的在库回环匹配：127.0.0.1 与 [::1] 同端口互不穿透，而 localhost 兼容两者
+        let v4_only_nodes = vec![(11u32, "V4Clash".to_string(), "127.0.0.1:7890".to_string())];
+        assert_eq!(
+            find_existing_node(&v4_only_nodes, "127.0.0.1:7890", 7890),
+            Some((11, "V4Clash".to_string()))
+        );
+        assert_eq!(
+            find_existing_node(&v4_only_nodes, "[::1]:7890", 7890),
+            None,
+            "configured 127.0.0.1:7890 must not collide with independent [::1]:7890 listener"
+        );
+        let v6_only_nodes = vec![(12u32, "V6Mihomo".to_string(), "[::1]:7890".to_string())];
+        assert_eq!(
+            find_existing_node(&v6_only_nodes, "[::1]:7890", 7890),
+            Some((12, "V6Mihomo".to_string()))
+        );
+        assert_eq!(
+            find_existing_node(&v6_only_nodes, "127.0.0.1:7890", 7890),
+            None,
+            "configured [::1]:7890 must not collide with independent 127.0.0.1:7890 listener"
+        );
+        let localhost_nodes = vec![(13u32, "AnyLocal".to_string(), "localhost:7890".to_string())];
+        assert_eq!(
+            find_existing_node(&localhost_nodes, "127.0.0.1:7890", 7890),
+            Some((13, "AnyLocal".to_string()))
+        );
+        assert_eq!(
+            find_existing_node(&localhost_nodes, "[::1]:7890", 7890),
+            Some((13, "AnyLocal".to_string()))
+        );
 
         // 并发扫描信号量耗尽时必须立刻返回 503 ERR_OVERLOADED
         let sem = Semaphore::new(1);
@@ -2537,21 +2645,70 @@ mod tests {
             t_v6.abort();
         }
 
-        // 7. Consistent sentinel == None fail-closed behavior & SOCKS4 0x5C/0x5D auth detection
+        // 7. Consistent sentinel == None fail-closed, low-latency Clash Global EOF (>=50ms) acceptance,
+        //    slow (>450ms) unknown-process 200 rejection, immediate (<50ms) close rejection on known proxy,
+        //    and SOCKS4 0x5C/0x5D auth detection
         let (addr_global_200, t_global_200) = spawn_mock_http_connect("global_200_no_dial").await;
+        let (addr_global_low_lat, t_global_low_lat) =
+            spawn_mock_http_connect("global_200_low_latency_eof").await;
+        let (addr_immediate_close, t_immediate_close) =
+            spawn_mock_http_connect("eager_200_early_close").await;
         let (addr_407_only, t_407_only) = spawn_mock_http_connect("407").await;
         assert_eq!(
-            probe_http_connect(addr_global_200, None).await,
+            probe_http_connect(addr_global_200, None, true).await,
             ProtocolProbeHit::None,
             "without sentinel, unverified HTTP 200 must fail closed symmetrically with SOCKS5/SOCKS4"
         );
         assert_eq!(
-            probe_http_connect(addr_407_only, None).await,
+            probe_http_connect(addr_407_only, None, false).await,
             ProtocolProbeHit::Confirmed {
                 auth_required: true
             },
             "explicit HTTP 407 remains confirmed as auth_required even when sentinel is None"
         );
+        {
+            let policy_nodes = RwLock::new(HashMap::new());
+            let policy_cands = vec![
+                // Low-latency (~85ms) real Clash/Mihomo Global proxy must be CONFIRMED
+                ScanCandidate {
+                    port: addr_global_low_lat.port(),
+                    probe_addrs: vec![addr_global_low_lat],
+                    pid: Some(5001),
+                    process_name: Some("mihomo.exe".to_string()),
+                    app_hint: Some("Clash / Mihomo".to_string()),
+                    source: CandidateSource::Both,
+                },
+                // Unknown process holding 200 Connection Established open (>450ms slow-loop window) must be REJECTED
+                ScanCandidate {
+                    port: addr_global_200.port(),
+                    probe_addrs: vec![addr_global_200],
+                    pid: Some(5002),
+                    process_name: Some("slow-unknown-loop.exe".to_string()),
+                    app_hint: None,
+                    source: CandidateSource::CommonPort,
+                },
+                // Even on a known proxy process name, immediate (<50ms) EOF after 200 must still be REJECTED
+                ScanCandidate {
+                    port: addr_immediate_close.port(),
+                    probe_addrs: vec![addr_immediate_close],
+                    pid: Some(5003),
+                    process_name: Some("mihomo.exe".to_string()),
+                    app_hint: Some("Clash / Mihomo".to_string()),
+                    source: CandidateSource::Both,
+                },
+            ];
+            let policy_resp =
+                discover_local_proxies_with_candidates(policy_cands, &policy_nodes, None).await;
+            assert_eq!(
+                policy_resp.proxies.len(),
+                1,
+                "only low-latency known Clash Global proxy should pass: {:?}",
+                policy_resp.proxies
+            );
+            assert_eq!(policy_resp.proxies[0].port, addr_global_low_lat.port());
+            assert_eq!(policy_resp.proxies[0].protocol, "HTTP");
+            assert!(!policy_resp.proxies[0].auth_required);
+        }
 
         let (addr_s4_5c, t_s4_5c) = spawn_mock_server(|mut s| async move {
             let mut req = [0u8; 9];
@@ -2595,6 +2752,8 @@ mod tests {
             t_s4_reject,
             t_s5_sniff_delay,
             t_global_200,
+            t_global_low_lat,
+            t_immediate_close,
             t_407_only,
             t_s4_5c,
             t_s4_5d,
