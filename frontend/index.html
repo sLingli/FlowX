@@ -5593,19 +5593,19 @@
       try {
         const res = await fetchWithTimeout('/api/nodes');
         const data = await res.json().catch(() => null);
-        if (mySeq !== state.nodesSeq) return false;
+        if (mySeq !== state.nodesSeq) return 'stale';
         if (res.ok && Array.isArray(data)) {
           state.nodes = data;
           renderNodesAndDependentViews();
-          return true;
+          return 'ok';
         } else if (!res.ok) {
           showToast((data && data.error) || t('toast_load_nodes_fail'), 'error');
         }
       } catch (e) {
-        if (mySeq !== state.nodesSeq) return false;
+        if (mySeq !== state.nodesSeq) return 'stale';
         showToast(t('toast_load_nodes_fail'), 'error');
       }
-      return false;
+      return 'error';
     }
 
     function formatHostPort(host, port) {
@@ -6007,9 +6007,22 @@
       );
     }
 
+    function parsePositiveNodeId(raw) {
+      if (typeof raw === 'number') {
+        return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+      }
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!/^\d+$/.test(trimmed)) return null;
+        const n = Number(trimmed);
+        return Number.isSafeInteger(n) && n > 0 ? n : null;
+      }
+      return null;
+    }
+
     function upsertLocalNode(nodeObj) {
-      if (!nodeObj || !Number.isFinite(Number(nodeObj.id))) return;
-      const id = Number(nodeObj.id);
+      const id = nodeObj ? parsePositiveNodeId(nodeObj.id) : null;
+      if (id === null) return;
       const normalized = { ...nodeObj, id };
       const idx = state.nodes.findIndex(n => n.id === id);
       if (idx !== -1) {
@@ -6050,10 +6063,10 @@
     }
 
     function invalidateDiscoveredNodeMatch(nodeId) {
-      const targetId = Number(nodeId);
-      if (!Number.isFinite(targetId)) return;
+      const targetId = parsePositiveNodeId(nodeId);
+      if (targetId === null) return;
       state.discoveredProxies.forEach(p => {
-        if (Number(p.existing_node_id) === targetId) {
+        if (parsePositiveNodeId(p.existing_node_id) === targetId) {
           p.existing_node_id = null;
           p.existing_node_name = null;
         }
@@ -6062,13 +6075,11 @@
 
     function findExistingNodeForDiscovered(proxy) {
       if (!proxy) return null;
-      if (proxy.existing_node_id !== null && proxy.existing_node_id !== undefined) {
-        const backendId = Number(proxy.existing_node_id);
-        if (Number.isFinite(backendId)) {
-          const byId = state.nodes.find(n => n.id === backendId);
-          // 编辑节点地址后必须重新核验该节点仍指向当前发现端口/协议族，防止缓存误绑旧 ID
-          if (byId && nodeMatchesDiscoveredProxy(byId, proxy)) return byId;
-        }
+      const backendId = parsePositiveNodeId(proxy.existing_node_id);
+      if (backendId !== null) {
+        const byId = state.nodes.find(n => n.id === backendId);
+        // 编辑节点地址后必须重新核验该节点仍指向当前发现端口/协议族，防止缓存误绑旧 ID
+        if (byId && nodeMatchesDiscoveredProxy(byId, proxy)) return byId;
       }
       const targetAddr = String(proxy.server_addr || '').trim().toLowerCase();
       if (targetAddr) {
@@ -6447,10 +6458,10 @@
         const ruleDlg = document.getElementById('modal-rule');
         const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
         if (res.ok) {
-          const createdId = Number(data.id);
+          const createdId = parsePositiveNodeId(data.id);
           state.nodesSeq += 1;
-          const reloaded = await loadNodes();
-          if (!reloaded && Number.isFinite(createdId)) {
+          const loadStatus = await loadNodes();
+          if (loadStatus === 'error' && createdId !== null) {
             upsertLocalNode({
               id: createdId,
               name: p.suggested_name,
@@ -6463,7 +6474,7 @@
             renderNodesAndDependentViews();
           }
           const ruleOpenAfterLoad = Boolean(selectInRule && ruleDlg && ruleDlg.open);
-          const hasCreatedNode = Number.isFinite(createdId) && state.nodes.some(n => n.id === createdId);
+          const hasCreatedNode = createdId !== null && state.nodes.some(n => n.id === createdId);
           if (ruleOpenAfterLoad) {
             if (hasCreatedNode) {
               document.getElementById('rule-action').value = 'Proxy';
@@ -6480,13 +6491,15 @@
             } else {
               setInlineModalError(
                 'rule-form-error',
-                reloaded
-                  ? t('discover_added_reload_missing', { id: createdId, name: p.suggested_name })
-                  : t('discover_added_reload_fail', { id: createdId, name: p.suggested_name })
+                createdId === null
+                  ? t('discover_added_reload_fail', { id: '?', name: p.suggested_name })
+                  : t('discover_added_reload_missing', { id: createdId, name: p.suggested_name })
               );
             }
-          } else {
+          } else if (createdId !== null) {
             showToast(t('toast_discover_added', { name: p.suggested_name, id: createdId }));
+          } else {
+            showToast(t('toast_node_saved', { name: p.suggested_name }));
           }
         } else {
           const msg = data.error || t('toast_node_add_fail');
@@ -6688,8 +6701,8 @@
         const data = await res.json().catch(() => ({}));
         if (res.ok) {
           const selectInRule = Boolean(state.selectNewNodeInRule);
-          const createdId = Number(data.id);
-          const targetId = isEdit ? editingId : createdId;
+          const createdId = parsePositiveNodeId(data.id);
+          const targetId = isEdit ? parsePositiveNodeId(editingId) : createdId;
           const prev = isEdit ? state.nodes.find(n => n.id === editingId) : null;
           const effectiveFinalUser = (isEdit ? effectiveUser : (user || null)) || null;
           const hasPassword = protocol === 'SOCKS4'
@@ -6697,7 +6710,7 @@
             : isEdit
               ? Boolean(effectivePass || (keepPassword && prev && prev.password_configured))
               : Boolean(pass);
-          const localNode = Number.isFinite(targetId)
+          const localNode = targetId !== null
             ? {
                 ...(prev || {}),
                 id: targetId,
@@ -6720,15 +6733,15 @@
           // 在 closeModal 动画前推进 nodesSeq，屏蔽此前出发的旧 loadNodes 在动画期间回写陈旧配置
           state.nodesSeq += 1;
           await closeModal('modal-node');
-          const reloaded = await loadNodes();
-          if (!reloaded && localNode) {
+          const loadStatus = await loadNodes();
+          if (loadStatus === 'error' && localNode) {
             upsertLocalNode(localNode);
             renderNodesAndDependentViews();
           }
           const ruleDlg = document.getElementById('modal-rule');
           const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
           if (ruleStillOpen) {
-            if (Number.isFinite(createdId) && state.nodes.some(n => n.id === createdId)) {
+            if (createdId !== null && state.nodes.some(n => n.id === createdId)) {
               document.getElementById('rule-action').value = 'Proxy';
               onRuleActionChange(createdId);
               clearRuleFieldErrors();
@@ -6740,11 +6753,9 @@
             } else {
               setInlineModalError(
                 'rule-form-error',
-                !Number.isFinite(createdId)
+                createdId === null
                   ? t('discover_added_reload_fail', { id: '?', name })
-                  : reloaded
-                    ? t('discover_added_reload_missing', { id: createdId, name })
-                    : t('discover_added_reload_fail', { id: createdId, name })
+                  : t('discover_added_reload_missing', { id: createdId, name })
               );
             }
           } else {
@@ -6780,8 +6791,8 @@
               delete state.latencies[id];
               invalidateDiscoveredNodeMatch(id);
               state.nodesSeq += 1;
-              const reloaded = await loadNodes();
-              if (!reloaded) {
+              const loadStatus = await loadNodes();
+              if (loadStatus === 'error') {
                 state.nodes = state.nodes.filter(n => n.id !== id);
                 renderNodesAndDependentViews();
               }
