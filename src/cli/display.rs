@@ -6,14 +6,17 @@
 //!   `VS15`/`VS16` 变体选择符与 Emoji 间 `U+200D` ZWJ 组合簇），截断时不拆半且绝不突破列宽。
 
 fn is_emoji_zwj_component(c: char) -> bool {
-    // 排除区域指示符（国旗对 0x1F1E6..=0x1F1FF）与零宽修饰符（含肤色修饰符 0x1F3FB..=0x1F3FF），
-    // 防止 `🇺🇸\u{200D}🇺🇸` / `🇺🇸\u{200D}🔥` 吞入半面国旗或误合为单簇 2 宽。
+    // 排除区域指示符（国旗对 0x1F1E6..=0x1F1FF）、零宽修饰符（含肤色修饰符 0x1F3FB..=0x1F3FF）
+    // 以及 0x1F000..=0x1F1E5 非 Emoji 符号区块，防止国旗拆裂或非 Emoji 字符保留 ZWJ。
     if is_regional_indicator(c) || is_zero_width_combining(c) {
         return false;
     }
     let cp = c as u32;
     is_bmp_emoji_presentation(cp)
-        || matches!(cp, 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF)
+        || matches!(
+            cp,
+            0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F004 | 0x1F0CF | 0x1F200..=0x1FAFF
+        )
 }
 
 fn is_stripped_non_zwj_format(c: char) -> bool {
@@ -62,10 +65,16 @@ pub(super) fn sanitize_terminal_text(input: &str) -> String {
             }
             continue;
         }
-        out.push(c);
-        if !is_zero_width_combining(c) {
-            last_base = Some(c);
+        if is_zero_width_combining(c) {
+            // 丢弃没有前置基字符的孤立前导组合标记，避免污染前缀定界符 `[`/`(`/`=` 或绕过空串 `"-"` 回落
+            if last_base.is_none() {
+                continue;
+            }
+            out.push(c);
+            continue;
         }
+        out.push(c);
+        last_base = Some(c);
     }
 
     out
@@ -416,8 +425,15 @@ mod tests {
             "\u{1F469}\u{FE0F}\u{1F4BB}ok  "
         );
 
-        // 4. 未超宽快路径同样剥离前导孤立零宽组合字符
+        // 4. 孤立前导零宽组合字符在清洗阶段即被剥离，确保 `sanitize_terminal_or_dash` 正确回落 `"-"`
+        assert_eq!(sanitize_terminal_text("\u{0301}\u{FE0F}"), "");
+        assert_eq!(sanitize_terminal_or_dash("\u{0301}\u{FE0F}"), "-");
         assert_eq!(fit_terminal_cell("\u{0301}ok", 5), "ok   ");
+        // 非 Emoji 区块 0x1F100 不得作为 ZWJ 组件保留连接符
+        assert_eq!(
+            sanitize_terminal_text("\u{1F100}\u{200D}\u{1F525}"),
+            "\u{1F100}\u{1F525}"
+        );
 
         // 5. 全控制符回落占位与多行错误清洗保留 `\n`
         assert_eq!(sanitize_terminal_or_dash("\x07\u{202E}\u{200B}"), "-");

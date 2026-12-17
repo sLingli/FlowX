@@ -437,7 +437,7 @@ pub(super) async fn cmd_rule(opts: &GlobalCliOpts) -> Result<()> {
                 println!(
                     "Rule #{} move {} (moved={})",
                     resolved_id,
-                    direction,
+                    sanitize_terminal_or_dash(direction.trim()),
                     res_val["moved"].as_bool().unwrap_or(false)
                 );
             }

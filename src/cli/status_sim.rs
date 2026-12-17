@@ -80,11 +80,12 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
                 stats_val["active_connections_count"].as_u64().unwrap_or(0)
             );
             if sys_val["background"].as_bool().unwrap_or(false) {
-                if let Some(lp) = sys_val["log_path"].as_str().filter(|s| !s.is_empty()) {
-                    println!(
-                        "Run Mode:       BACKGROUND (log: {})",
-                        sanitize_terminal_text(lp)
-                    );
+                if let Some(lp) = sys_val["log_path"]
+                    .as_str()
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty())
+                {
+                    println!("Run Mode:       BACKGROUND (log: {})", lp);
                 } else {
                     println!("Run Mode:       BACKGROUND");
                 }
@@ -127,7 +128,7 @@ pub(super) async fn cmd_status(opts: &GlobalCliOpts) -> Result<()> {
         println!("Mode:           OFFLINE (Direct XML Config)");
         println!(
             "Config File:    {}",
-            sanitize_terminal_text(&rt.store.path().display().to_string())
+            sanitize_terminal_or_dash(&rt.store.path().display().to_string())
         );
         println!("Proxy Nodes:    {}", nodes_count);
         println!(

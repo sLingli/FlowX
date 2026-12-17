@@ -49,8 +49,12 @@ fn print_transparent_status(st: &Value, mode_label: &str) {
         st["dns_hijacked_total"].as_u64().unwrap_or(0),
         st["quic_blocked_total"].as_u64().unwrap_or(0),
     );
-    if let Some(err) = st["last_error"].as_str().filter(|s| !s.is_empty()) {
-        println!("Last Error:     {}", sanitize_terminal_text(err));
+    if let Some(err) = st["last_error"]
+        .as_str()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Last Error:     {}", err);
     }
     if st["low_integrity"].as_bool().unwrap_or(false) {
         println!(

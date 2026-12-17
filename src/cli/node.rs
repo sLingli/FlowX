@@ -315,7 +315,7 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
                 println!(
                     "Node #{} unreachable: {}",
                     id,
-                    sanitize_terminal_text(res_val["message"].as_str().unwrap_or("failed"))
+                    sanitize_terminal_or_dash(res_val["message"].as_str().unwrap_or("failed"))
                 );
             }
             let _ = std::io::stdout().flush();
@@ -357,8 +357,13 @@ pub(super) async fn cmd_node(opts: &GlobalCliOpts) -> Result<()> {
             if opts.json_output {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
-                if let Some(ref warn) = res.warning {
-                    eprintln!("Warning: {}", sanitize_terminal_text(warn));
+                if let Some(clean_warn) = res
+                    .warning
+                    .as_deref()
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty())
+                {
+                    eprintln!("Warning: {}", clean_warn);
                 }
                 if res.proxies.is_empty() {
                     println!(

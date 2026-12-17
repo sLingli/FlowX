@@ -53,8 +53,12 @@ fn print_autostart_status(st: &Value, scope_label: &str) {
             "Warning:        Registered executable/config path differs from the current FlowX instance."
         );
     }
-    if let Some(warn) = st["warning"].as_str().filter(|s| !s.is_empty()) {
-        println!("Note:           {}", sanitize_terminal_text(warn));
+    if let Some(warn) = st["warning"]
+        .as_str()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Note:           {}", warn);
     }
 }
 
