@@ -2789,11 +2789,15 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     let bad_json: Value = serde_json::from_slice(&out_bad.stdout).unwrap();
     assert_eq!(bad_json["ok"], Value::Bool(false));
 
-    // 7. End-to-end CLI plain-text sanitization across `rule add`, `rule list`, `sim`,
-    //    and error stderr while preserving raw values under `--json`.
+    // 7. End-to-end CLI plain-text sanitization across `rule add`, `rule list`, `rule move`, `sim`,
+    //    and failing `stderr` (`emit_cli_error_and_exit`), verifying positive cleaned output, >18-col
+    //    truncation, empty stderr on success, and raw preservation under `--json`.
     let san_cfg = TempConfigGuard::new("flowx_cli_sanitize");
     let san_cfg_str = san_cfg.as_str();
-    let hostile_rule_name = "\x1b[31m#\u{FE0F}\u{20E3}Evil\u{202E}\u{E0061}Rule";
+    let hostile_rule_name =
+        "\u{0301}\x1b[31m#\u{FE0F}\u{20E3}Evil\u{202E}\u{E0061}LongRuleNameXYZ99";
+    let expected_sanitized_name = "[31m#\u{FE0F}\u{20E3}EvilLongRuleNameXYZ99";
+    let expected_truncated_18 = "[31m#\u{FE0F}\u{20E3}EvilLongR...";
 
     let out_add = run_bin(
         bin,
@@ -2818,12 +2822,15 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
         "rule add failed: {}",
         String::from_utf8_lossy(&out_add.stderr)
     );
+    assert!(out_add.stderr.is_empty());
     let add_stdout = String::from_utf8_lossy(&out_add.stdout);
     assert!(
-        !add_stdout.contains('\x1b')
+        add_stdout.contains(expected_sanitized_name)
+            && !add_stdout.contains('\x1b')
             && !add_stdout.contains('\u{202E}')
-            && !add_stdout.contains('\u{E0061}'),
-        "plain-text `rule add` must sanitize control/BiDi/Tag chars: {add_stdout:?}"
+            && !add_stdout.contains('\u{E0061}')
+            && !add_stdout.contains('\u{0301}'),
+        "plain-text `rule add` must sanitize control/BiDi/Tag/leading-combining chars: {add_stdout:?}"
     );
 
     let out_list = run_bin(
@@ -2833,12 +2840,14 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     )
     .await;
     assert!(out_list.status.success());
+    assert!(out_list.stderr.is_empty());
     let list_stdout = String::from_utf8_lossy(&out_list.stdout);
     assert!(
-        !list_stdout.contains('\x1b')
+        list_stdout.contains(expected_truncated_18)
+            && !list_stdout.contains('\x1b')
             && !list_stdout.contains('\u{202E}')
             && !list_stdout.contains('\u{E0061}'),
-        "plain-text `rule list` must sanitize control/BiDi/Tag chars: {list_stdout:?}"
+        "plain-text `rule list` must sanitize and truncate >18-col rule name: {list_stdout:?}"
     );
 
     let out_sim = run_bin(
@@ -2854,15 +2863,47 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     )
     .await;
     assert!(out_sim.status.success());
+    assert!(out_sim.stderr.is_empty());
     let sim_stdout = String::from_utf8_lossy(&out_sim.stdout);
     assert!(
-        !sim_stdout.contains('\x1b')
+        sim_stdout.contains(&format!("Matched Rule: {expected_sanitized_name}"))
+            && sim_stdout.contains(expected_truncated_18)
+            && !sim_stdout.contains('\x1b')
             && !sim_stdout.contains('\u{202E}')
             && !sim_stdout.contains('\u{E0061}'),
-        "plain-text `sim` must sanitize control/BiDi/Tag chars: {sim_stdout:?}"
+        "plain-text `sim` must sanitize summary and truncate >18-col trace cell: {sim_stdout:?}"
     );
 
-    // `--json` preserves original raw rule name untouched
+    // `rule move` with whitespace/CRLF around direction must sanitize stdout into clean single line
+    let out_move = run_bin(
+        bin,
+        &[
+            "--config",
+            &san_cfg_str,
+            "--offline",
+            "rule",
+            "move",
+            "1",
+            "\r\nup\r\n",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(out_move.status.success());
+    assert!(out_move.stderr.is_empty());
+    let move_stdout = String::from_utf8_lossy(&out_move.stdout);
+    let move_lines: Vec<&str> = move_stdout.lines().collect();
+    assert_eq!(
+        move_lines.len(),
+        1,
+        "rule move output must be single-line: {move_stdout:?}"
+    );
+    assert!(
+        move_lines[0].contains("move up (moved="),
+        "rule move must print clean sanitized direction: {move_stdout:?}"
+    );
+
+    // `--json` preserves original raw rule name untouched across both `rule list` and `sim`
     let out_list_json = run_bin(
         bin,
         &[
@@ -2877,6 +2918,7 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     )
     .await;
     assert!(out_list_json.status.success());
+    assert!(out_list_json.stderr.is_empty());
     let rules_json: Value = serde_json::from_slice(&out_list_json.stdout).unwrap();
     assert!(
         rules_json
@@ -2885,5 +2927,59 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
             .iter()
             .any(|r| r["name"].as_str() == Some(hostile_rule_name)),
         "`rule list --json` must preserve raw rule name: {rules_json}"
+    );
+
+    let out_sim_json = run_bin(
+        bin,
+        &[
+            "--config",
+            &san_cfg_str,
+            "--offline",
+            "--json",
+            "sim",
+            "example.com:443",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert!(out_sim_json.status.success());
+    assert!(out_sim_json.stderr.is_empty());
+    let sim_json: Value = serde_json::from_slice(&out_sim_json.stdout).unwrap();
+    assert_eq!(
+        sim_json["matched_rule_name"].as_str(),
+        Some(hostile_rule_name),
+        "`sim --json` must preserve raw matched_rule_name: {sim_json}"
+    );
+    assert!(
+        sim_json["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["rule_name"].as_str() == Some(hostile_rule_name)),
+        "`sim --json` trace must preserve raw rule_name: {sim_json}"
+    );
+
+    // Failing CLI command routes through `emit_cli_error_and_exit` and sanitizes `stderr`
+    let out_err = run_bin(
+        bin,
+        &[
+            "--config",
+            &san_cfg_str,
+            "--offline",
+            "\x1b[31mBad\u{202E}\u{E0061}Cmd",
+        ],
+        &[("FLOWX_API", "://poisoned-host-env")],
+    )
+    .await;
+    assert_eq!(out_err.status.code(), Some(1));
+    assert!(out_err.stdout.is_empty());
+    let err_stderr = String::from_utf8_lossy(&out_err.stderr);
+    assert!(
+        err_stderr.contains("Error:")
+            && err_stderr.contains("[31mBadCmd")
+            && !err_stderr.contains('\x1b')
+            && !err_stderr.contains('\u{202E}')
+            && !err_stderr.contains('\u{E0061}'),
+        "failing CLI stderr must sanitize control/BiDi/Tag chars: {err_stderr:?}"
     );
 }

@@ -2741,6 +2741,9 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     assert!(ui_resp.contains("data-discover-addr"));
     assert!(ui_resp.contains("addingDiscoveredAddrs"));
     assert!(ui_resp.contains("upsertLocalNode"));
+    assert!(ui_resp.contains("parseLoopbackEndpoint"));
+    assert!(ui_resp.contains("loopbackEndpointsMatch"));
+    assert!(ui_resp.contains("parsePositiveNodeId"));
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
