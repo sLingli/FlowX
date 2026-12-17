@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -220,17 +220,26 @@ impl SentinelPortRegistry {
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SENTINEL_ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
-static SENTINEL_REAPER_ONCE: Once = Once::new();
+static SENTINEL_REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_SENTINEL_REGISTRY: LazyLock<SentinelPortRegistry> =
     LazyLock::new(SentinelPortRegistry::new);
 
-/// 启动进程级唯一后台 OS 墓碑回收线程（`Mutex + Condvar`），彻底脱离 Tokio runtime 销毁生命周期与布尔标志竞态。
+/// 启动进程级唯一后台 OS 墓碑回收线程（`Mutex + Condvar`），彻底脱离 Tokio runtime 销毁生命周期与布尔标志竞态；
+/// 若首次 `spawn` 因瞬时资源紧张失败则复位标志以便后续重试。
 fn ensure_global_sentinel_reaper_started() {
-    SENTINEL_REAPER_ONCE.call_once(|| {
-        let _ = std::thread::Builder::new()
-            .name("flowx-sentinel-reaper".to_string())
-            .spawn(|| while ACTIVE_SENTINEL_REGISTRY.reap_step(None) {});
-    });
+    if SENTINEL_REAPER_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("flowx-sentinel-reaper".to_string())
+        .spawn(|| while ACTIVE_SENTINEL_REGISTRY.reap_step(None) {})
+        .is_err()
+    {
+        SENTINEL_REAPER_STARTED.store(false, Ordering::Release);
+    }
 }
 
 /// 纯只读检查指定端口是否为当前进程内活跃或处于 5 秒占位墓碑窗口内的本机代理探测哨兵端口。
@@ -362,6 +371,10 @@ const KNOWN_PROXY_PROCESSES: &[(&str, &str)] = &[
     ("hysteria", "Hysteria"),
     ("tuic", "TUIC"),
     ("privoxy", "Privoxy"),
+    ("polipo", "Polipo"),
+    ("squid", "Squid"),
+    ("tinyproxy", "Tinyproxy"),
+    ("surge", "Surge"),
     ("tor", "Tor"),
     ("fiddler", "Fiddler"),
     ("charles", "Charles"),
@@ -453,13 +466,19 @@ pub(crate) fn match_known_proxy_process(process_name: &str) -> Option<&'static s
     if trimmed.is_empty() {
         return None;
     }
-    let stem = trimmed
-        .strip_suffix(".exe")
-        .or_else(|| trimmed.strip_suffix(".EXE"))
-        .unwrap_or(trimmed);
+    let stem = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
     let lower = stem.to_ascii_lowercase();
     for &(needle, label) in KNOWN_PROXY_PROCESSES {
-        if lower == needle || lower.starts_with(&format!("{needle}-")) {
+        if lower == needle
+            || lower
+                .strip_prefix(needle)
+                .and_then(|rest| rest.as_bytes().first().copied())
+                .is_some_and(|sep| matches!(sep, b'-' | b'_' | b'.'))
+        {
             return Some(label);
         }
     }
@@ -782,16 +801,23 @@ impl LoopbackProbeSentinel {
         let retired_srv = Arc::clone(&retired);
 
         let handle = tokio::spawn(async move {
-            for _ in 0..SENTINEL_MAX_ACCEPTS {
+            let mut active_accepts = 0usize;
+            loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
                 if retired_srv.load(Ordering::Acquire) {
-                    // 墓碑期内不再回显任何数据，立即关闭迟到直连避免绕过 FlowX 的代理悬等至各自超时
+                    // 墓碑期内不再扣减活跃配额，持续瞬断任何迟到直连直至 5s 到期由 OS 回收线程 abort 收口
                     let _ = stream.shutdown().await;
                     drop(stream);
                     continue;
                 }
+                if active_accepts >= SENTINEL_MAX_ACCEPTS {
+                    let _ = stream.shutdown().await;
+                    drop(stream);
+                    continue;
+                }
+                active_accepts += 1;
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8];
                     if tokio::time::timeout(SENTINEL_CONN_TIMEOUT, stream.read_exact(&mut buf))
@@ -977,8 +1003,9 @@ fn candidate_allows_global_http_fallback(candidate: &ScanCandidate) -> bool {
         // 已解析出进程名时，仅对已知代理客户端进程开放未回显 `200 Connection Established` 兜底，
         // 封堵未知进程或慢速（>450ms）自环转发器借 Clash Global 兜底产生假阳性。
         Some(proc_name) => match_known_proxy_process(proc_name).is_some(),
-        // 监听表不可用降级为常见核心端口探测时（无进程名），仅对具备常见代理应用提示的端口保留兜底。
-        None => candidate.app_hint.is_some(),
+        // 仅当监听表不可用降级探测（`pid.is_none()`）且具备常见代理应用提示时保留兜底；
+        // 对存在真实 PID 但因权限隔离无法查得进程名的端口不开放未验证 200 兜底。
+        None => candidate.pid.is_none() && candidate.app_hint.is_some(),
     }
 }
 
@@ -1007,6 +1034,8 @@ async fn probe_http_connect(
     ) {
         return ProtocolProbeHit::None;
     }
+    // 以发出 CONNECT 请求为计时起点，完整覆盖代理收到 CONNECT 后即刻发起的远端建连 RTT
+    let connect_sent_at = tokio::time::Instant::now();
 
     let Some((head, extra)) = read_http_response_head(&mut stream).await else {
         return ProtocolProbeHit::None;
@@ -1081,7 +1110,7 @@ async fn probe_http_connect(
                 let mut tmp = [0u8; 16];
                 match tokio::time::timeout(left, stream.read(&mut tmp)).await {
                     Ok(Ok(0)) | Ok(Err(_)) => {
-                        if challenge_sent_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW {
+                        if connect_sent_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW {
                             saw_immediate_close = true;
                         }
                         break;
@@ -1529,8 +1558,8 @@ mod tests {
                             .await;
                         }
                         "global_200_low_latency_eof" => {
-                            // 模拟低延迟真实 Clash/Mihomo Global 远端节点（RTT ~80ms）：
-                            // 先返回 200 Connection Established，远端拒连回环后约 80ms 发送 FIN 关闭隧道。
+                            // 模拟低延迟真实 Clash/Mihomo Global 远端节点（RTT ~130ms，留足调度抖动裕量）：
+                            // 先返回 200 Connection Established，远端拒连回环后约 130ms 发送 FIN 关闭隧道。
                             let _ = s
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                                 .await;
@@ -1538,7 +1567,7 @@ mod tests {
                             let _ =
                                 tokio::time::timeout(Duration::from_millis(40), s.read(&mut drain))
                                     .await;
-                            tokio::time::sleep(Duration::from_millis(85)).await;
+                            tokio::time::sleep(Duration::from_millis(130)).await;
                             let _ = s.shutdown().await;
                         }
                         "eager_200_early_close" => {
@@ -2006,23 +2035,61 @@ mod tests {
             );
             drop(sentinel);
             // Parked socket keeps port occupied immediately after drop during 5s tombstone,
-            // AND retired accept loop immediately closes late direct connections (no hang / no echo!)
+            // AND retired accept loop immediately closes late direct connections WITHOUT consuming
+            // SENTINEL_MAX_ACCEPTS quota (verified past 128 accepts, no backlog hang / no echo!)
             assert!(is_active_probe_sentinel_port(sentinel_port));
             assert!(std::net::TcpListener::bind(("127.0.0.1", sentinel_port)).is_err());
-            let mut late_client = TcpStream::connect(("127.0.0.1", sentinel_port))
-                .await
-                .unwrap();
-            let _ = late_client.write_all(&sentinel_info.challenge).await;
-            let mut late_buf = [0u8; 16];
-            let late_read = tokio::time::timeout(
-                Duration::from_millis(250),
-                late_client.read(&mut late_buf),
-            )
-            .await
-            .expect("retired sentinel must close late direct connections immediately without backlog hang");
+            for idx in 0..=(SENTINEL_MAX_ACCEPTS + 4) {
+                let mut late_client = TcpStream::connect(("127.0.0.1", sentinel_port))
+                    .await
+                    .unwrap();
+                if idx == 0 || idx == SENTINEL_MAX_ACCEPTS + 4 {
+                    let _ = late_client.write_all(&sentinel_info.challenge).await;
+                    let mut late_buf = [0u8; 16];
+                    let late_read = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        late_client.read(&mut late_buf),
+                    )
+                    .await
+                    .expect("retired sentinel must close late direct connections immediately even past 128 accepts");
+                    assert!(
+                        matches!(late_read, Ok(0) | Err(_)),
+                        "retired sentinel must close without echoing any bytes, got: {late_read:?}"
+                    );
+                }
+            }
+
+            // Process matching variants (_, ., surge/squid/polipo/tinyproxy) and elevated unresolved PID guard
+            assert_eq!(
+                match_known_proxy_process("mihomo_amd64.exe"),
+                Some("Mihomo")
+            );
+            assert_eq!(match_known_proxy_process("xray.v1.8.Exe"), Some("Xray"));
+            assert_eq!(match_known_proxy_process("squid.exe"), Some("Squid"));
+            assert_eq!(match_known_proxy_process("tinyproxy"), Some("Tinyproxy"));
+            assert_eq!(match_known_proxy_process("polipo.exe"), Some("Polipo"));
+            assert_eq!(match_known_proxy_process("surge.exe"), Some("Surge"));
             assert!(
-                matches!(late_read, Ok(0) | Err(_)),
-                "retired sentinel must close without echoing any bytes, got: {late_read:?}"
+                !candidate_allows_global_http_fallback(&ScanCandidate {
+                    port: 7890,
+                    probe_addrs: vec![],
+                    pid: Some(4),
+                    process_name: None,
+                    app_hint: Some("Clash / Mihomo".to_string()),
+                    source: CandidateSource::CommonPort,
+                }),
+                "unresolved elevated PID (pid.is_some && process_name.is_none) must not unlock unverified 200 fallback"
+            );
+            assert!(
+                candidate_allows_global_http_fallback(&ScanCandidate {
+                    port: 7890,
+                    probe_addrs: vec![],
+                    pid: None,
+                    process_name: None,
+                    app_hint: Some("Clash / Mihomo".to_string()),
+                    source: CandidateSource::CommonPort,
+                }),
+                "true fallback scan without TCP table (pid.is_none) with known proxy hint keeps fallback"
             );
         }
 
