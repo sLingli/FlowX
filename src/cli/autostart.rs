@@ -26,17 +26,33 @@ fn print_autostart_status(st: &Value, scope_label: &str) {
         st["can_configure_elevated"].as_bool().unwrap_or(false),
         st["low_integrity"].as_bool().unwrap_or(false),
     );
-    if let Some(task) = st["task_name"].as_str() {
-        println!("Task Name:      {}", sanitize_terminal_or_dash(task));
+    if let Some(task) = st["task_name"]
+        .as_str()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Task Name:      {}", task);
     }
-    if let Some(exe) = st["executable_path"].as_str() {
-        println!("Executable:     {}", sanitize_terminal_or_dash(exe));
+    if let Some(exe) = st["executable_path"]
+        .as_str()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Executable:     {}", exe);
     }
-    if let Some(cfg) = st["config_path"].as_str() {
-        println!("Config Path:    {}", sanitize_terminal_or_dash(cfg));
+    if let Some(cfg) = st["config_path"]
+        .as_str()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Config Path:    {}", cfg);
     }
-    if let Some(cmd) = st["command_line"].as_str() {
-        println!("Command Line:   {}", sanitize_terminal_or_dash(cmd));
+    if let Some(cmd) = st["command_line"]
+        .as_str()
+        .map(sanitize_terminal_text)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Command Line:   {}", cmd);
     }
     if st["blocked_by_windows"].as_bool().unwrap_or(false) {
         println!(

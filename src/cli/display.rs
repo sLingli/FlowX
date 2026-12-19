@@ -7,7 +7,7 @@
 
 fn is_emoji_zwj_component(c: char) -> bool {
     // 排除区域指示符（国旗对 0x1F1E6..=0x1F1FF）、零宽修饰符（含肤色修饰符 0x1F3FB..=0x1F3FF）
-    // 以及 0x1F000..=0x1F1E5 非 Emoji 符号区块，防止国旗拆裂或非 Emoji 字符保留 ZWJ。
+    // 以及 0x1F000..=0x1F2FF 中非宽 Emoji / 未分配区块，严格与 `char_display_width` 对齐。
     if is_regional_indicator(c) || is_zero_width_combining(c) {
         return false;
     }
@@ -15,7 +15,16 @@ fn is_emoji_zwj_component(c: char) -> bool {
     is_bmp_emoji_presentation(cp)
         || matches!(
             cp,
-            0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F004 | 0x1F0CF | 0x1F200..=0x1FAFF
+            0x2600..=0x27BF
+                | 0x2B00..=0x2BFF
+                | 0x1F004
+                | 0x1F0CF
+                | 0x1F201..=0x1F202
+                | 0x1F21A
+                | 0x1F22F
+                | 0x1F232..=0x1F23A
+                | 0x1F250..=0x1F251
+                | 0x1F300..=0x1FAFF
         )
 }
 
@@ -429,10 +438,18 @@ mod tests {
         assert_eq!(sanitize_terminal_text("\u{0301}\u{FE0F}"), "");
         assert_eq!(sanitize_terminal_or_dash("\u{0301}\u{FE0F}"), "-");
         assert_eq!(fit_terminal_cell("\u{0301}ok", 5), "ok   ");
-        // 非 Emoji 区块 0x1F100 不得作为 ZWJ 组件保留连接符
+        // 非 Emoji / 1 宽区块（0x1F100、0x1F200）不得作为 ZWJ 组件保留连接符或折合为 2 宽
         assert_eq!(
             sanitize_terminal_text("\u{1F100}\u{200D}\u{1F525}"),
             "\u{1F100}\u{1F525}"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\u{1F200}\u{200D}\u{1F525}"),
+            "\u{1F200}\u{1F525}"
+        );
+        assert_eq!(
+            fit_terminal_cell("\u{1F200}\u{200D}\u{1F525}ok", 6),
+            "\u{1F200}\u{1F525}ok "
         );
 
         // 5. 全控制符回落占位与多行错误清洗保留 `\n`

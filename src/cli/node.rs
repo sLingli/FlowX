@@ -561,11 +561,13 @@ fn format_ping_all_row(r: &Value) -> String {
 }
 
 fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
+    let clean_proto = sanitize_terminal_or_dash(&p.protocol);
     let proto = if p.is_mixed {
-        format!("{} (Mixed)", p.protocol)
+        format!("{} (Mixed)", clean_proto)
     } else {
-        p.protocol.clone()
+        clean_proto
     };
+    let addr_display = sanitize_terminal_or_dash(&p.server_addr);
     let auth = if p.auth_required { "yes" } else { "no" };
     let proc_display = sanitize_terminal_or_dash(p.process_name.as_deref().unwrap_or("-"));
     let suggested_display = sanitize_terminal_or_dash(&p.suggested_name);
@@ -576,7 +578,7 @@ fn format_discover_table_row(p: &crate::control::DiscoveredProxy) -> String {
     format!(
         "{} {} {} {} {} {} {} {}",
         fit_terminal_cell(&p.port.to_string(), 6),
-        fit_terminal_cell(&p.server_addr, 21),
+        fit_terminal_cell(&addr_display, 21),
         fit_terminal_cell(&proto, 16),
         fit_terminal_cell(auth, 5),
         fit_terminal_cell(&format!("{}ms", p.latency_ms), 8),
@@ -660,6 +662,27 @@ mod tests {
         assert_eq!(
             row,
             "8888   [::1]:8888            SOCKS5 (Mixed)   no    12ms     [2Jevilproxy🚀.exe   Fiddler / Charles (88... configured (#7)"
+        );
+
+        let control_only_row = format_discover_table_row(&DiscoveredProxy {
+            server_addr: "\x07\u{202E}".to_string(),
+            port: 7890,
+            protocol: "\u{0301}\x1b".to_string(),
+            supported_protocols: vec![],
+            is_mixed: false,
+            auth_required: false,
+            suggested_name: "\u{200B}".to_string(),
+            app_hint: None,
+            process_name: Some("\x07".to_string()),
+            pid: None,
+            source: "common_port".to_string(),
+            latency_ms: 1,
+            existing_node_id: None,
+            existing_node_name: None,
+        });
+        assert_eq!(
+            control_only_row,
+            "7890   -                     -                no    1ms      -                    -                        new"
         );
 
         let node_row = format_node_list_row(&ProxyNodeView {

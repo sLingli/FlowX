@@ -363,8 +363,12 @@ pub(super) async fn cmd_transparent(opts: &GlobalCliOpts) -> Result<()> {
                 println!("  Ready:         {}", ready);
                 println!("  Running:       {}", running);
                 println!("  Elevated:      {}", elevated);
-                if let Some(cp) = report["config_path"].as_str() {
-                    println!("  Config Path:   {}", sanitize_terminal_or_dash(cp));
+                if let Some(cp) = report["config_path"]
+                    .as_str()
+                    .map(sanitize_terminal_text)
+                    .filter(|s| !s.is_empty())
+                {
+                    println!("  Config Path:   {}", cp);
                 }
                 println!(
                     "  WinDivert DLL: found={} ({})",
@@ -378,7 +382,7 @@ pub(super) async fn cmd_transparent(opts: &GlobalCliOpts) -> Result<()> {
                 );
                 let clean_dirs: Vec<String> = searched_dirs
                     .iter()
-                    .map(|d| sanitize_terminal_text(d))
+                    .map(|d| sanitize_terminal_or_dash(d))
                     .collect();
                 println!("  Search Dirs:   {:?}", clean_dirs);
                 if issues.is_empty() {
@@ -386,13 +390,20 @@ pub(super) async fn cmd_transparent(opts: &GlobalCliOpts) -> Result<()> {
                 } else {
                     println!("  Issues:");
                     for issue in &issues {
-                        println!("    - {}", sanitize_terminal_text(issue));
+                        let rendered = if let Some(err_raw) =
+                            issue.strip_prefix("Last runtime error: ")
+                        {
+                            format!("Last runtime error: {}", sanitize_terminal_or_dash(err_raw))
+                        } else {
+                            sanitize_terminal_or_dash(issue)
+                        };
+                        println!("    - {}", rendered);
                     }
                 }
                 if !warnings.is_empty() {
                     println!("  Warnings:");
                     for warning in &warnings {
-                        println!("    - {}", sanitize_terminal_text(warning));
+                        println!("    - {}", sanitize_terminal_or_dash(warning));
                     }
                 }
             }

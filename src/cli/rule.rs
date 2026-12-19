@@ -8,7 +8,7 @@ use crate::cli::bridge::{
     RuleBackend, control_err_to_cli, load_offline_runtime_readonly, load_rule_backend,
     mutate_offline_runtime, offline_resolve_rule_id, resolve_rule_id_from_views,
 };
-use crate::cli::display::{fit_terminal_cell, sanitize_terminal_or_dash};
+use crate::cli::display::{fit_terminal_cell, sanitize_terminal_or_dash, sanitize_terminal_text};
 use crate::cli::http_client::{api_request_or_offline, api_request_strict, ensure_api_ok};
 use crate::control::rule::{add_rule, delete_rule, move_rule, patch_rule, toggle_rule};
 use crate::control::{
@@ -496,13 +496,17 @@ pub(super) async fn cmd_rule(opts: &GlobalCliOpts) -> Result<()> {
 
 fn format_rule_list_row(idx: usize, r: &RuleView) -> String {
     let state_str = if r.enabled { "ON " } else { "OFF" };
-    let apps = if r.apps.is_empty() { "*" } else { &r.apps };
-    let targets = if r.targets.is_empty() {
-        "*"
-    } else {
-        &r.targets
+    let clean_filter = |raw: &str| {
+        let cleaned = sanitize_terminal_text(raw);
+        if cleaned.is_empty() {
+            "*".to_string()
+        } else {
+            cleaned
+        }
     };
-    let ports = if r.ports.is_empty() { "*" } else { &r.ports };
+    let apps = clean_filter(&r.apps);
+    let targets = clean_filter(&r.targets);
+    let ports = clean_filter(&r.ports);
     format!(
         "#{:<3} (id={:<3}) [{}] {} action={} apps={} | targets={} | ports={}",
         idx + 1,
@@ -510,9 +514,9 @@ fn format_rule_list_row(idx: usize, r: &RuleView) -> String {
         state_str,
         fit_terminal_cell(&sanitize_terminal_or_dash(&r.name), 18),
         fit_terminal_cell(&sanitize_terminal_or_dash(&r.action), 18),
-        sanitize_terminal_or_dash(apps),
-        sanitize_terminal_or_dash(targets),
-        sanitize_terminal_or_dash(ports),
+        apps,
+        targets,
+        ports,
     )
 }
 
@@ -547,8 +551,8 @@ mod tests {
                 id: 8,
                 name: "\x07\u{202E}".to_string(),
                 enabled: false,
-                apps: String::new(),
-                targets: String::new(),
+                apps: "\x07\u{202E}".to_string(),
+                targets: "\u{0301}\u{200B}".to_string(),
                 ports: String::new(),
                 action: "Chain (Chain-101)".to_string(),
                 action_type: "Chain".to_string(),
