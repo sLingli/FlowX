@@ -2843,10 +2843,11 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
     assert!(out_list.stderr.is_empty());
     let list_stdout = String::from_utf8_lossy(&out_list.stdout);
     assert!(
-        list_stdout.contains(expected_truncated_18)
+        list_stdout.contains(&format!("[ON ] {expected_truncated_18}"))
             && !list_stdout.contains('\x1b')
             && !list_stdout.contains('\u{202E}')
-            && !list_stdout.contains('\u{E0061}'),
+            && !list_stdout.contains('\u{E0061}')
+            && !list_stdout.contains('\u{0301}'),
         "plain-text `rule list` must sanitize and truncate >18-col rule name: {list_stdout:?}"
     );
 
@@ -2870,11 +2871,12 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
             && sim_stdout.contains(expected_truncated_18)
             && !sim_stdout.contains('\x1b')
             && !sim_stdout.contains('\u{202E}')
-            && !sim_stdout.contains('\u{E0061}'),
+            && !sim_stdout.contains('\u{E0061}')
+            && !sim_stdout.contains('\u{0301}'),
         "plain-text `sim` must sanitize summary and truncate >18-col trace cell: {sim_stdout:?}"
     );
 
-    // `rule move` with whitespace/CRLF around direction must sanitize stdout into clean single line
+    // `rule move` with whitespace/CRLF/Unicode line separators around direction must sanitize stdout into clean single line
     let out_move = run_bin(
         bin,
         &[
@@ -2884,7 +2886,7 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
             "rule",
             "move",
             "1",
-            "\r\nup\r\n",
+            "\u{0085}\r\nup\r\n\u{2028}",
         ],
         &[("FLOWX_API", "://poisoned-host-env")],
     )
@@ -2899,8 +2901,11 @@ async fn test_cli_node_scan_offline_online_and_json_contract() {
         "rule move output must be single-line: {move_stdout:?}"
     );
     assert!(
-        move_lines[0].contains("move up (moved="),
-        "rule move must print clean sanitized direction: {move_stdout:?}"
+        !move_stdout.contains('\r')
+            && !move_stdout.contains('\u{0085}')
+            && !move_stdout.contains('\u{2028}')
+            && move_lines[0].contains("move up (moved="),
+        "rule move must print clean sanitized direction without bare CR or line separators: {move_stdout:?}"
     );
 
     // `--json` preserves original raw rule name untouched across both `rule list` and `sim`

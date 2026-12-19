@@ -2744,6 +2744,36 @@ async fn test_api_discover_nodes_endpoint_security_and_schema() {
     assert!(ui_resp.contains("parseLoopbackEndpoint"));
     assert!(ui_resp.contains("loopbackEndpointsMatch"));
     assert!(ui_resp.contains("parsePositiveNodeId"));
+    assert!(ui_resp.contains("readJsonObject"));
+    assert!(ui_resp.contains("settleSupersededNodesLoad"));
+    assert!(ui_resp.contains("discover_added_invalid_id"));
+    assert!(ui_resp.contains("discover_added_syncing"));
+
+    // 5. Node ID 0 is explicitly rejected with 400 ERR_INVALID_NODE_ID across delete and ping endpoints
+    let del_zero_resp = raw_http(
+        probe_addr,
+        &format!(
+            "DELETE /api/nodes?id=0 HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nOrigin: http://127.0.0.1:{api_port}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        del_zero_resp.starts_with("HTTP/1.1 400 Bad Request")
+            && del_zero_resp.contains("ERR_INVALID_NODE_ID"),
+        "DELETE /api/nodes?id=0 must return 400 ERR_INVALID_NODE_ID: {del_zero_resp}"
+    );
+    let ping_zero_resp = raw_http(
+        probe_addr,
+        &format!(
+            "POST /api/nodes/ping?id=0 HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nOrigin: http://127.0.0.1:{api_port}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        ping_zero_resp.starts_with("HTTP/1.1 400 Bad Request")
+            && ping_zero_resp.contains("ERR_INVALID_NODE_ID"),
+        "POST /api/nodes/ping?id=0 must return 400 ERR_INVALID_NODE_ID: {ping_zero_resp}"
+    );
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
