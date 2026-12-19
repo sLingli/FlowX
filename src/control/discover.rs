@@ -25,8 +25,9 @@ const TOTAL_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 /// 对非 TLS/HTTP 载荷会等待 ~200ms 嗅探窗口后才转发，因此留出 450ms 裕量避免误超时。
 const SENTINEL_CONN_TIMEOUT: Duration = Duration::from_millis(450);
 /// HTTP `200 Connection Established` 兜底下的瞬闭拒绝窗口：
-/// 刚写完挑战字节即在 50ms 内断连（如普通 HTTP 服务器关闭连接或先吐 200 早闭自环）一律拒认，
-/// 同时允许低延迟真实 Clash/Mihomo Global 远端节点（典型 RTT 60~200ms）拒连后关闭隧道。
+/// 要求从发出 `CONNECT`、收到 `200` 响应头及写完挑战字节起，连接均至少存活满 50ms 才允许走兜底，
+/// 既拒绝即时 200 瞬断与“先延迟 50~299ms 再吐 200 并立即 FIN”的伪服务，
+/// 又兼容低延迟真实 Clash/Mihomo Global 远端节点（典型远端 RTT 60~200ms 拒连后关闭隧道）。
 const EAGER_CLOSE_REJECT_WINDOW: Duration = Duration::from_millis(50);
 const SENTINEL_MAX_ACCEPTS: usize = 128;
 /// 已退役哨兵端口的墓碑保留窗口：在 5 秒内由已克隆的 `std::net::TcpListener` 继续占位，
@@ -220,25 +221,25 @@ impl SentinelPortRegistry {
 
 static SENTINEL_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SENTINEL_ENTRY_SEQ: AtomicU64 = AtomicU64::new(1);
-static SENTINEL_REAPER_STARTED: AtomicBool = AtomicBool::new(false);
+static SENTINEL_REAPER_STARTED: Mutex<bool> = Mutex::new(false);
 static ACTIVE_SENTINEL_REGISTRY: LazyLock<SentinelPortRegistry> =
     LazyLock::new(SentinelPortRegistry::new);
 
 /// 启动进程级唯一后台 OS 墓碑回收线程（`Mutex + Condvar`），彻底脱离 Tokio runtime 销毁生命周期与布尔标志竞态；
-/// 若首次 `spawn` 因瞬时资源紧张失败则复位标志以便后续重试。
+/// 使用 `Mutex<bool>` 串行化启动尝试与失败回退，消除并发调用时的晚归零窗口。
 fn ensure_global_sentinel_reaper_started() {
-    if SENTINEL_REAPER_STARTED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let mut started = SENTINEL_REAPER_STARTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *started {
         return;
     }
     if std::thread::Builder::new()
         .name("flowx-sentinel-reaper".to_string())
         .spawn(|| while ACTIVE_SENTINEL_REGISTRY.reap_step(None) {})
-        .is_err()
+        .is_ok()
     {
-        SENTINEL_REAPER_STARTED.store(false, Ordering::Release);
+        *started = true;
     }
 }
 
@@ -331,59 +332,94 @@ const FALLBACK_CORE_PORTS: &[u16] = &[
     7890, 7897, 7891, 10808, 10809, 2080, 1080, 1081, 10800, 12334, 20170, 8888,
 ];
 
-/// 已知本地代理客户端/内核进程名（不含 `.exe`，按 ASCII 大小写不敏感匹配）及友好品牌展示名。
-const KNOWN_PROXY_PROCESSES: &[(&str, &str)] = &[
-    ("verge-mihomo", "Clash Verge"),
-    ("clash-verge", "Clash Verge"),
-    ("clash-nyanpasu", "Clash Nyanpasu"),
-    ("nyanpasu", "Clash Nyanpasu"),
-    ("flclashcore", "FlClash"),
-    ("flclash", "FlClash"),
-    ("clash-party", "Clash Party"),
-    ("clashparty", "Clash Party"),
-    ("sparkle", "Sparkle"),
-    ("clash-meta", "Clash Meta"),
-    ("mihomo", "Mihomo"),
-    ("clash", "Clash"),
-    ("v2rayn", "v2rayN"),
-    ("v2raya", "v2rayA"),
-    ("wv2ray", "V2Ray"),
-    ("v2ray", "V2Ray"),
-    ("xray", "Xray"),
-    ("qv2ray", "Qv2ray"),
-    ("sing-box", "sing-box"),
-    ("singbox", "sing-box"),
-    ("hiddifycli", "Hiddify"),
-    ("hiddify", "Hiddify"),
-    ("nekobox_core", "NekoBox"),
-    ("nekobox", "NekoBox"),
-    ("nekoray_core", "Nekoray"),
-    ("nekoray", "Nekoray"),
-    ("throne", "Throne"),
-    ("sslocal", "Shadowsocks"),
-    ("ss-local", "Shadowsocks"),
-    ("shadowsocks", "Shadowsocks"),
-    ("shadowsocksr", "ShadowsocksR"),
-    ("trojan-go", "Trojan-Go"),
-    ("trojan", "Trojan"),
-    ("naive", "NaiveProxy"),
-    ("gost", "GOST"),
-    ("hysteria", "Hysteria"),
-    ("tuic", "TUIC"),
-    ("privoxy", "Privoxy"),
-    ("polipo", "Polipo"),
-    ("squid", "Squid"),
-    ("tinyproxy", "Tinyproxy"),
-    ("surge", "Surge"),
-    ("tor", "Tor"),
-    ("fiddler", "Fiddler"),
-    ("charles", "Charles"),
-    ("mitmproxy", "mitmproxy"),
-    ("mitmdump", "mitmproxy"),
-    ("mitmweb", "mitmproxy"),
-    ("whistle", "Whistle"),
-    ("proxyman", "Proxyman"),
-    ("ssh", "SSH Tunnel"),
+struct KnownProxyProcessSpec {
+    needle: &'static str,
+    label: &'static str,
+    /// 是否允许 `<needle>[-_.]<suffix>` 架构/版本后缀变体（对短/易冲突进程名关闭，避免误匹配无关软件）。
+    allow_variant_suffix: bool,
+    /// 是否属于高置信代理内核白名单，允许在无回显时走 Clash/Mihomo Global 模式 `200 Connection Established` 兜底。
+    allow_global_http_fallback: bool,
+}
+
+impl KnownProxyProcessSpec {
+    const fn core(needle: &'static str, label: &'static str, allow_variant_suffix: bool) -> Self {
+        Self {
+            needle,
+            label,
+            allow_variant_suffix,
+            allow_global_http_fallback: true,
+        }
+    }
+
+    const fn display_only(needle: &'static str, label: &'static str) -> Self {
+        Self {
+            needle,
+            label,
+            allow_variant_suffix: false,
+            allow_global_http_fallback: false,
+        }
+    }
+}
+
+/// 已知本地代理客户端/内核进程名（不含 `.exe`，按 ASCII 大小写不敏感匹配）：
+/// 拆分“名称展示提示”与“允许未验证 HTTP 200 兜底的高置信代理白名单”，长前缀/精确变体须置于短前缀之前。
+const KNOWN_PROXY_PROCESSES: &[KnownProxyProcessSpec] = &[
+    KnownProxyProcessSpec::core("verge-mihomo", "Clash Verge", true),
+    KnownProxyProcessSpec::core("clash-verge", "Clash Verge", true),
+    KnownProxyProcessSpec::core("clash-nyanpasu", "Clash Nyanpasu", true),
+    KnownProxyProcessSpec::core("nyanpasu", "Clash Nyanpasu", true),
+    KnownProxyProcessSpec::core("flclashcore", "FlClash", true),
+    KnownProxyProcessSpec::core("flclash", "FlClash", true),
+    KnownProxyProcessSpec::core("clash-party", "Clash Party", true),
+    KnownProxyProcessSpec::core("clashparty", "Clash Party", true),
+    KnownProxyProcessSpec::core("clash for windows", "Clash for Windows", false),
+    KnownProxyProcessSpec::core("clash-meta", "Clash Meta", true),
+    KnownProxyProcessSpec::core("clash.meta", "Clash Meta", true),
+    KnownProxyProcessSpec::core("clash_meta", "Clash Meta", true),
+    KnownProxyProcessSpec::core("mihomo", "Mihomo", true),
+    KnownProxyProcessSpec::core("clash", "Clash", true),
+    KnownProxyProcessSpec::core("v2rayn", "v2rayN", true),
+    KnownProxyProcessSpec::core("v2raya", "v2rayA", true),
+    KnownProxyProcessSpec::core("wv2ray", "V2Ray", true),
+    KnownProxyProcessSpec::core("v2ray", "V2Ray", true),
+    KnownProxyProcessSpec::core("xray", "Xray", true),
+    KnownProxyProcessSpec::core("qv2ray", "Qv2ray", true),
+    KnownProxyProcessSpec::core("sing-box", "sing-box", true),
+    KnownProxyProcessSpec::core("singbox", "sing-box", true),
+    KnownProxyProcessSpec::core("hiddifycli", "Hiddify", true),
+    KnownProxyProcessSpec::core("hiddify", "Hiddify", true),
+    KnownProxyProcessSpec::core("nekobox_core", "NekoBox", true),
+    KnownProxyProcessSpec::core("nekobox", "NekoBox", true),
+    KnownProxyProcessSpec::core("nekoray_core", "Nekoray", true),
+    KnownProxyProcessSpec::core("nekoray", "Nekoray", true),
+    KnownProxyProcessSpec::core("sslocal", "Shadowsocks", true),
+    KnownProxyProcessSpec::core("ss-local", "Shadowsocks", true),
+    KnownProxyProcessSpec::core("shadowsocksr", "ShadowsocksR", true),
+    KnownProxyProcessSpec::core("shadowsocks", "Shadowsocks", true),
+    KnownProxyProcessSpec::core("trojan-go", "Trojan-Go", true),
+    KnownProxyProcessSpec::core("hysteria2", "Hysteria", true),
+    KnownProxyProcessSpec::core("hysteria", "Hysteria", true),
+    KnownProxyProcessSpec::core("privoxy", "Privoxy", false),
+    KnownProxyProcessSpec::core("polipo", "Polipo", false),
+    KnownProxyProcessSpec::core("squid", "Squid", false),
+    KnownProxyProcessSpec::core("tinyproxy", "Tinyproxy", false),
+    KnownProxyProcessSpec::core("fiddler", "Fiddler", true),
+    KnownProxyProcessSpec::core("charles", "Charles", false),
+    KnownProxyProcessSpec::core("mitmproxy", "mitmproxy", false),
+    KnownProxyProcessSpec::core("mitmdump", "mitmproxy", false),
+    KnownProxyProcessSpec::core("mitmweb", "mitmproxy", false),
+    KnownProxyProcessSpec::core("proxyman", "Proxyman", false),
+    // 仅作为名称提示（精确匹配，不扩展变体后缀、不解锁未验证 HTTP 200 兜底）
+    KnownProxyProcessSpec::display_only("sparkle", "Sparkle"),
+    KnownProxyProcessSpec::display_only("throne", "Throne"),
+    KnownProxyProcessSpec::display_only("trojan", "Trojan"),
+    KnownProxyProcessSpec::display_only("naive", "NaiveProxy"),
+    KnownProxyProcessSpec::display_only("gost", "GOST"),
+    KnownProxyProcessSpec::display_only("tuic", "TUIC"),
+    KnownProxyProcessSpec::display_only("surge", "Surge"),
+    KnownProxyProcessSpec::display_only("tor", "Tor"),
+    KnownProxyProcessSpec::display_only("whistle", "Whistle"),
+    KnownProxyProcessSpec::display_only("ssh", "SSH Tunnel"),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -452,6 +488,8 @@ pub(crate) struct ScanCandidate {
     pub(crate) process_name: Option<String>,
     pub(crate) app_hint: Option<String>,
     source: CandidateSource,
+    /// 仅当系统 TCP 监听表不可用、走 `collect_fallback_candidates` 降级枚举时为 `true`。
+    from_fallback: bool,
 }
 
 fn common_port_hint(port: u16) -> Option<Option<&'static str>> {
@@ -461,28 +499,35 @@ fn common_port_hint(port: u16) -> Option<Option<&'static str>> {
         .map(|(_, hint)| *hint)
 }
 
-pub(crate) fn match_known_proxy_process(process_name: &str) -> Option<&'static str> {
+fn find_known_proxy_process_spec(process_name: &str) -> Option<&'static KnownProxyProcessSpec> {
     let trimmed = process_name.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let stem = if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
-        &trimmed[..trimmed.len() - 4]
+    // 使用字节切片比较 `.exe`，确保在多字节 UTF-8 进程名上绝不触发字符边界切片 panic
+    let bytes = trimmed.as_bytes();
+    let stem = if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &trimmed[..bytes.len() - 4]
     } else {
         trimmed
     };
     let lower = stem.to_ascii_lowercase();
-    for &(needle, label) in KNOWN_PROXY_PROCESSES {
-        if lower == needle
-            || lower
-                .strip_prefix(needle)
-                .and_then(|rest| rest.as_bytes().first().copied())
-                .is_some_and(|sep| matches!(sep, b'-' | b'_' | b'.'))
-        {
-            return Some(label);
-        }
-    }
-    None
+    KNOWN_PROXY_PROCESSES.iter().find(|spec| {
+        lower == spec.needle
+            || (spec.allow_variant_suffix
+                && lower
+                    .strip_prefix(spec.needle)
+                    .and_then(|rest| rest.as_bytes().first().copied())
+                    .is_some_and(|sep| matches!(sep, b'-' | b'_' | b'.')))
+    })
+}
+
+pub(crate) fn match_known_proxy_process(process_name: &str) -> Option<&'static str> {
+    find_known_proxy_process_spec(process_name).map(|spec| spec.label)
+}
+
+fn is_trusted_global_http_fallback_process(process_name: &str) -> bool {
+    find_known_proxy_process_spec(process_name).is_some_and(|spec| spec.allow_global_http_fallback)
 }
 
 fn listener_connect_targets(local_addr: SocketAddr) -> Option<Vec<SocketAddr>> {
@@ -719,6 +764,7 @@ where
                         process_name: proc_name,
                         app_hint,
                         source,
+                        from_fallback: false,
                     },
                 );
             }
@@ -743,6 +789,7 @@ fn collect_fallback_candidates(self_ports: &HashSet<u16>) -> Vec<ScanCandidate> 
             process_name: None,
             app_hint: common_port_hint(port).flatten().map(ToString::to_string),
             source: CandidateSource::CommonPort,
+            from_fallback: true,
         })
         .collect()
 }
@@ -803,8 +850,26 @@ impl LoopbackProbeSentinel {
         let handle = tokio::spawn(async move {
             let mut active_accepts = 0usize;
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        // 瞬时资源耗尽（如 EMFILE/ENOBUFS）等可恢复错误短暂退避后继续泄流，
+                        // 避免退出循环留下已注册 `parked_listener` 在 5 秒墓碑期内悬停 LISTEN backlog；
+                        // 到期后 OS 回收线程会通过 `accept_abort.abort()` 终止本任务。
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
                 };
                 if retired_srv.load(Ordering::Acquire) {
                     // 墓碑期内不再扣减活跃配额，持续瞬断任何迟到直连直至 5s 到期由 OS 回收线程 abort 收口
@@ -999,14 +1064,17 @@ async fn read_http_response_head(stream: &mut TcpStream) -> Option<(String, Vec<
 }
 
 fn candidate_allows_global_http_fallback(candidate: &ScanCandidate) -> bool {
-    match candidate.process_name.as_deref() {
-        // 已解析出进程名时，仅对已知代理客户端进程开放未回显 `200 Connection Established` 兜底，
-        // 封堵未知进程或慢速（>450ms）自环转发器借 Clash Global 兜底产生假阳性。
-        Some(proc_name) => match_known_proxy_process(proc_name).is_some(),
-        // 仅当监听表不可用降级探测（`pid.is_none()`）且具备常见代理应用提示时保留兜底；
-        // 对存在真实 PID 但因权限隔离无法查得进程名的端口不开放未验证 200 兜底。
-        None => candidate.pid.is_none() && candidate.app_hint.is_some(),
+    // 仅当系统 TCP 监听表不可用而走 `collect_fallback_candidates` 降级扫描且具备常见代理应用提示时，
+    // 才允许在缺少进程名时保留兜底；对于来自真实监听表的内核/系统端口（pid <= 4）或高权限无法解析进程名的端口一律关闭兜底。
+    if candidate.from_fallback {
+        return candidate.app_hint.is_some();
     }
+    // 已解析出进程名时，仅对高置信代理内核白名单开放未回显 `200 Connection Established` 兜底，
+    // 封堵未知进程、易冲突短前缀进程或慢速（>450ms）自环转发器借 Clash Global 兜底产生假阳性。
+    candidate
+        .process_name
+        .as_deref()
+        .is_some_and(is_trusted_global_http_fallback_process)
 }
 
 async fn probe_http_connect(
@@ -1040,6 +1108,7 @@ async fn probe_http_connect(
     let Some((head, extra)) = read_http_response_head(&mut stream).await else {
         return ProtocolProbeHit::None;
     };
+    let head_received_at = tokio::time::Instant::now();
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default().trim();
     if !(status_line.starts_with("HTTP/1.1 ") || status_line.starts_with("HTTP/1.0 ")) {
@@ -1095,11 +1164,11 @@ async fn probe_http_connect(
         let mut matched = false;
         let mut saw_immediate_close = false;
         let mut saw_unmatched_data = false;
-        let challenge_sent_at = tokio::time::Instant::now();
         if tokio::time::timeout(PROBE_IO_TIMEOUT, stream.write_all(&sentinel.challenge))
             .await
             .is_ok_and(|r| r.is_ok())
         {
+            let challenge_sent_at = tokio::time::Instant::now();
             let mut resp = extra;
             let deadline = challenge_sent_at + SENTINEL_CONN_TIMEOUT;
             while resp.len() < sentinel.ack.len() {
@@ -1110,7 +1179,12 @@ async fn probe_http_connect(
                 let mut tmp = [0u8; 16];
                 match tokio::time::timeout(left, stream.read(&mut tmp)).await {
                     Ok(Ok(0)) | Ok(Err(_)) => {
-                        if connect_sent_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW {
+                        // 同时检查 CONNECT 发出、收到 200 响应头以及写完挑战字节三个锚点，
+                        // 既拦即时 200 瞬断，也拦“先延迟 50~299ms 再发 200 并立即 FIN”的绕过。
+                        if connect_sent_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW
+                            || head_received_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW
+                            || challenge_sent_at.elapsed() < EAGER_CLOSE_REJECT_WINDOW
+                        {
                             saw_immediate_close = true;
                         }
                         break;
@@ -1132,10 +1206,10 @@ async fn probe_http_connect(
                 auth_required: false,
             };
         }
-        // 未收到哨兵回显时仅对已知代理进程（或无进程名的常见代理端口降级扫描）的
+        // 未收到哨兵回显时仅对高置信代理内核白名单（或监听表不可用时的常见代理端口降级扫描）的
         // Clash/Mihomo Global 模式 `200 Connection Established`（无 Web 正文头）放行：
-        // - 未知进程必须完成真实 8 字节哨兵回显，彻底关闭慢速（>450ms）自环绕过窗口；
-        // - 刚写完挑战字节即在 50ms 内瞬断（`saw_immediate_close`）或吐出非哨兵字节（`saw_unmatched_data`）一律拒认；
+        // - 非白名单进程必须完成真实 8 字节哨兵回显，彻底关闭慢速（>450ms）自环绕过窗口；
+        // - 发出 CONNECT / 收到 200 响应头 / 写完挑战字节任一锚点 50ms 内断连（`saw_immediate_close`）或吐出非哨兵字节（`saw_unmatched_data`）一律拒认；
         // - 放行低延迟真实 Clash Global 节点（典型远端 RTT 60~200ms 拒连后发 FIN），但独享哨兵若命中自环仍立即拒认。
         if !allow_global_200_fallback
             || saw_immediate_close
@@ -1576,6 +1650,15 @@ mod tests {
                                 .await;
                             let _ = s.shutdown().await;
                         }
+                        "delayed_200_early_close" => {
+                            // 模拟恶意/伪服务在收到 CONNECT 后先拖延 80ms（超过 50ms 窗口）再回 200 并立即 FIN，
+                            // 验证 `head_received_at`/`challenge_sent_at` 锚点可可靠拦截。
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let _ = s
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let _ = s.shutdown().await;
+                        }
                         "eager_200_unmatched_body" => {
                             let _ = s
                                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nNOT_ACK!")
@@ -1688,6 +1771,7 @@ mod tests {
             process_name: proc_name.map(ToString::to_string),
             app_hint: hint.map(ToString::to_string),
             source,
+            from_fallback: false,
         }
     }
 
@@ -2059,38 +2143,82 @@ mod tests {
                 }
             }
 
-            // Process matching variants (_, ., surge/squid/polipo/tinyproxy) and elevated unresolved PID guard
+            // Process matching: UTF-8 safety, Clash Meta/CFW/Hysteria2, false-positive guard, and split fallback allowlist
+            assert_eq!(match_known_proxy_process("代理.py"), None);
+            assert_eq!(match_known_proxy_process("代理.EXE"), None);
+            assert_eq!(match_known_proxy_process("中.e"), None);
+            assert_eq!(match_known_proxy_process("测试进程"), None);
             assert_eq!(
                 match_known_proxy_process("mihomo_amd64.exe"),
                 Some("Mihomo")
             );
             assert_eq!(match_known_proxy_process("xray.v1.8.Exe"), Some("Xray"));
+            assert_eq!(
+                match_known_proxy_process("Clash for Windows.exe"),
+                Some("Clash for Windows")
+            );
+            assert_eq!(
+                match_known_proxy_process("clash.meta.exe"),
+                Some("Clash Meta")
+            );
+            assert_eq!(match_known_proxy_process("hysteria2.exe"), Some("Hysteria"));
             assert_eq!(match_known_proxy_process("squid.exe"), Some("Squid"));
             assert_eq!(match_known_proxy_process("tinyproxy"), Some("Tinyproxy"));
             assert_eq!(match_known_proxy_process("polipo.exe"), Some("Polipo"));
             assert_eq!(match_known_proxy_process("surge.exe"), Some("Surge"));
-            assert!(
-                !candidate_allows_global_http_fallback(&ScanCandidate {
-                    port: 7890,
-                    probe_addrs: vec![],
-                    pid: Some(4),
-                    process_name: None,
-                    app_hint: Some("Clash / Mihomo".to_string()),
-                    source: CandidateSource::CommonPort,
-                }),
-                "unresolved elevated PID (pid.is_some && process_name.is_none) must not unlock unverified 200 fallback"
+            assert_eq!(match_known_proxy_process("surge-xt.exe"), None);
+            assert_eq!(match_known_proxy_process("tor_helper.exe"), None);
+            assert_eq!(match_known_proxy_process("ssh-agent.exe"), None);
+            assert_eq!(match_known_proxy_process("sparkle_updater.exe"), None);
+            assert!(is_trusted_global_http_fallback_process("mihomo_amd64.exe"));
+            assert!(is_trusted_global_http_fallback_process(
+                "Clash for Windows.exe"
+            ));
+            assert!(!is_trusted_global_http_fallback_process("surge.exe"));
+            assert!(!is_trusted_global_http_fallback_process("tor.exe"));
+            assert!(!is_trusted_global_http_fallback_process("ssh.exe"));
+            assert!(!is_trusted_global_http_fallback_process("sparkle.exe"));
+
+            // Kernel/system listeners (pid 0 and pid 4) collected via listener table map pid -> None,
+            // yet `from_fallback` stays `false`, so they must NOT unlock unverified HTTP 200 fallback.
+            let sys_cands = collect_candidates_from_listeners_with_resolver(
+                &[
+                    LocalTcpListener {
+                        local_addr: "127.0.0.1:7890".parse().unwrap(),
+                        pid: 0,
+                    },
+                    LocalTcpListener {
+                        local_addr: "127.0.0.1:7897".parse().unwrap(),
+                        pid: 4,
+                    },
+                    LocalTcpListener {
+                        local_addr: "127.0.0.1:10808".parse().unwrap(),
+                        pid: 9999,
+                    },
+                ],
+                &HashSet::new(),
+                999_999,
+                |_| None,
             );
-            assert!(
-                candidate_allows_global_http_fallback(&ScanCandidate {
-                    port: 7890,
-                    probe_addrs: vec![],
-                    pid: None,
-                    process_name: None,
-                    app_hint: Some("Clash / Mihomo".to_string()),
-                    source: CandidateSource::CommonPort,
-                }),
-                "true fallback scan without TCP table (pid.is_none) with known proxy hint keeps fallback"
-            );
+            assert_eq!(sys_cands.len(), 3);
+            for cand in &sys_cands {
+                assert!(!cand.from_fallback);
+                assert!(
+                    !candidate_allows_global_http_fallback(cand),
+                    "listener-table candidate with unresolved process (port={}, pid={:?}) must NOT unlock HTTP 200 fallback",
+                    cand.port,
+                    cand.pid
+                );
+            }
+
+            // Only `collect_fallback_candidates` marks `from_fallback = true` and permits fallback on hinted ports.
+            let fb_cands = collect_fallback_candidates(&HashSet::new());
+            let fb_7890 = fb_cands
+                .iter()
+                .find(|c| c.port == 7890)
+                .expect("fallback should contain 7890");
+            assert!(fb_7890.from_fallback);
+            assert!(candidate_allows_global_http_fallback(fb_7890));
         }
 
         // 1a-reaper. Dedicated OS-thread Condvar reaper automatically expires & frees parked sockets
@@ -2201,6 +2329,7 @@ mod tests {
                     process_name: Some("eager-loop.exe".to_string()),
                     app_hint: None,
                     source: CandidateSource::CommonPort,
+                    from_fallback: false,
                 },
                 ScanCandidate {
                     port: global_addr.port(),
@@ -2209,6 +2338,7 @@ mod tests {
                     process_name: Some("mihomo.exe".to_string()),
                     app_hint: Some("Clash / Mihomo".to_string()),
                     source: CandidateSource::Both,
+                    from_fallback: false,
                 },
                 ScanCandidate {
                     port: early_close_addr.port(),
@@ -2217,6 +2347,7 @@ mod tests {
                     process_name: Some("eager-early-eof.exe".to_string()),
                     app_hint: None,
                     source: CandidateSource::CommonPort,
+                    from_fallback: false,
                 },
                 ScanCandidate {
                     port: unmatched_body_addr.port(),
@@ -2225,6 +2356,7 @@ mod tests {
                     process_name: Some("eager-garbage.exe".to_string()),
                     app_hint: None,
                     source: CandidateSource::CommonPort,
+                    from_fallback: false,
                 },
             ];
             let resp = discover_local_proxies_with_candidates(cands, &nodes, None).await;
@@ -2317,6 +2449,7 @@ mod tests {
                 process_name: Some("loop-proxy.exe".to_string()),
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             }];
 
             let started = Instant::now();
@@ -2551,6 +2684,7 @@ mod tests {
                 process_name: Some("envoy.exe".to_string()),
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_via_502.port(),
@@ -2559,6 +2693,7 @@ mod tests {
                 process_name: Some("caddy.exe".to_string()),
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_squid_403.port(),
@@ -2567,6 +2702,7 @@ mod tests {
                 process_name: Some("squid.exe".to_string()),
                 app_hint: Some("Squid".to_string()),
                 source: CandidateSource::Both,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_s5_ff.port(),
@@ -2575,6 +2711,7 @@ mod tests {
                 process_name: None,
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_s4_fake.port(),
@@ -2583,6 +2720,7 @@ mod tests {
                 process_name: None,
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_s5_stub.port(),
@@ -2591,6 +2729,7 @@ mod tests {
                 process_name: None,
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_s4_reject.port(),
@@ -2599,6 +2738,7 @@ mod tests {
                 process_name: None,
                 app_hint: None,
                 source: CandidateSource::CommonPort,
+                from_fallback: false,
             },
             ScanCandidate {
                 port: addr_s5_sniff_delay.port(),
@@ -2607,6 +2747,7 @@ mod tests {
                 process_name: Some("xray.exe".to_string()),
                 app_hint: Some("Xray".to_string()),
                 source: CandidateSource::Both,
+                from_fallback: false,
             },
         ];
 
@@ -2644,6 +2785,7 @@ mod tests {
                 process_name: Some("sing-box.exe".to_string()),
                 app_hint: Some("sing-box".to_string()),
                 source: CandidateSource::ProxyProcess,
+                from_fallback: false,
             });
             nodes.write().unwrap().insert(
                 9,
@@ -2720,6 +2862,8 @@ mod tests {
             spawn_mock_http_connect("global_200_low_latency_eof").await;
         let (addr_immediate_close, t_immediate_close) =
             spawn_mock_http_connect("eager_200_early_close").await;
+        let (addr_delayed_close, t_delayed_close) =
+            spawn_mock_http_connect("delayed_200_early_close").await;
         let (addr_407_only, t_407_only) = spawn_mock_http_connect("407").await;
         assert_eq!(
             probe_http_connect(addr_global_200, None, true).await,
@@ -2736,7 +2880,7 @@ mod tests {
         {
             let policy_nodes = RwLock::new(HashMap::new());
             let policy_cands = vec![
-                // Low-latency (~85ms) real Clash/Mihomo Global proxy must be CONFIRMED
+                // Low-latency (~130ms post-200) real Clash/Mihomo Global proxy must be CONFIRMED
                 ScanCandidate {
                     port: addr_global_low_lat.port(),
                     probe_addrs: vec![addr_global_low_lat],
@@ -2744,6 +2888,7 @@ mod tests {
                     process_name: Some("mihomo.exe".to_string()),
                     app_hint: Some("Clash / Mihomo".to_string()),
                     source: CandidateSource::Both,
+                    from_fallback: false,
                 },
                 // Unknown process holding 200 Connection Established open (>450ms slow-loop window) must be REJECTED
                 ScanCandidate {
@@ -2753,6 +2898,7 @@ mod tests {
                     process_name: Some("slow-unknown-loop.exe".to_string()),
                     app_hint: None,
                     source: CandidateSource::CommonPort,
+                    from_fallback: false,
                 },
                 // Even on a known proxy process name, immediate (<50ms) EOF after 200 must still be REJECTED
                 ScanCandidate {
@@ -2762,6 +2908,17 @@ mod tests {
                     process_name: Some("mihomo.exe".to_string()),
                     app_hint: Some("Clash / Mihomo".to_string()),
                     source: CandidateSource::Both,
+                    from_fallback: false,
+                },
+                // Delayed 200 (80ms > 50ms from CONNECT) followed by immediate FIN must also be REJECTED
+                ScanCandidate {
+                    port: addr_delayed_close.port(),
+                    probe_addrs: vec![addr_delayed_close],
+                    pid: Some(5004),
+                    process_name: Some("mihomo.exe".to_string()),
+                    app_hint: Some("Clash / Mihomo".to_string()),
+                    source: CandidateSource::Both,
+                    from_fallback: false,
                 },
             ];
             let policy_resp =
@@ -2821,6 +2978,7 @@ mod tests {
             t_global_200,
             t_global_low_lat,
             t_immediate_close,
+            t_delayed_close,
             t_407_only,
             t_s4_5c,
             t_s4_5d,
