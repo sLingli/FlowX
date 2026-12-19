@@ -167,6 +167,13 @@ pub(super) async fn handle_ping_node(
                 .map(|p| p.id)
         });
     if let Some(id) = node_id {
+        if id == 0 {
+            return (
+                "400 Bad Request",
+                JSON_CONTENT_TYPE,
+                json_error(locale, "ERR_INVALID_NODE_ID", "error.invalid_node_id"),
+            );
+        }
         let target_addr = {
             let nodes_guard = proxy_nodes.read().unwrap_or_else(|e| e.into_inner());
             nodes_guard.get(&id).map(|n| n.server_addr.clone())

@@ -431,7 +431,15 @@ pub fn add_node(
 
     let client = build_proxy_client(&v.protocol, &v.server_addr, &v.username, &v.password);
     let mut nodes_guard = proxy_nodes.write().unwrap_or_else(|e| e.into_inner());
-    let new_id = nodes_guard.keys().max().copied().unwrap_or(100) + 1;
+    let new_id = nodes_guard
+        .keys()
+        .max()
+        .copied()
+        .unwrap_or(100)
+        .checked_add(1)
+        .ok_or_else(|| {
+            ControlError::conflict("ERR_NODE_ID_EXHAUSTED", "error.node_id_exhausted")
+        })?;
     nodes_guard.insert(
         new_id,
         ProxyNodeEntry {
@@ -451,6 +459,12 @@ pub fn update_node(
     proxy_nodes: &RwLock<HashMap<u32, ProxyNodeEntry>>,
     self_ports: &[u16],
 ) -> Result<u32, ControlError> {
+    if req.id == 0 {
+        return Err(ControlError::bad_request(
+            "ERR_INVALID_NODE_ID",
+            "error.invalid_node_id",
+        ));
+    }
     let (name, protocol, server_addr, username, explicit_password) = validate_node_base(
         &req.name,
         &req.protocol,
@@ -504,6 +518,12 @@ pub fn patch_node(
     proxy_nodes: &RwLock<HashMap<u32, ProxyNodeEntry>>,
     self_ports: &[u16],
 ) -> Result<u32, ControlError> {
+    if req.id == 0 {
+        return Err(ControlError::bad_request(
+            "ERR_INVALID_NODE_ID",
+            "error.invalid_node_id",
+        ));
+    }
     let mut nodes_guard = proxy_nodes.write().unwrap_or_else(|e| e.into_inner());
     let Some(existing) = nodes_guard.get(&req.id).cloned() else {
         return Err(ControlError::not_found(
@@ -581,6 +601,12 @@ pub fn delete_node(
     proxy_nodes: &RwLock<HashMap<u32, ProxyNodeEntry>>,
     rule_engine: &RuleEngine,
 ) -> Result<(), ControlError> {
+    if node_id == 0 {
+        return Err(ControlError::bad_request(
+            "ERR_INVALID_NODE_ID",
+            "error.invalid_node_id",
+        ));
+    }
     // 级联防呆检查：若当前有任何路由规则或默认兜底动作指向该代理节点，禁止删除
     let rules = rule_engine.current_rules();
     let current_default = rule_engine.default_action();
@@ -1346,5 +1372,87 @@ mod tests {
             "ERR_NODE_NOT_FOUND",
             "error.node_not_found",
         );
+
+        // Zero node ID is rejected across update/patch/delete
+        assert_err(
+            update_node(
+                UpdateNodeRequest {
+                    id: 0,
+                    name: "Zero".into(),
+                    protocol: "SOCKS5".into(),
+                    server_addr: "127.0.0.1:1080".into(),
+                    username: None,
+                    password: None,
+                    keep_password: Some(false),
+                    clear_password: Some(false),
+                },
+                &nodes,
+                &[],
+            )
+            .unwrap_err(),
+            ControlErrorKind::BadRequest,
+            "ERR_INVALID_NODE_ID",
+            "error.invalid_node_id",
+        );
+        assert_err(
+            patch_node(
+                PatchNodeRequest {
+                    id: 0,
+                    name: Some("Zero".into()),
+                    protocol: None,
+                    server_addr: None,
+                    username: None,
+                    password: None,
+                    keep_password: None,
+                    clear_password: None,
+                    clear_username: None,
+                },
+                &nodes,
+                &[],
+            )
+            .unwrap_err(),
+            ControlErrorKind::BadRequest,
+            "ERR_INVALID_NODE_ID",
+            "error.invalid_node_id",
+        );
+        assert_err(
+            delete_node(0, &nodes, &empty_engine).unwrap_err(),
+            ControlErrorKind::BadRequest,
+            "ERR_INVALID_NODE_ID",
+            "error.invalid_node_id",
+        );
+
+        // u32::MAX ID exhaustion returns Conflict instead of overflowing or wrapping to 0
+        {
+            let max_nodes: RwLock<HashMap<u32, ProxyNodeEntry>> = RwLock::new(HashMap::new());
+            max_nodes.write().unwrap().insert(
+                u32::MAX,
+                ProxyNodeEntry {
+                    id: u32::MAX,
+                    name: "MaxNode".into(),
+                    protocol: "SOCKS5".into(),
+                    server_addr: "127.0.0.1:1080".into(),
+                    username: None,
+                    client: build_proxy_client("SOCKS5", "127.0.0.1:1080", &None, &None),
+                },
+            );
+            assert_err(
+                add_node(
+                    AddNodeRequest {
+                        name: "Overflow".into(),
+                        protocol: "SOCKS5".into(),
+                        server_addr: "127.0.0.1:1081".into(),
+                        username: None,
+                        password: None,
+                    },
+                    &max_nodes,
+                    &[],
+                )
+                .unwrap_err(),
+                ControlErrorKind::Conflict,
+                "ERR_NODE_ID_EXHAUSTED",
+                "error.node_id_exhausted",
+            );
+        }
     }
 }

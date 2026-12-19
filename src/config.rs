@@ -235,6 +235,9 @@ impl ProfileConfig {
 
         if let Some(list) = self.proxy_list {
             for item in list.proxies {
+                if item.id == 0 {
+                    bail!("Proxy node ID must be a positive integer (got 0)");
+                }
                 if proxy_nodes.contains_key(&item.id) {
                     bail!("Duplicate proxy node ID in configuration: {}", item.id);
                 }
@@ -417,6 +420,9 @@ fn split_server_addr(server_addr: &str) -> (String, u16) {
 }
 
 fn build_proxy_entry(item: ProxyItem, self_ports: &[u16]) -> Result<ProxyNodeEntry> {
+    if item.id == 0 {
+        bail!("Proxy node ID must be a positive integer (got 0)");
+    }
     let proto = item.proxy_type.trim().to_ascii_uppercase();
     if !matches!(proto.as_str(), "SOCKS5" | "SOCKS4" | "HTTP") {
         bail!(
@@ -1703,5 +1709,26 @@ mod tests {
             "existing unlocked config update_with_lock must invoke f once"
         );
         assert_eq!(store.load_existing(&[]).unwrap().rules.len(), 4);
+    }
+
+    #[test]
+    fn test_config_rejects_zero_proxy_node_id() {
+        let xml = r#"<Profile version="1">
+            <ProxyList>
+                <Proxy id="0" type="SOCKS5">
+                    <Name>ZeroNode</Name>
+                    <Address>127.0.0.1</Address>
+                    <Port>10808</Port>
+                </Proxy>
+            </ProxyList>
+        </Profile>"#;
+        let parsed = ProfileConfig::from_xml(xml).unwrap();
+        let Err(err) = parsed.into_runtime(&[]) else {
+            panic!("expected proxy id=0 to fail into_runtime");
+        };
+        assert!(
+            err.to_string().contains("positive integer"),
+            "unexpected error for proxy id=0: {err:#}"
+        );
     }
 }

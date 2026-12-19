@@ -208,6 +208,8 @@ fn translate_zh(key: &str) -> &'static str {
         "error.config_persist_failed" => "配置持久化写入磁盘失败，已回滚本次内存变更",
         "error.mutation_overloaded" => "当前配置写入并发过高，请稍后重试",
         "error.missing_node_id" => "缺少节点 ID",
+        "error.invalid_node_id" => "节点 ID 必须为正整数",
+        "error.node_id_exhausted" => "代理节点 ID 已达上限，无法分配新 ID",
         "error.node_not_found" => "指定的代理节点不存在",
         "error.node_in_use" => {
             "节点正被路由规则或默认兜底动作引用，禁止删除。请先修改或删除关联配置"
@@ -366,6 +368,8 @@ fn translate_en(key: &str) -> &'static str {
             "Too many concurrent configuration mutations; please retry later"
         }
         "error.missing_node_id" => "Node ID is required",
+        "error.invalid_node_id" => "Node ID must be a positive integer",
+        "error.node_id_exhausted" => "Proxy node ID space is exhausted; cannot allocate a new ID",
         "error.node_not_found" => "Specified proxy node not found",
         "error.node_in_use" => {
             "Node is referenced by active rules or default fallback action and cannot be deleted. Please modify or remove related configurations first"
