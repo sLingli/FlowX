@@ -3591,6 +3591,8 @@
         discover_filled_node: '已填充 {name}（{protocol} · {addr}），确认后保存节点',
         discover_selected_node: '已选中目标节点 #{id} {name}',
         discover_added_and_selected: '已添加并选中本地代理 #{id} {name}',
+        discover_added_syncing: '节点「{name}」(#{id}) 已添加，节点列表正在同步中，稍后将自动选中或可手动刷新',
+        discover_added_invalid_id: '节点「{name}」已添加，但服务端未返回有效节点 ID，请刷新后手动选择',
         discover_added_reload_fail: '节点「{name}」(#{id}) 已添加，但刷新节点列表失败，请重试刷新后再选择',
         discover_added_reload_missing: '节点「{name}」(#{id}) 已添加，但当前列表中未找到该节点，请手动刷新后选择',
         core_lifecycle_blocked: 'FlowX 核心正在停止或提权重启，暂不可修改节点',
@@ -3973,6 +3975,8 @@
         discover_filled_node: 'Filled {name} ({protocol} · {addr}) — review and save',
         discover_selected_node: 'Selected node #{id} {name}',
         discover_added_and_selected: 'Added and selected local proxy #{id} {name}',
+        discover_added_syncing: 'Added node "{name}" (#{id}); node list is syncing and will select automatically or after refresh',
+        discover_added_invalid_id: 'Added node "{name}", but the server did not return a valid node ID; refresh and select it manually',
         discover_added_reload_fail: 'Added node "{name}" (#{id}), but reloading the node list failed; refresh before selecting it',
         discover_added_reload_missing: 'Added node "{name}" (#{id}), but it was not found in the refreshed list; refresh and select it manually',
         core_lifecycle_blocked: 'FlowX core is stopping or restarting; node changes are temporarily unavailable',
@@ -4011,6 +4015,10 @@
       pollSeq: 0,
       tpSeq: 0,
       nodesSeq: 0,
+      nodesLoadInFlight: null,
+      nodesLastSettledSeq: 0,
+      nodesLastSettledStatus: null,
+      pendingRuleNodeSelect: null,
       rulesSeq: 0,
       simSeq: 0,
       ruleReorderLocked: false,
@@ -4590,6 +4598,11 @@
       }
     }
 
+    async function readJsonObject(res) {
+      const raw = await res.json().catch(() => null);
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+
     async function pollRealtime({ force = false, recordHistory = false } = {}) {
       if (state.coreStopPending) return;
       if (!force && state.paused) return;
@@ -4906,7 +4919,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ enabled: Boolean(enabled) })
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (myTpSeq !== state.tpSeq) return;
         if (res.ok) {
           await applyTransparentStatusPayload(data);
@@ -4938,7 +4951,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (myTpSeq !== state.tpSeq) return false;
         if (res.ok) {
           if (touchesDll) state.tpDllDirty = false;
@@ -4987,7 +5000,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: '{}'
         }, 30000);
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (!res.ok) {
           const errDetail = data.detail ? formatTransparentError(data.detail) : '';
           const errMsg = (data.detail && errDetail !== data.detail)
@@ -5184,7 +5197,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         }, 15000);
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (myMutateSeq !== state.asMutateSeq) return;
         if (res.ok) {
           state.autostart = data;
@@ -5274,7 +5287,7 @@
               headers: { 'Content-Type': 'application/json' },
               body: '{}'
             }, 5000);
-            const data = await res.json().catch(() => ({}));
+            const data = await readJsonObject(res);
             if (res.ok) {
               state.coreStopPending = false;
               state.pollSeq += 1;
@@ -5557,7 +5570,7 @@
       renderConnections();
       try {
         const res = await fetchWithTimeout(`/api/connections/kill?id=${id}`, { method: 'POST' });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (res.ok) {
           showToast(t('toast_conn_killed', { id }), 'info');
           await pollRealtime({ force: true, recordHistory: false });
@@ -5582,30 +5595,75 @@
       const ruleDlg = document.getElementById('modal-rule');
       const ruleActionEl = document.getElementById('rule-action');
       const ruleNodeEl = document.getElementById('rule-node-id');
-      if (ruleDlg && ruleDlg.open && ruleActionEl && ruleActionEl.value === 'Proxy' && ruleNodeEl) {
-        const currentId = parseInt(ruleNodeEl.value, 10);
-        onRuleActionChange(Number.isFinite(currentId) ? currentId : null);
+      if (ruleDlg && ruleDlg.open) {
+        const pending = state.pendingRuleNodeSelect;
+        if (pending && state.nodes.some(n => n.id === pending.id)) {
+          state.pendingRuleNodeSelect = null;
+          if (ruleActionEl) ruleActionEl.value = 'Proxy';
+          onRuleActionChange(pending.id);
+          clearRuleFieldErrors();
+          state.ruleModalDiscoverFeedback = {
+            key: 'discover_added_and_selected',
+            params: { id: pending.id, name: pending.name }
+          };
+          renderRuleProxyRecommendations();
+          return;
+        }
+        if (ruleActionEl && ruleActionEl.value === 'Proxy' && ruleNodeEl) {
+          const currentId = parseInt(ruleNodeEl.value, 10);
+          onRuleActionChange(Number.isFinite(currentId) ? currentId : null);
+        }
+      } else {
+        state.pendingRuleNodeSelect = null;
       }
     }
 
-    async function loadNodes() {
-      const mySeq = ++state.nodesSeq;
-      try {
-        const res = await fetchWithTimeout('/api/nodes');
-        const data = await res.json().catch(() => null);
-        if (mySeq !== state.nodesSeq) return 'stale';
-        if (res.ok && Array.isArray(data)) {
-          state.nodes = data;
-          renderNodesAndDependentViews();
-          return 'ok';
-        } else if (!res.ok) {
-          showToast((data && data.error) || t('toast_load_nodes_fail'), 'error');
-        }
-      } catch (e) {
-        if (mySeq !== state.nodesSeq) return 'stale';
-        showToast(t('toast_load_nodes_fail'), 'error');
+    async function settleSupersededNodesLoad(mySeq, selfTask) {
+      const active = state.nodesLoadInFlight;
+      if (active && active.seq > mySeq && active.promise !== selfTask) {
+        return await active.promise;
       }
-      return 'error';
+      if (state.nodesLastSettledSeq > mySeq && state.nodesLastSettledSeq === state.nodesSeq) {
+        return state.nodesLastSettledStatus || 'stale';
+      }
+      return 'stale';
+    }
+
+    function loadNodes() {
+      const mySeq = ++state.nodesSeq;
+      const task = (async () => {
+        try {
+          const res = await fetchWithTimeout('/api/nodes');
+          const data = await res.json().catch(() => null);
+          if (mySeq !== state.nodesSeq) {
+            return await settleSupersededNodesLoad(mySeq, task);
+          }
+          if (res.ok && Array.isArray(data)) {
+            state.nodes = data;
+            state.nodesLastSettledSeq = mySeq;
+            state.nodesLastSettledStatus = 'ok';
+            renderNodesAndDependentViews();
+            return 'ok';
+          } else if (!res.ok) {
+            showToast((data && data.error) || t('toast_load_nodes_fail'), 'error');
+          }
+        } catch (e) {
+          if (mySeq !== state.nodesSeq) {
+            return await settleSupersededNodesLoad(mySeq, task);
+          }
+          showToast(t('toast_load_nodes_fail'), 'error');
+        }
+        state.nodesLastSettledSeq = mySeq;
+        state.nodesLastSettledStatus = 'error';
+        return 'error';
+      })();
+      state.nodesLoadInFlight = { seq: mySeq, promise: task };
+      task.finally(() => {
+        if (state.nodesLoadInFlight && state.nodesLoadInFlight.promise === task) {
+          state.nodesLoadInFlight = null;
+        }
+      });
+      return task;
     }
 
     function formatHostPort(host, port) {
@@ -5859,6 +5917,7 @@
       state.addingDiscoveredAddrs = {};
       state.nodeModalDiscoverFeedback = null;
       state.ruleModalDiscoverFeedback = null;
+      state.pendingRuleNodeSelect = null;
       renderNodes();
       renderAllDiscoverViews();
     }
@@ -6415,6 +6474,7 @@
       const node = state.nodes.find(n => n.id === Number(nodeId));
       if (!node) return;
       document.getElementById('rule-action').value = 'Proxy';
+      state.pendingRuleNodeSelect = null;
       onRuleActionChange(node.id);
       clearRuleFieldErrors();
       state.ruleModalDiscoverFeedback = {
@@ -6454,7 +6514,7 @@
             password: null
           })
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         const ruleDlg = document.getElementById('modal-rule');
         const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
         if (res.ok) {
@@ -6477,6 +6537,7 @@
           const hasCreatedNode = createdId !== null && state.nodes.some(n => n.id === createdId);
           if (ruleOpenAfterLoad) {
             if (hasCreatedNode) {
+              state.pendingRuleNodeSelect = null;
               document.getElementById('rule-action').value = 'Proxy';
               onRuleActionChange(createdId);
               clearRuleFieldErrors();
@@ -6488,12 +6549,25 @@
                 }
               };
               renderRuleProxyRecommendations();
-            } else {
+            } else if (createdId === null) {
+              state.pendingRuleNodeSelect = null;
               setInlineModalError(
                 'rule-form-error',
-                createdId === null
-                  ? t('discover_added_reload_fail', { id: '?', name: p.suggested_name })
-                  : t('discover_added_reload_missing', { id: createdId, name: p.suggested_name })
+                t('discover_added_invalid_id', { name: p.suggested_name })
+              );
+            } else if (loadStatus === 'stale') {
+              state.pendingRuleNodeSelect = { id: createdId, name: p.suggested_name };
+              clearRuleFieldErrors();
+              state.ruleModalDiscoverFeedback = {
+                key: 'discover_added_syncing',
+                params: { id: createdId, name: p.suggested_name }
+              };
+              renderRuleProxyRecommendations();
+            } else {
+              state.pendingRuleNodeSelect = null;
+              setInlineModalError(
+                'rule-form-error',
+                t('discover_added_reload_missing', { id: createdId, name: p.suggested_name })
               );
             }
           } else if (createdId !== null) {
@@ -6698,7 +6772,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (res.ok) {
           const selectInRule = Boolean(state.selectNewNodeInRule);
           const createdId = parsePositiveNodeId(data.id);
@@ -6742,6 +6816,7 @@
           const ruleStillOpen = Boolean(selectInRule && ruleDlg && ruleDlg.open);
           if (ruleStillOpen) {
             if (createdId !== null && state.nodes.some(n => n.id === createdId)) {
+              state.pendingRuleNodeSelect = null;
               document.getElementById('rule-action').value = 'Proxy';
               onRuleActionChange(createdId);
               clearRuleFieldErrors();
@@ -6750,12 +6825,22 @@
                 params: { id: createdId, name }
               };
               renderRuleProxyRecommendations();
+            } else if (createdId === null) {
+              state.pendingRuleNodeSelect = null;
+              setInlineModalError('rule-form-error', t('discover_added_invalid_id', { name }));
+            } else if (loadStatus === 'stale') {
+              state.pendingRuleNodeSelect = { id: createdId, name };
+              clearRuleFieldErrors();
+              state.ruleModalDiscoverFeedback = {
+                key: 'discover_added_syncing',
+                params: { id: createdId, name }
+              };
+              renderRuleProxyRecommendations();
             } else {
+              state.pendingRuleNodeSelect = null;
               setInlineModalError(
                 'rule-form-error',
-                createdId === null
-                  ? t('discover_added_reload_fail', { id: '?', name })
-                  : t('discover_added_reload_missing', { id: createdId, name })
+                t('discover_added_reload_missing', { id: createdId, name })
               );
             }
           } else {
@@ -6786,7 +6871,7 @@
         async () => {
           try {
             const res = await fetchWithTimeout(`/api/nodes?id=${id}`, { method: 'DELETE' });
-            const data = await res.json().catch(() => ({}));
+            const data = await readJsonObject(res);
             if (res.ok) {
               delete state.latencies[id];
               invalidateDiscoveredNodeMatch(id);
@@ -6908,7 +6993,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id, enabled })
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (res.ok) {
           showToast(data.enabled ? t('toast_rule_enabled') : t('toast_rule_disabled'), 'info');
         } else {
@@ -6934,7 +7019,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id, direction })
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (!res.ok) {
           showToast(data.error || t('toast_rule_move_fail'), 'error');
         }
@@ -6983,7 +7068,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action, node_id: nodeId })
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (res.ok) {
           state.system.default_action = data.default_action || state.system.default_action;
           state.system.default_action_type = data.default_action_type || action;
@@ -7124,6 +7209,7 @@
       state.editingRuleId = null;
       state.activeRulePresetId = null;
       state.ruleModalDiscoverFeedback = null;
+      state.pendingRuleNodeSelect = null;
       const titleEl = document.getElementById('modal-rule-title');
       if (titleEl) titleEl.textContent = t('modal_add_rule_title');
       document.getElementById('rule-name').value = '';
@@ -7146,6 +7232,7 @@
       state.editingRuleId = id;
       state.activeRulePresetId = null;
       state.ruleModalDiscoverFeedback = null;
+      state.pendingRuleNodeSelect = null;
       const titleEl = document.getElementById('modal-rule-title');
       if (titleEl) titleEl.textContent = t('modal_edit_rule_title');
       document.getElementById('rule-name').value = rule.name || '';
@@ -7244,7 +7331,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (res.ok) {
           await closeModal('modal-rule');
           showToast(t('toast_rule_saved', { name }));
@@ -7335,7 +7422,7 @@
             port: Number.isFinite(port) ? port : null
           })
         });
-        const data = await res.json().catch(() => ({}));
+        const data = await readJsonObject(res);
         if (mySeq !== state.simSeq) return;
         if (res.ok) {
           state.lastSimResult = data;
@@ -7361,7 +7448,7 @@
         async () => {
           try {
             const res = await fetchWithTimeout(`/api/rules?id=${id}`, { method: 'DELETE' });
-            const data = await res.json().catch(() => ({}));
+            const data = await readJsonObject(res);
             if (res.ok) {
               showToast(t('toast_rule_deleted'));
               await loadRules();
@@ -7416,6 +7503,7 @@
         state.editingRuleId = null;
         state.activeRulePresetId = null;
         state.ruleModalDiscoverFeedback = null;
+        state.pendingRuleNodeSelect = null;
         clearRuleFieldErrors();
       } else if (id === 'modal-confirm') {
         state.confirmContext = null;
